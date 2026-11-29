@@ -100,7 +100,7 @@ jobs:
 
   release-dev:
     name: Windows x64 Dev Side-by-Side Pre-Release
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.publish_release != false)
     runs-on: windows-latest
     permissions:
       contents: write
@@ -193,14 +193,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Continue'
           $assetsJson = gh release view desktop-dev --repo ${{ github.repository }} --json assets 2>$null
           if ($LASTEXITCODE -eq 0 -and $assetsJson) {
+            $ErrorActionPreference = 'Stop'
             $assets = ($assetsJson | ConvertFrom-Json).assets
             foreach ($a in $assets) {
               gh release delete-asset desktop-dev $a.name --repo ${{ github.repository }} -y
             }
             gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/desktop-dev" -f "sha=${{ github.sha }}" -F force=true | Out-Null
+          } else {
+            Write-Host "No existing desktop-dev pre-release yet; will create fresh."
           }
+          exit 0
 
       - name: Build & Publish Side-by-Side Dev Pre-Release
         uses: tauri-apps/tauri-action@v0
@@ -234,7 +239,7 @@ jobs:
 
   release-windows:
     name: Windows x64 Signed Release & Auto-Updater
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release != false)
     runs-on: windows-latest
     permissions:
       contents: write
