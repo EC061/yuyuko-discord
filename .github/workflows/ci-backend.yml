@@ -1,0 +1,53 @@
+name: Backend CI
+
+on:
+  pull_request:
+    branches: ["main", "dev"]
+    paths-ignore:
+      - "desktop/**"
+      - ".github/dependabot.yml"
+      - ".github/workflows/ci-desktop-*.yml"
+      - ".github/workflows/build-windows-client.yml"
+      - ".github/workflows/upstream-watch.yml"
+      - "**/*.md"
+      - ".env.example"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-backend-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Verify Dockerfile PLAYWRIGHT_VERSION matches uv.lock
+        run: |
+          python3 - <<'PY'
+          import re, tomllib
+          with open("uv.lock", "rb") as f:
+              lock = tomllib.load(f)
+          locked = next(p["version"] for p in lock["package"] if p["name"] == "playwright")
+          df = open("Dockerfile", encoding="utf-8").read()
+          m = re.search(r'^ARG\s+PLAYWRIGHT_VERSION=([^\s]+)', df, re.MULTILINE)
+          assert m, "Missing ARG PLAYWRIGHT_VERSION in Dockerfile"
+          assert m.group(1) == locked, f"Dockerfile PLAYWRIGHT_VERSION={m.group(1)} != uv.lock playwright={locked}"
+          print(f"Dockerfile PLAYWRIGHT_VERSION={locked} matches uv.lock")
+          PY
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check src tests
+      - name: Run pytest
+        run: uv run --no-sync pytest -v
