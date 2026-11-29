@@ -601,6 +601,244 @@ async def test_radar_postgame_survives_client_timezone_skew(tmp_path: Path) -> N
             assert still_pending is not None
             assert still_pending["status"] == "post_pending"
             assert still_pending["players"][0]["post_status"] == "pending"
+
+            # Manual rescue: if a recent match became partial/unresolved, trigger_postgame_check reopens it!
+            still_pending["status"] = "partial"
+            still_pending["players"][0]["post_status"] = "unresolved"
+            still_pending["deadline_at"] = now - 60
+            accounts.save_live_match(still_pending)
+            assert radar.trigger_postgame_check(match["id"], owner.id) is True
+            reopened = accounts.get_live_match_internal(match["id"])
+            assert reopened is not None
+            assert reopened["status"] == "post_pending"
+            assert reopened["players"][0]["post_status"] == "pending"
+            assert reopened["deadline_at"] is not None and reopened["deadline_at"] > now
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_postgame_outcome_requires_quorum_and_uses_majority_vote(tmp_path: Path) -> None:
+    """One lagged opponent finishing a previous battle mid-match must NOT declare loss;
+    and once the real lobby finishes, majority vote must override the single stale outlier."""
+    dbm = DatabaseManager(tmp_path / "quorum.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    wg = WGApiClient("test_key", rate_per_sec=500.0)
+    events = EventBus()
+    radar = RadarService(repo, accounts, wg, events)
+    try:
+        repo.upsert_ships(
+            [ShipMeta(4178523856, "Satsuma", "萨摩", 11, "Battleship", "japan", False, True, "", "", "")]
+        )
+        owner = accounts.create_email_account(
+            email="q@example.com", password_hash="h", display_name="Q", is_approved=True, email_verified=True
+        )
+        now = int(time.time())
+        pre_snap = {
+            "battles": 10,
+            "wins": 5,
+            "survived_battles": 5,
+            "damage_dealt": 1000000,
+            "frags": 10,
+            "xp": 15000,
+            "damage_scouting": 100000,
+            "art_agro": 5000000,
+            "torpedo_agro": 500000,
+            "planes_killed": 5,
+            "main_hits": 200,
+            "main_shots": 600,
+        }
+
+        def _make_player(aid: int, name: str, team: str, is_self: bool = False) -> dict:
+            return {
+                "team": team,
+                "relation": 0 if is_self else (1 if team == "friendly" else 2),
+                "is_self": is_self,
+                "is_bot": False,
+                "is_guildmate": False,
+                "account_id": aid,
+                "nickname": name,
+                "clan_tag": "",
+                "ship_id": 4178523856,
+                "ship_name_zh": "萨摩",
+                "ship_name_en": "Satsuma",
+                "ship_tier": 11,
+                "ship_type": "Battleship",
+                "ship_icon": "",
+                "hidden_profile": False,
+                "last_battle_time": now - 600,
+                "last_battle_days": 0,
+                "account_battles": 100,
+                "account_wr": 52.0,
+                "account_pr": 1500,
+                "weighted_wr": 52.0,
+                "ship_battles": 10,
+                "ship_wr": 50.0,
+                "ship_avg_damage": 100000,
+                "ship_pr": 1500,
+                "predicted_rating": 5.5,
+                "predicted_tier": "above_average",
+                "predicted_color": "#22c55e",
+                "predicted_confidence": "high",
+                "predicted_breakdown": {},
+                "pre_ship_snapshot": dict(pre_snap),
+                "pre_account_battles": 100,
+                "post_status": "pending",
+                "actual_battles_delta": 0,
+                "actual_damage": None,
+                "actual_frags": None,
+                "actual_xp": None,
+                "actual_spotting": None,
+                "actual_potential": None,
+                "actual_planes": None,
+                "actual_survived": None,
+                "actual_win": None,
+                "actual_pr": None,
+                "actual_rating": None,
+                "actual_tier": None,
+                "actual_color": None,
+                "rating_delta": None,
+                "performance_tag": None,
+                "highlight_tags": ["self"] if is_self else [],
+            }
+
+        players = [
+            _make_player(101, "SelfPlayer", "friendly", is_self=True),
+            _make_player(102, "Ally2", "friendly"),
+            _make_player(103, "Ally3", "friendly"),
+            _make_player(201, "LaggedEnemy", "enemy"),
+            _make_player(202, "Enemy2", "enemy"),
+            _make_player(203, "Enemy3", "enemy"),
+        ]
+        match_id = "quorum_match_1"
+        accounts.save_live_match(
+            {
+                "id": match_id,
+                "owner_account_id": owner.id,
+                "ingest_idempotency_key": "idem_q1",
+                "correlation_key": "corr_q1",
+                "realm": "na",
+                "map_name": "spaces/54_Faroe",
+                "map_display_name": "54_Faroe",
+                "match_group": "pvp",
+                "game_logic": "Domination",
+                "started_at": now - 60,
+                "ended_at": None,
+                "deadline_at": now + 1800,
+                "status": "post_pending",
+                "outcome": "unknown",
+                "rating_model_version": "v1",
+                "coverage": {"total_humans": 6, "exact_count": 0, "pending_count": 6},
+                "summary": {},
+                "players": players,
+                "created_at": now - 60,
+                "updated_at": now - 60,
+            }
+        )
+
+        # Phase 1: ONLY LaggedEnemy (201) ticks +1 battle / +1 win while the other 5 are still in battle!
+        with respx.mock:
+            respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            str(aid): {
+                                "account_id": aid,
+                                "hidden_profile": False,
+                                "last_battle_time": (now + 10) if aid == 201 else (now - 600),
+                                "statistics": {"pvp": {"battles": 101 if aid == 201 else 100}},
+                            }
+                            for aid in (101, 102, 103, 201, 202, 203)
+                        },
+                    },
+                )
+            )
+            respx.get("https://api.worldofwarships.com/wows/ships/stats/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "201": [
+                                {
+                                    "ship_id": 4178523856,
+                                    "pvp": {
+                                        **pre_snap,
+                                        "battles": 11,
+                                        "wins": 6,  # Won their PREVIOUS lagged battle!
+                                        "damage_dealt": 1050000,
+                                        "main_battery": {"hits": 210, "shots": 630},
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                )
+            )
+            done1 = await radar.process_postgame_poll(match_id, attempt=0)
+            assert done1 is False
+            mid = accounts.get_live_match_internal(match_id)
+            assert mid is not None
+            # Must stay "unknown", NEVER "loss" from 1 stray lagged opponent!
+            assert mid["outcome"] == "unknown"
+            assert mid["status"] == "post_pending"
+
+        # Phase 2: Real battle finishes — all 3 friendlies WIN and the remaining 2 enemies LOSE!
+        with respx.mock:
+            respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            str(aid): {
+                                "account_id": aid,
+                                "hidden_profile": False,
+                                "last_battle_time": now + 300,
+                                "statistics": {"pvp": {"battles": 101}},
+                            }
+                            for aid in (101, 102, 103, 202, 203)
+                        },
+                    },
+                )
+            )
+
+            def _ship_resp(request: httpx.Request) -> httpx.Response:
+                aid = int(request.url.params["account_id"])
+                won = aid in (101, 102, 103)
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            str(aid): [
+                                {
+                                    "ship_id": 4178523856,
+                                    "pvp": {
+                                        **pre_snap,
+                                        "battles": 11,
+                                        "wins": 6 if won else 5,
+                                        "damage_dealt": 1120000,
+                                        "main_battery": {"hits": 220, "shots": 640},
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                )
+
+            respx.get("https://api.worldofwarships.com/wows/ships/stats/").mock(side_effect=_ship_resp)
+            done2 = await radar.process_postgame_poll(match_id, attempt=1)
+            assert done2 is True
+            final = accounts.get_live_match_internal(match_id)
+            assert final is not None
+            # 5 win votes vs 1 stale loss vote -> majority resolves cleanly to "win"!
+            assert final["status"] == "completed"
+            assert final["outcome"] == "win"
     finally:
         await wg.aclose()
         dbm.close()

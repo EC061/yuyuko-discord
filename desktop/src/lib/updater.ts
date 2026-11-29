@@ -31,9 +31,9 @@ export function formatBytes(n: number): string {
 
 /**
  * Owns the whole update lifecycle so the top banner, sidebar button, and Settings card share one state.
- * Checks silently after startup and periodically (every 30 minutes by default) in the background.
+ * Checks silently after startup and periodically (every 10 minutes by default) in the background.
  */
-export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 30 * 60 * 1000): AppUpdaterState {
+export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 60 * 1000): AppUpdaterState {
   const [currentVersion, setCurrentVersion] = useState<string | null>(null);
   const [phase, setPhase] = useState<UpdatePhase>("idle");
   const [update, setUpdate] = useState<AvailableUpdateInfo | null>(null);
@@ -44,6 +44,15 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 30 * 6
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const busyRef = useRef(false);
   const seenVersionRef = useRef<string | null>(null);
+
+  // Return "up_to_date" back to "idle" ("Check for Updates") after 30 seconds
+  useEffect(() => {
+    if (phase !== "up_to_date") return;
+    const t = window.setTimeout(() => {
+      setPhase((cur) => (cur === "up_to_date" ? "idle" : cur));
+    }, 30_000);
+    return () => window.clearTimeout(t);
+  }, [phase, lastCheckedAt]);
 
   const runCheck = useCallback(async (silent: boolean) => {
     if (busyRef.current) return;
