@@ -33,8 +33,10 @@ from wows_bot.services.stats_builder import extract_mode_bucket
 
 _BOT_NAME_RE = re.compile(r"^:[^:]+:$")
 
-# Post-game polling cadence (seconds) spanning a ~30-minute match horizon
-POSTGAME_POLL_DELAYS: tuple[int, ...] = (15, 25, 40, 60, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 90, 90, 90, 90, 90, 90, 90, 90)
+# Post-game polling cadence (seconds) spanning a ~30-minute match horizon.
+# First automatic poll waits 180s (3 min) so WG /ships/stats/ lag from players' previous matches
+# isn't misattributed mid-battle; battle-end watcher & manual button trigger immediately via /finalize.
+POSTGAME_POLL_DELAYS: tuple[int, ...] = (180, 60, 60, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 90, 90, 90, 90, 90, 90, 90)
 POSTGAME_HORIZON_SECONDS = 1860  # 31 minutes max from match start
 
 
@@ -671,14 +673,39 @@ class RadarService:
             self._active_user_ingests.discard(owner_account_id)
 
     def trigger_postgame_check(self, match_id: str, owner_account_id: str, *, lang: str = "zh") -> bool:
-        """Enqueue a single-shot immediate post-game check (never multiplies recurring retry chains)."""
+        """Enqueue a single-shot immediate post-game check (never multiplies recurring retry chains).
+
+        Also supports manual rescue of recent (<24h) `partial` matches that still have `unresolved`
+        players with saved pre-match snapshots.
+        """
         match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id)
-        if match_doc is None or match_doc.get("status") not in ("live", "post_pending"):
+        if match_doc is None:
             return False
+        status = match_doc.get("status")
+        now = int(time.time())
+        if status == "partial":
+            created_at = int(match_doc.get("created_at") or now)
+            if now - created_at > 86400:
+                return False
+            reset_any = False
+            for p in match_doc.get("players") or []:
+                if p.get("post_status") == "unresolved" and p.get("pre_ship_snapshot") is not None:
+                    p["post_status"] = "pending"
+                    reset_any = True
+            if not reset_any:
+                return False
+            match_doc["status"] = "post_pending"
+            match_doc["ended_at"] = None
+            match_doc["deadline_at"] = now + 300
+            match_doc["coverage"] = _compute_coverage(match_doc["players"], unsupported_mode=False)
+            self.accounts.save_live_match(match_doc)
+        elif status not in ("live", "post_pending"):
+            return False
+
         if self.repo.dbm.postgame_queue is not None:
             self.repo.dbm.postgame_queue.enqueue(
                 {"type": "poll_postgame", "match_id": match_id, "attempt": 0, "lang": lang, "single_shot": True},
-                delay=2.0,
+                delay=1.5,
             )
             return True
         return False
@@ -864,22 +891,52 @@ class RadarService:
             p["performance_tag"] = rated["performance_tag"]
             changed_any = True
 
-        # Infer outcome strictly from non-conflicting exact evidence (ties/draws stay 'unknown'!)
-        f_wins = [p["actual_win"] for p in players if p.get("team") == "friendly" and p.get("post_status") == "exact" and p.get("actual_win") is not None]
-        e_wins = [p["actual_win"] for p in players if p.get("team") == "enemy" and p.get("post_status") == "exact" and p.get("actual_win") is not None]
-        f_has_win = any(f_wins)
-        e_has_win = any(e_wins)
-        if f_has_win and not e_has_win:
-            match_doc["outcome"] = "win"
-        elif e_has_win and not f_has_win:
-            match_doc["outcome"] = "loss"
-        elif f_wins and e_wins and not f_has_win and not e_has_win:
-            match_doc["outcome"] = "draw"
-        else:
-            match_doc["outcome"] = "unknown"
-
         remaining = [p for p in players if p.get("post_status") == "pending"]
         expired = now >= deadline_at
+
+        # Infer outcome using quorum + majority vote across exact players so a single player
+        # with WG API lag from a previous battle can never label an ongoing match win/loss
+        # or poison the real outcome once the rest of the lobby finishes.
+        f_wins = [
+            bool(p["actual_win"])
+            for p in players
+            if p.get("team") == "friendly" and p.get("post_status") == "exact" and p.get("actual_win") is not None
+        ]
+        e_wins = [
+            bool(p["actual_win"])
+            for p in players
+            if p.get("team") == "enemy" and p.get("post_status") == "exact" and p.get("actual_win") is not None
+        ]
+        self_exact_win: bool | None = next(
+            (
+                bool(p["actual_win"])
+                for p in players
+                if p.get("is_self") and p.get("post_status") == "exact" and p.get("actual_win") is not None
+            ),
+            None,
+        )
+        total_public = sum(
+            1 for p in players if not p.get("is_bot") and not p.get("hidden_profile") and p.get("account_id")
+        )
+        total_exact_votes = len(f_wins) + len(e_wins)
+        quorum = min(3, max(1, total_public))
+        can_infer = (not remaining) or expired or (self_exact_win is not None) or (total_exact_votes >= quorum)
+
+        if not can_infer or total_exact_votes == 0:
+            match_doc["outcome"] = "unknown"
+        elif f_wins and e_wins and not any(f_wins) and not any(e_wins):
+            match_doc["outcome"] = "draw"
+        else:
+            # Friendly win evidence: friendly players who won + enemy players who lost
+            win_votes = sum(1 for w in f_wins if w) + sum(1 for w in e_wins if not w)
+            # Friendly loss evidence: friendly players who lost + enemy players who won
+            loss_votes = sum(1 for w in f_wins if not w) + sum(1 for w in e_wins if w)
+            if win_votes > loss_votes and (win_votes >= 2 * loss_votes or self_exact_win is True):
+                match_doc["outcome"] = "win"
+            elif loss_votes > win_votes and (loss_votes >= 2 * win_votes or self_exact_win is False):
+                match_doc["outcome"] = "loss"
+            else:
+                match_doc["outcome"] = "unknown"
 
         if not remaining:
             match_doc["status"] = "completed"

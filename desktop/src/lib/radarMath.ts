@@ -15,6 +15,105 @@ export function formatTier(tier: number): string {
   return "??";
 }
 
+export function formatCompactBattles(battles: number | null): string {
+  if (battles === null || !Number.isFinite(battles)) return "-";
+  if (battles >= 10000) return `${(battles / 1000).toFixed(1)}k`;
+  return String(Math.round(battles));
+}
+
+export interface RosterMetrics {
+  rowHeight: number;
+  scale: number;
+  nameFs: number;
+  clanFs: number;
+  shipFs: number;
+  statFs: number;
+  subStatFs: number;
+  wwFs: number;
+  chipFs: number;
+  chipH: number;
+  headerFs: number;
+  badgeW: number;
+  badgeH: number;
+  badgeScoreFs: number;
+  badgeSubFs: number;
+  acctW: number;
+  wwW: number;
+  shipW: number;
+  gapPx: number;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+/**
+ * Compute dynamic typography, badge, and column widths for the Live Radar team
+ * roster cards so all `rowCount` players always fit in `containerHeight` with
+ * zero vertical or horizontal scrolling at any window size.
+ */
+export function computeRosterMetrics(
+  cardWidth: number,
+  containerHeight: number,
+  rowCount: number
+): RosterMetrics {
+  const safeRows = Math.max(1, rowCount);
+  const safeW = cardWidth > 0 ? cardWidth : 420;
+  const safeH = containerHeight > 0 ? containerHeight : 600;
+  const rowHeight = safeH / safeRows;
+
+  const vScale = clamp(rowHeight / 48, 0.58, 1.32);
+  const hScale = clamp(safeW / 430, 0.72, 1.32);
+  const scale = Math.min(vScale, hScale);
+
+  const nameFs = round1(clamp(12.5 * scale, 9.5, 15.5));
+  const clanFs = round1(clamp(11 * scale, 8.5, 13.5));
+  const shipFs = round1(clamp(11 * scale, 8.5, 13.5));
+  const statFs = round1(clamp(11.5 * scale, 9, 14));
+  const subStatFs = round1(clamp(9.8 * scale, 8, 12));
+  const wwFs = round1(clamp(12 * scale, 9.5, 14.5));
+  const chipFs = round1(clamp(9.5 * scale, 7.5, 11.5));
+  const chipH = Math.round(clamp(15.5 * scale, 12, 19));
+  const headerFs = round1(clamp(10.5 * hScale, 9.5, 12.5));
+
+  const maxBadgeH = Math.max(20, Math.floor(rowHeight - 5));
+  const badgeH = Math.round(clamp(Math.min(maxBadgeH, 40 * scale), 20, 48));
+  const badgeW = Math.round(clamp(badgeH * 1.2, 32, 58));
+  const badgeScoreFs = round1(clamp(badgeH * 0.39, 10.5, 18));
+  const badgeSubFs = round1(clamp(badgeH * 0.22, 7, 10.5));
+
+  const acctW = Math.round(Math.max(subStatFs * 7.0, statFs * 5.0));
+  const shipW = Math.round(Math.max(subStatFs * 7.6, statFs * 5.0));
+  const wwW = Math.round(wwFs * 4.3);
+  const gapPx = Math.round(clamp(6 * hScale, 4, 8));
+
+  return {
+    rowHeight,
+    scale,
+    nameFs,
+    clanFs,
+    shipFs,
+    statFs,
+    subStatFs,
+    wwFs,
+    chipFs,
+    chipH,
+    headerFs,
+    badgeW,
+    badgeH,
+    badgeScoreFs,
+    badgeSubFs,
+    acctW,
+    wwW,
+    shipW,
+    gapPx,
+  };
+}
+
 export function shipDisplayName(p: RadarPlayer, lang: Lang): string {
   if (p.ship_tier === 0) return lang === "zh" ? "未知舰艇" : "Unknown Ship";
   return lang === "zh" ? p.ship_name_zh || p.ship_name_en : p.ship_name_en || p.ship_name_zh;

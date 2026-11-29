@@ -131,6 +131,9 @@ class PollerService:
                 )
         return enqueued
 
+    def has_in_flight_diff(self, realm: Realm, account_id: int) -> bool:
+        return (realm, account_id) in self._in_flight_diffs
+
     async def process_player_diff(
         self,
         realm: Realm,

@@ -120,7 +120,7 @@ class Settings(BaseSettings):
     # Polling & Division Coalescing
     poll_interval_seconds: int = 60
     squad_recheck_delay_seconds: int = 12
-    squad_finalize_delay_seconds: int = 40
+    squad_finalize_delay_seconds: int = 90
     squad_time_tolerance_seconds: int = 20
 
     # Playwright Rendering

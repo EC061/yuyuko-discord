@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 
 from loguru import logger
@@ -45,6 +46,7 @@ class WorkerRunner:
         self.events = events
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
+        self._retrying_polls: dict[tuple[str, int], float] = {}
 
     def is_healthy(self) -> bool:
         return bool(self._tasks) and all(not t.done() for t in self._tasks)
@@ -139,6 +141,53 @@ class WorkerRunner:
             except TimeoutError:
                 continue
 
+    async def _maybe_defer_incomplete_group(self, mg_id: int, *, allow_final_recheck: bool) -> bool:
+        """Return True if an incomplete division has a lagging/in-flight squadmate worth waiting for."""
+        group = self.repo.get_match_group_with_records(mg_id)
+        if not group or group["status"] != "collecting":
+            return False
+        member_ids = {int(r["account_id"]) for r in group["records"]}
+        expected_div = int(group["expected_div_size"])
+        if len(member_ids) >= expected_div:
+            return False
+        age_s = int(time.time()) - int(group["created_at"])
+        if age_s >= 150:
+            return False
+
+        realm = group["realm"]
+        missing_related: set[int] = set()
+        for aid in member_ids:
+            missing_related.update(self.repo.list_related_tracked_account_ids(realm, aid))
+        missing_related -= member_ids
+        if not missing_related:
+            return False
+
+        now_mono = time.monotonic()
+        if any(
+            self.poller.has_in_flight_diff(realm, aid) or self._retrying_polls.get((realm, aid), 0.0) > now_mono
+            for aid in missing_related
+        ):
+            logger.info(
+                "Deferring finalize for match_group #{} ({}/{}): related squadmate diff still in flight",
+                mg_id,
+                len(member_ids),
+                expected_div,
+            )
+            return True
+
+        if allow_final_recheck:
+            enqueued = await self.poller.poll_realm(realm, only_account_ids=missing_related)
+            if enqueued > 0:
+                logger.info(
+                    "Deferring finalize for match_group #{} ({}/{}): final recheck enqueued {} squadmate diff(s)",
+                    mg_id,
+                    len(member_ids),
+                    expected_div,
+                    enqueued,
+                )
+                return True
+        return False
+
     async def _consume_poll_queue(self) -> None:
         q = self.repo.dbm.poll_queue
         assert q is not None
@@ -148,17 +197,24 @@ class WorkerRunner:
             payload = job.payload or {}
             try:
                 if payload.get("type") == "fetch_player_diff":
+                    realm = payload["realm"]
+                    aid = int(payload["account_id"])
                     await self.poller.process_player_diff(
-                        payload["realm"],
-                        int(payload["account_id"]),
+                        realm,
+                        aid,
                         nickname=payload.get("nickname"),
                         last_battle_time=payload.get("last_battle_time"),
                     )
+                    self._retrying_polls.pop((realm, aid), None)
                 job.ack()
             except ShipsStatsLagError as exc:
+                if payload.get("type") == "fetch_player_diff":
+                    self._retrying_polls[(payload["realm"], int(payload["account_id"]))] = time.monotonic() + 18.0
                 logger.info("poll job #{} delayed due to WG ships/stats lag: {}", job.id, exc)
                 job.retry(12, "wg_ships_stats_lag")
             except Exception as exc:
+                if payload.get("type") == "fetch_player_diff":
+                    self._retrying_polls.pop((payload["realm"], int(payload["account_id"])), None)
                 logger.warning("poll job #{} failed ({}): {}", job.id, type(exc).__name__, exc)
                 job.retry(15, type(exc).__name__)
 
@@ -180,6 +236,20 @@ class WorkerRunner:
                             await self.poller.poll_realm(realm, only_account_ids=set(related))
                 elif jtype == "finalize_match_group":
                     mg_id = int(payload["match_group_id"])
+                    if await self._maybe_defer_incomplete_group(
+                        mg_id,
+                        allow_final_recheck=not bool(payload.get("final_recheck_done")),
+                    ):
+                        q.enqueue(
+                            {
+                                "type": "finalize_match_group",
+                                "match_group_id": mg_id,
+                                "final_recheck_done": True,
+                            },
+                            delay=15.0,
+                        )
+                        job.ack()
+                        continue
                     finalized = self.repo.finalize_match_group(mg_id, enqueue_render=True)
                     logger.debug("Delayed finalize match_group #{} -> {}", mg_id, finalized)
                     if finalized and self.events is not None:

@@ -253,3 +253,50 @@ async def test_end_to_end_poller_seed_then_squad_match(repo: Repository, tmp_pat
     assert group is not None
     assert group["status"] == "finalized"
     assert len(group["records"]) == 2
+
+
+async def test_incomplete_division_defers_finalize_while_third_squadmate_diff_is_in_flight(
+    tmp_path: Path, repo: Repository
+) -> None:
+    """A 3-player division with 2/3 recorded must defer finalization while the 3rd squadmate is still retrying/polling."""
+    import time
+
+    from wows_bot.services.worker import WorkerRunner
+
+    for uid, aid, nick in (("u1", 1001, "P1"), ("u2", 1002, "P2"), ("u3", 1003, "P3")):
+        repo.bind_account(
+            discord_user_id=uid, realm="na", account_id=aid, nickname=nick,
+            guild_id="g1", auto_post_channel_id="c1",
+        )
+
+    settings = Settings(wg_application_id="demo_key", data_dir=tmp_path, db_path=tmp_path / "test_wows.db")
+    wg = WGApiClient("demo_key")
+    pr_client = PRSourceClient("https://example.invalid")
+    poller = PollerService(settings, repo, wg, pr_client)
+    runner = WorkerRunner(settings, repo, poller, renderer=None, deliver_image=None)  # type: ignore[arg-type]
+
+    t0 = int(time.time()) - 10
+    o1 = repo.record_battle_and_coalesce(
+        _make_record(account_id=1001, nickname="P1", ship_id=4276041424, ship_tier=10, battle_type="pvp_div3", battle_time=t0)
+    )
+    o2 = repo.record_battle_and_coalesce(
+        _make_record(account_id=1002, nickname="P2", ship_id=4179506480, ship_tier=10, battle_type="pvp_div3", battle_time=t0)
+    )
+    assert o1.match_group_id == o2.match_group_id
+    assert o2.finalized_immediately is False
+
+    # Simulate 3rd squadmate currently waiting on a ShipsStatsLagError retry -> must defer!
+    runner._retrying_polls[("na", 1003)] = time.monotonic() + 15.0
+    assert await runner._maybe_defer_incomplete_group(o1.match_group_id, allow_final_recheck=False) is True
+
+    # Once the 3rd squadmate's diff finishes and joins, group immediately finalizes with all 3!
+    o3 = repo.record_battle_and_coalesce(
+        _make_record(account_id=1003, nickname="P3", ship_id=4282267600, ship_tier=10, battle_type="pvp_div3", battle_time=t0)
+    )
+    assert o3.match_group_id == o1.match_group_id
+    assert o3.finalized_immediately is True
+    assert o3.member_count == 3
+    assert await runner._maybe_defer_incomplete_group(o1.match_group_id, allow_final_recheck=True) is False
+
+    await wg.aclose()
+    await pr_client.aclose()

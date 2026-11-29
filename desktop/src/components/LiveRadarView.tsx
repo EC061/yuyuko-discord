@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Copy,
@@ -6,7 +6,6 @@ import {
   RefreshCw,
   Settings,
   ShieldAlert,
-  Ban,
   Trophy,
   X,
   Radar as RadarIcon,
@@ -30,11 +29,14 @@ import { domToBlob } from "modern-screenshot";
 import {
   buildKdeSeries,
   buildSortedComparisonSeries,
+  computeRosterMetrics,
+  formatCompactBattles,
   formatTier,
   shipDisplayName,
   sortTeamPlayers,
   winRateColor,
   type RadarSortMode,
+  type RosterMetrics,
 } from "../lib/radarMath";
 import { useTheme, type ThemeTokens } from "../lib/themes";
 import type { Lang, LiveMatch, LogEntry, RadarPlayer, Realm, WowsPathStatus } from "../types";
@@ -79,7 +81,15 @@ const CHIP_STYLES = {
   bot: { color: "var(--text-muted)", background: "var(--bg-subtle)", borderColor: "var(--border-color)" },
 } satisfies Record<string, React.CSSProperties>;
 
-function PlayerChips({ p, zh }: { p: RadarPlayer; zh: boolean }) {
+function PlayerChips({
+  p,
+  zh,
+  metrics,
+}: {
+  p: RadarPlayer;
+  zh: boolean;
+  metrics?: RosterMetrics;
+}) {
   const tags = p.highlight_tags || [];
   const chips: Array<{ key: string; label: string; style: React.CSSProperties }> = [];
   if (tags.includes("self")) chips.push({ key: "self", label: "YOU", style: CHIP_STYLES.self });
@@ -89,10 +99,17 @@ function PlayerChips({ p, zh }: { p: RadarPlayer; zh: boolean }) {
   if (tags.includes("weak_link")) chips.push({ key: "weak", label: zh ? "下等马" : "Weak", style: CHIP_STYLES.weak });
   if (p.is_bot) chips.push({ key: "bot", label: "BOT", style: CHIP_STYLES.bot });
   if (chips.length === 0) return null;
+  const sizeStyle: React.CSSProperties | undefined = metrics
+    ? {
+        fontSize: `${metrics.chipFs}px`,
+        height: `${metrics.chipH}px`,
+        padding: "0 0.35em",
+      }
+    : undefined;
   return (
     <>
       {chips.map((c) => (
-        <span key={c.key} className="chip" style={c.style}>
+        <span key={c.key} className="chip shrink-0" style={{ ...c.style, ...sizeStyle }}>
           {c.label}
         </span>
       ))}
@@ -100,36 +117,57 @@ function PlayerChips({ p, zh }: { p: RadarPlayer; zh: boolean }) {
   );
 }
 
-function RatingBadgeCell({ p, zh }: { p: RadarPlayer; zh: boolean }) {
-  const base = "w-12 h-10 rounded-lg flex flex-col items-center justify-center shrink-0 tnum";
+function RatingBadgeCell({
+  p,
+  zh,
+  metrics,
+}: {
+  p: RadarPlayer;
+  zh: boolean;
+  metrics?: RosterMetrics;
+}) {
+  const badgeStyle: React.CSSProperties = metrics
+    ? { width: `${metrics.badgeW}px`, height: `${metrics.badgeH}px` }
+    : { width: "48px", height: "40px" };
+  const scoreFs = metrics ? `${metrics.badgeScoreFs}px` : "15px";
+  const subFs = metrics ? `${metrics.badgeSubFs}px` : "9px";
+  const base = "rounded-lg flex flex-col items-center justify-center shrink-0 tnum select-none";
   if (p.hidden_profile) {
     return (
       <div
         className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
+        style={badgeStyle}
         title={zh ? "隐藏战绩" : "Hidden profile"}
       >
-        <span className="text-base leading-none font-bold">⊘</span>
-        <span className="text-[9px] font-semibold mt-0.5">{zh ? "隐藏" : "Hidden"}</span>
+        <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>⊘</span>
+        <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "隐藏" : "Hidden"}</span>
       </div>
     );
   }
   if (p.predicted_rating === null) {
-    return <div className={`${base} bg-[var(--bg-subtle)] animate-pulse`} title={zh ? "计算中" : "Resolving"} />;
+    return (
+      <div
+        className={`${base} bg-[var(--bg-subtle)] animate-pulse`}
+        style={badgeStyle}
+        title={zh ? "计算中" : "Resolving"}
+      />
+    );
   }
   const lowWarning = p.predicted_rating <= 3.5;
   return (
     <div
       className={`${base} text-white font-bold`}
       style={{
+        ...badgeStyle,
         backgroundColor: p.predicted_color || "#64748b",
         boxShadow: "inset 0 -2px 0 rgba(0,0,0,0.14), 0 1px 2px rgba(0,0,0,0.12)",
         textShadow: "0 1px 1px rgba(0,0,0,0.25)",
       }}
       title={`${zh ? "历史预测评分" : "Predicted Rating"}: ${p.predicted_rating.toFixed(1)}/10 (${p.predicted_confidence})`}
     >
-      <span className="text-[15px] leading-none">{p.predicted_rating.toFixed(1)}</span>
-      <span className="text-[9px] opacity-90 mt-0.5 flex items-center gap-0.5 font-semibold">
-        {lowWarning ? <ShieldAlert className="w-2.5 h-2.5" /> : null}
+      <span className="leading-none" style={{ fontSize: scoreFs }}>{p.predicted_rating.toFixed(1)}</span>
+      <span className="opacity-90 mt-0.5 flex items-center gap-0.5 font-semibold leading-none" style={{ fontSize: subFs }}>
+        {lowWarning ? <ShieldAlert style={{ width: subFs, height: subFs }} /> : null}
         /10
       </span>
     </div>
@@ -185,6 +223,7 @@ export const LiveRadarView: React.FC<Props> = ({
 }) => {
   const zh = lang === "zh";
   const captureRef = useRef<HTMLDivElement>(null);
+  const rosterBodyRef = useRef<HTMLDivElement>(null);
   const { tokens } = useTheme();
 
   const [displayStyle, setDisplayStyle] = useState<"mirror" | "standard">("mirror");
@@ -193,6 +232,33 @@ export const LiveRadarView: React.FC<Props> = ({
   const [chartMetric, setChartMetric] = useState<"wr" | "rating">("wr");
   const [selectedPlayerKey, setSelectedPlayerKey] = useState<{ team: string; nickname: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [rosterBox, setRosterBox] = useState<{ width: number; height: number }>({ width: 420, height: 600 });
+
+  useEffect(() => {
+    const el = rosterBodyRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      if (width > 0 && height > 0) {
+        setRosterBox((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const width = Math.round(entry.contentRect.width);
+        const height = Math.round(entry.contentRect.height);
+        if (width > 0 && height > 0) {
+          setRosterBox((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const selectedPlayer = useMemo(() => {
     if (!selectedPlayerKey || !match) return null;
@@ -210,6 +276,11 @@ export const LiveRadarView: React.FC<Props> = ({
   const enemyRows = useMemo(
     () => sortTeamPlayers((match?.players || []).filter((p) => p.team === "enemy"), sortMode),
     [match, sortMode]
+  );
+  const rowCount = Math.max(friendlyRows.length, enemyRows.length, 1);
+  const rosterMetrics = useMemo(
+    () => computeRosterMetrics(rosterBox.width, rosterBox.height, rowCount),
+    [rosterBox.width, rosterBox.height, rowCount]
   );
 
   const lineSeries = useMemo(
@@ -259,32 +330,48 @@ export const LiveRadarView: React.FC<Props> = ({
     return { className: "", style: {} };
   }
 
-  const COLS = { acct: "w-[60px]", ww: "w-[52px]", ship: "w-[60px]", pred: "w-12" };
-
   function renderTeamTable(rows: RadarPlayer[], mirrored: boolean) {
+    const m = rosterMetrics;
     return (
-      <div className="divide-y divide-[var(--border-color)]">
+      <div
+        className="h-full w-full grid divide-y divide-[var(--border-color)] overflow-hidden"
+        style={{ gridTemplateRows: `repeat(${rowCount}, minmax(0, 1fr))` }}
+      >
         {rows.map((p, idx) => {
           const displayName = hideNames && !p.is_self ? `Player #${idx + 1}` : p.nickname;
           const align = mirrored ? "justify-end text-right" : "justify-start text-left";
           const playerBlock = (
-            <div className={`min-w-0 flex-1 ${mirrored ? "text-right" : "text-left"}`}>
-              <div className={`flex items-baseline gap-1 min-w-0 ${align}`}>
+            <div className={`min-w-0 flex-1 overflow-hidden ${mirrored ? "text-right" : "text-left"}`}>
+              <div className={`flex items-baseline gap-1 min-w-0 leading-[1.15] ${align}`}>
                 {p.clan_tag && (
-                  <span className="text-[11px] font-bold text-[var(--accent-text)] shrink-0">[{p.clan_tag}]</span>
+                  <span
+                    className="font-bold text-[var(--accent-text)] shrink-0 whitespace-nowrap"
+                    style={{ fontSize: `${m.clanFs}px` }}
+                  >
+                    [{p.clan_tag}]
+                  </span>
                 )}
-                <span className="font-semibold text-[12.5px] truncate">{displayName}</span>
-                <sup className="text-[9px] text-[var(--text-muted)] tnum shrink-0" title={zh ? "距上次战斗天数" : "Days since last battle"}>
+                <span className="font-semibold truncate" style={{ fontSize: `${m.nameFs}px` }}>
+                  {displayName}
+                </span>
+                <sup
+                  className="text-[var(--text-muted)] tnum shrink-0"
+                  style={{ fontSize: `${Math.max(7.5, m.subStatFs - 1)}px` }}
+                  title={zh ? "距上次战斗天数" : "Days since last battle"}
+                >
                   {p.hidden_profile ? "-" : (p.last_battle_days ?? "")}
                 </sup>
               </div>
-              <div className={`mt-0.5 flex items-center gap-1 min-w-0 text-[11px] text-[var(--text-secondary)] ${align}`}>
-                {mirrored && <PlayerChips p={p} zh={zh} />}
+              <div
+                className={`mt-0.5 flex items-center gap-1 min-w-0 leading-[1.15] text-[var(--text-secondary)] ${align}`}
+                style={{ fontSize: `${m.shipFs}px` }}
+              >
+                {mirrored && <PlayerChips p={p} zh={zh} metrics={m} />}
                 <span className="font-bold tnum shrink-0" style={{ color: "var(--warning)" }}>
                   {formatTier(p.ship_tier)}
                 </span>
                 <span className="truncate">{shipDisplayName(p, lang)}</span>
-                {!mirrored && <PlayerChips p={p} zh={zh} />}
+                {!mirrored && <PlayerChips p={p} zh={zh} metrics={m} />}
               </div>
             </div>
           );
@@ -292,7 +379,15 @@ export const LiveRadarView: React.FC<Props> = ({
           const dash = <span className="text-[var(--text-muted)]">–</span>;
 
           const acctCell = (
-            <div className={`${COLS.acct} text-center text-[11px] leading-[1.2] shrink-0 tnum`}>
+            <div
+              className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
+              style={{ width: `${m.acctW}px`, fontSize: `${m.statFs}px` }}
+              title={
+                p.hidden_profile
+                  ? undefined
+                  : `${zh ? "总场次" : "Battles"}: ${p.account_battles ?? "-"} · PR: ${p.account_pr ?? "-"}`
+              }
+            >
               {p.hidden_profile ? (
                 dash
               ) : (
@@ -300,8 +395,8 @@ export const LiveRadarView: React.FC<Props> = ({
                   <div className="font-bold" style={{ color: winRateColor(p.account_wr) }}>
                     {p.account_wr !== null ? `${p.account_wr.toFixed(2)}%` : "-"}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)]">
-                    {p.account_battles ?? "-"} · {p.account_pr ?? "-"}
+                  <div className="text-[var(--text-muted)] whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
+                    {formatCompactBattles(p.account_battles)} · {p.account_pr ?? "-"}
                   </div>
                 </>
               )}
@@ -309,7 +404,10 @@ export const LiveRadarView: React.FC<Props> = ({
           );
 
           const weightedCell = (
-            <div className={`${COLS.ww} text-center text-[11.5px] font-bold shrink-0 tnum`}>
+            <div
+              className="text-center font-bold shrink-0 tnum whitespace-nowrap"
+              style={{ width: `${m.wwW}px`, fontSize: `${m.wwFs}px` }}
+            >
               {p.hidden_profile || p.weighted_wr === null ? (
                 dash
               ) : (
@@ -319,7 +417,15 @@ export const LiveRadarView: React.FC<Props> = ({
           );
 
           const shipCell = (
-            <div className={`${COLS.ship} text-center text-[11px] leading-[1.2] shrink-0 tnum`}>
+            <div
+              className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
+              style={{ width: `${m.shipW}px`, fontSize: `${m.statFs}px` }}
+              title={
+                p.hidden_profile
+                  ? undefined
+                  : `${zh ? "单船场次" : "Ship Battles"}: ${p.ship_battles ?? "-"} · ${zh ? "场均" : "Avg DMG"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
+              }
+            >
               {p.hidden_profile ? (
                 dash
               ) : (
@@ -327,23 +433,24 @@ export const LiveRadarView: React.FC<Props> = ({
                   <div className="font-bold" style={{ color: winRateColor(p.ship_wr) }}>
                     {p.ship_wr !== null ? `${p.ship_wr.toFixed(1)}%` : "-"}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)]">
-                    {p.ship_battles ?? "-"} · {p.ship_avg_damage !== null ? `${(p.ship_avg_damage / 1000).toFixed(1)}k` : "-"}
+                  <div className="text-[var(--text-muted)] whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
+                    {formatCompactBattles(p.ship_battles)} ·{" "}
+                    {p.ship_avg_damage !== null ? `${(p.ship_avg_damage / 1000).toFixed(1)}k` : "-"}
                   </div>
                 </>
               )}
             </div>
           );
 
-          const ratingCell = <RatingBadgeCell p={p} zh={zh} />;
+          const ratingCell = <RatingBadgeCell p={p} zh={zh} metrics={m} />;
           const hl = rowHighlight(p);
 
           return (
             <div
               key={`${p.team}-${p.nickname}-${idx}`}
               onClick={() => setSelectedPlayerKey({ team: p.team, nickname: p.nickname })}
-              style={hl.style}
-              className={`row-hover flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 cursor-pointer ${p.hidden_profile ? "opacity-80" : ""}`}
+              style={{ ...hl.style, gap: `${m.gapPx}px` }}
+              className={`row-hover min-h-0 h-full overflow-hidden flex items-center pl-2.5 pr-1.5 cursor-pointer ${p.hidden_profile ? "opacity-80" : ""}`}
             >
               {mirrored ? (
                 <>
@@ -370,27 +477,42 @@ export const LiveRadarView: React.FC<Props> = ({
   }
 
   function renderTableHeader(side: "friendly" | "enemy", mirrored: boolean) {
+    const m = rosterMetrics;
     const title =
       side === "friendly" ? (zh ? "友方玩家 / 战舰" : "Ally Player / Ship") : zh ? "敌方玩家 / 战舰" : "Enemy Player / Ship";
     const cells = [
-      <div key="acct" className={`${COLS.acct} text-center`}>{zh ? "账号" : "Acct"}</div>,
-      <div key="ww" className={`${COLS.ww} text-center`}>{zh ? "加权" : "W.WR"}</div>,
-      <div key="ship" className={`${COLS.ship} text-center`}>{zh ? "单船" : "Ship"}</div>,
-      <div key="pred" className={`${COLS.pred} text-center text-[var(--text-primary)]`}>{zh ? "成分" : "Pred"}</div>,
+      <div key="acct" style={{ width: `${m.acctW}px` }} className="text-center shrink-0 whitespace-nowrap">
+        {zh ? "账号" : "Acct"}
+      </div>,
+      <div key="ww" style={{ width: `${m.wwW}px` }} className="text-center shrink-0 whitespace-nowrap">
+        {zh ? "加权" : "W.WR"}
+      </div>,
+      <div key="ship" style={{ width: `${m.shipW}px` }} className="text-center shrink-0 whitespace-nowrap">
+        {zh ? "单船" : "Ship"}
+      </div>,
+      <div key="pred" style={{ width: `${m.badgeW}px` }} className="text-center shrink-0 whitespace-nowrap text-[var(--text-primary)]">
+        {zh ? "成分" : "Pred"}
+      </div>,
     ];
     const name = (
-      <div key="name" className={`flex-1 flex items-center gap-1.5 ${mirrored ? "justify-end" : ""}`}>
-        <span className="w-1.5 h-1.5 rounded-full" style={{ background: `var(--${side})` }} />
-        <span style={{ color: `var(--${side})` }} className="font-bold">
+      <div key="name" className={`min-w-0 flex-1 flex items-center gap-1.5 ${mirrored ? "justify-end" : ""}`}>
+        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: `var(--${side})` }} />
+        <span style={{ color: `var(--${side})` }} className="font-bold truncate whitespace-nowrap">
           {title}
         </span>
-        <span className="text-[var(--text-muted)] tnum">({side === "friendly" ? friendlyRows.length : enemyRows.length})</span>
+        <span className="text-[var(--text-muted)] tnum shrink-0 whitespace-nowrap">
+          ({side === "friendly" ? friendlyRows.length : enemyRows.length})
+        </span>
       </div>
     );
     return (
       <div
-        className="flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 bg-[var(--bg-subtle)] border-b border-[var(--border-color)] text-[10.5px] font-semibold text-[var(--text-muted)]"
-        style={{ boxShadow: `inset 0 2px 0 var(--${side})` }}
+        className="shrink-0 flex items-center pl-2.5 pr-1.5 py-1.5 bg-[var(--bg-subtle)] border-b border-[var(--border-color)] font-semibold text-[var(--text-muted)]"
+        style={{
+          boxShadow: `inset 0 2px 0 var(--${side})`,
+          gap: `${m.gapPx}px`,
+          fontSize: `${m.headerFs}px`,
+        }}
       >
         {mirrored ? [...cells].reverse().concat(name) : [name, ...cells]}
       </div>
@@ -486,20 +608,20 @@ export const LiveRadarView: React.FC<Props> = ({
       )}
 
       {/* Top Team Summary Strip matching 海猴雷达 */}
-      <div className="card grid grid-cols-12 items-stretch overflow-hidden">
+      <div className="card shrink-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_clamp(260px,26%,360px)] items-stretch overflow-hidden">
         {(["friendly", "enemy"] as const).map((side) => {
           const s = side === "friendly" ? fs : es;
           return (
             <div
               key={side}
-              className="col-span-4 flex items-center justify-between gap-3 px-4 py-2 border-r border-[var(--border-color)]"
+              className="flex items-center justify-between gap-2 xl:gap-3 px-3 xl:px-4 py-1.5 xl:py-2 border-r border-[var(--border-color)] min-w-0"
               style={{ background: `linear-gradient(90deg, var(--${side}-soft), transparent 55%)` }}
             >
               <div className="min-w-0">
                 <div className="text-sm font-extrabold" style={{ color: `var(--${side})` }}>
                   {side === "friendly" ? (zh ? "友方" : "Friendly") : zh ? "敌方" : "Enemy"}
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)] tnum">
+                <div className="text-[11px] text-[var(--text-muted)] tnum whitespace-nowrap">
                   {s
                     ? `${zh ? "可见" : "Obs"} ${s.observed_count} · ${zh ? "隐藏" : "Hid"} ${s.hidden_count}`
                     : side === "friendly"
@@ -509,12 +631,12 @@ export const LiveRadarView: React.FC<Props> = ({
                       : "-"}
                 </div>
               </div>
-              <div className="flex items-center gap-3.5">
+              <div className="flex items-center gap-2.5 xl:gap-3.5 shrink-0">
                 <TeamStat label={zh ? "账号" : "Acct WR"} value={s ? `${s.avg_account_wr.toFixed(2)}%` : "-"} />
                 <TeamStat label={zh ? "加权" : "Weighted"} value={s ? `${s.avg_weighted_wr.toFixed(2)}%` : "-"} />
                 <TeamStat label={zh ? "场次" : "Battles"} value={s ? s.avg_battles.toFixed(0) : "-"} />
-                <div className="text-center pl-3 border-l border-[var(--border-color)]">
-                  <div className="text-[10px] text-[var(--text-muted)]">{zh ? "成分均分" : "Pred 0-10"}</div>
+                <div className="text-center pl-2.5 xl:pl-3 border-l border-[var(--border-color)]">
+                  <div className="text-[10px] text-[var(--text-muted)] whitespace-nowrap">{zh ? "成分均分" : "Pred 0-10"}</div>
                   <div className="text-lg font-black tnum leading-tight" style={{ color: `var(--${side})` }}>
                     {s?.avg_predicted_rating?.toFixed(2) ?? "-"}
                   </div>
@@ -524,15 +646,15 @@ export const LiveRadarView: React.FC<Props> = ({
           );
         })}
 
-        <div className="col-span-4 flex items-center justify-between gap-3 px-4 py-2">
+        <div className="flex items-center justify-between gap-3 px-3 xl:px-4 py-1.5 xl:py-2 min-w-0">
           <div className="min-w-0 flex-1">
             {match ? (
               <>
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-xs font-bold" style={{ color: edgeMeta.color }}>
+                  <span className="text-xs font-bold truncate" style={{ color: edgeMeta.color }}>
                     {zh ? edgeMeta.zh : edgeMeta.en}
                   </span>
-                  <span className="text-xs font-bold tnum" style={{ color: edgeMeta.color }}>
+                  <span className="text-xs font-bold tnum shrink-0" style={{ color: edgeMeta.color }}>
                     {diff >= 0 ? "+" : ""}
                     {diff.toFixed(2)}
                   </span>
@@ -560,12 +682,12 @@ export const LiveRadarView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Main Split Workspace: Friendly Table | Enemy Table | Right Analytics Panel */}
-      <div className="flex-1 min-h-0 grid grid-cols-12 gap-2.5 overflow-hidden">
+      {/* Main Split Workspace: Friendly Table | Enemy Table | Right Analytics Panel (dynamic scaling, zero scrolling) */}
+      <div className="flex-1 min-h-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_clamp(260px,26%,360px)] gap-2.5 overflow-hidden">
         {/* Friendly Roster */}
-        <div className="card col-span-4 flex flex-col overflow-hidden">
+        <div className="card flex flex-col min-h-0 overflow-hidden">
           {renderTableHeader("friendly", false)}
-          <div className="flex-1 overflow-y-auto">
+          <div ref={rosterBodyRef} className="flex-1 min-h-0 overflow-hidden">
             {friendlyRows.length > 0 ? (
               renderTeamTable(friendlyRows, false)
             ) : (
@@ -589,9 +711,9 @@ export const LiveRadarView: React.FC<Props> = ({
         </div>
 
         {/* Enemy Roster */}
-        <div className="card col-span-4 flex flex-col overflow-hidden">
+        <div className="card flex flex-col min-h-0 overflow-hidden">
           {renderTableHeader("enemy", displayStyle === "mirror")}
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex-1 min-h-0 overflow-hidden">
             {enemyRows.length > 0 ? (
               renderTeamTable(enemyRows, displayStyle === "mirror")
             ) : (
@@ -606,8 +728,8 @@ export const LiveRadarView: React.FC<Props> = ({
         </div>
 
         {/* Right Analytics Sidebar matching 海猴雷达 */}
-        <div className="col-span-4 flex flex-col gap-2.5 overflow-y-auto pr-0.5 min-h-0">
-          <div className="card grid grid-cols-2 gap-x-2 gap-y-1.5 p-2.5 text-xs">
+        <div className="flex flex-col gap-2 min-h-0 overflow-hidden">
+          <div className="card shrink-0 grid grid-cols-2 gap-x-2 gap-y-1.5 p-2 text-xs">
             {[
               {
                 label: zh ? "显示风格" : "Layout",
@@ -648,8 +770,8 @@ export const LiveRadarView: React.FC<Props> = ({
                 ],
               },
             ].map((ctl) => (
-              <label key={ctl.label} className="block">
-                <span className="block text-[10px] font-semibold text-[var(--text-muted)] mb-0.5">{ctl.label}</span>
+              <label key={ctl.label} className="block min-w-0">
+                <span className="block text-[10px] font-semibold text-[var(--text-muted)] mb-0.5 truncate">{ctl.label}</span>
                 <select value={ctl.value} onChange={(e) => ctl.set(e.target.value)} className="field w-full py-1 px-2">
                   {ctl.opts.map(([v, l]) => (
                     <option key={v} value={v}>
@@ -662,9 +784,9 @@ export const LiveRadarView: React.FC<Props> = ({
           </div>
 
           {/* Chart 1: Sorted Team Line Chart */}
-          <div className="card p-2.5">
-            <div className="flex items-center justify-between mb-1">
-              <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+          <div className="card p-2.5 flex-[3] min-h-[100px] flex flex-col overflow-hidden">
+            <div className="shrink-0 flex items-center justify-between gap-2 mb-1">
+              <div className="text-[11px] font-semibold text-[var(--text-secondary)] truncate">
                 {chartMetric === "wr"
                   ? zh
                     ? "双方加权胜率排序对比（仅可见玩家）"
@@ -673,7 +795,7 @@ export const LiveRadarView: React.FC<Props> = ({
                     ? "双方 0-10 预测评分排序对比（仅可见玩家）"
                     : "Sorted 0-10 Predicted Rating (Observed)"}
               </div>
-              <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)] shrink-0">
                 <span className="flex items-center gap-1">
                   <span className="w-2.5 h-0.5 rounded" style={{ background: tokens.friendly }} />
                   {zh ? "友方" : "Ally"}
@@ -684,7 +806,7 @@ export const LiveRadarView: React.FC<Props> = ({
                 </span>
               </div>
             </div>
-            <div className="h-36">
+            <div className="flex-1 min-h-0">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={lineSeries} margin={{ top: 6, right: 8, left: -20, bottom: 0 }}>
                   <CartesianGrid stroke={tokens.chartGrid} strokeDasharray="3 3" vertical={false} />
@@ -722,11 +844,11 @@ export const LiveRadarView: React.FC<Props> = ({
           </div>
 
           {/* Chart 2: Smooth KDE Density Distribution */}
-          <div className="card p-2.5">
-            <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
+          <div className="card p-2.5 flex-[2] min-h-[78px] flex flex-col overflow-hidden">
+            <div className="shrink-0 text-[11px] font-semibold text-[var(--text-secondary)] mb-1 truncate">
               {zh ? "双方实力核密度分布 (KDE)" : "Team Skill Density (KDE)"}
             </div>
-            <div className="h-24">
+            <div className="flex-1 min-h-0">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={kdeSeries} margin={{ top: 4, right: 8, left: 8, bottom: 0 }}>
                   <defs>
@@ -766,15 +888,15 @@ export const LiveRadarView: React.FC<Props> = ({
           </div>
 
           {/* Copyable Tactical Briefing Box */}
-          <div className="card p-2.5 flex-1 flex flex-col min-h-[120px]">
-            <div className="flex items-center justify-between mb-1.5">
-              <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+          <div className="card p-2.5 flex-[2] min-h-[86px] flex flex-col overflow-hidden">
+            <div className="shrink-0 flex items-center justify-between mb-1">
+              <span className="text-[11px] font-semibold text-[var(--text-secondary)] truncate">
                 {zh ? "局内战情播报（可复制）" : "Tactical Callout (Chat-Ready)"}
               </span>
               <button
                 onClick={handleCopyBriefing}
                 disabled={!briefing}
-                className="btn py-0.5 px-2 text-[11px]"
+                className="btn py-0.5 px-2 text-[11px] shrink-0"
                 style={copied ? { color: "var(--success)", borderColor: "var(--success)" } : undefined}
               >
                 <Copy className="w-3 h-3" />
@@ -785,14 +907,14 @@ export const LiveRadarView: React.FC<Props> = ({
               readOnly
               value={briefing}
               placeholder={zh ? "加载对局后自动生成上等马/下等马/隐藏马播报..." : "Tactical summary appears when a match loads..."}
-              className="field w-full flex-1 min-h-[70px] resize-none p-2 leading-relaxed"
+              className="field w-full flex-1 min-h-0 resize-none p-2 leading-relaxed"
             />
           </div>
         </div>
       </div>
 
       {/* Bottom Log Table + Action Buttons matching 海猴雷达 */}
-      <div className="grid grid-cols-12 gap-2.5 items-stretch">
+      <div className="shrink-0 grid grid-cols-12 gap-2.5 items-stretch">
         <div className="card col-span-7 h-[84px] flex flex-col overflow-hidden text-[11px]">
           <div className="flex items-center gap-1.5 px-2.5 py-1 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[10.5px] font-semibold text-[var(--text-muted)]">
             <ScrollText className="w-3 h-3" />

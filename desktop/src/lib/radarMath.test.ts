@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildKdeSeries,
   buildSortedComparisonSeries,
+  computeRosterMetrics,
+  formatCompactBattles,
   formatTier,
   sortTeamPlayers,
 } from "./radarMath";
@@ -93,5 +95,30 @@ describe("radarMath", () => {
     expect(kde.length).toBeGreaterThan(10);
     expect(kde.some((pt) => pt.friendly > 0)).toBe(true);
     expect(kde.some((pt) => pt.enemy > 0)).toBe(true);
+  });
+
+  it("compacts >=10k battle counts while preserving smaller counts", () => {
+    expect(formatCompactBattles(null)).toBe("-");
+    expect(formatCompactBattles(0)).toBe("0");
+    expect(formatCompactBattles(6788)).toBe("6788");
+    expect(formatCompactBattles(15533)).toBe("15.5k");
+    expect(formatCompactBattles(27906)).toBe("27.9k");
+  });
+
+  it("scales roster metrics dynamically without overflowing row height across screen sizes", () => {
+    const compact720 = computeRosterMetrics(312, 465, 12);
+    const default860 = computeRosterMetrics(420, 605, 12);
+    const full1080 = computeRosterMetrics(658, 775, 12);
+    const ultrawide1440 = computeRosterMetrics(900, 1135, 12);
+
+    for (const m of [compact720, default860, full1080, ultrawide1440]) {
+      expect(m.badgeH).toBeLessThan(m.rowHeight);
+      expect(m.nameFs + m.shipFs).toBeLessThan(m.rowHeight);
+    }
+
+    expect(compact720.nameFs).toBeLessThan(default860.nameFs);
+    expect(default860.nameFs).toBeLessThan(full1080.nameFs);
+    expect(full1080.badgeH).toBeLessThanOrEqual(48);
+    expect(ultrawide1440.nameFs).toBeLessThanOrEqual(15.5);
   });
 });
