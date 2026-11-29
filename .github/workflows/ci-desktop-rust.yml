@@ -1,0 +1,68 @@
+name: Desktop Rust CI
+
+on:
+  pull_request:
+    branches: ["main", "dev"]
+    paths:
+      - "desktop/src-tauri/**"
+      - ".github/workflows/ci-desktop-rust.yml"
+      - ".github/workflows/build-windows-client.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-desktop-rust-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # Keep in sync with desktop/src-tauri/rust-toolchain.toml and .github/workflows/build-windows-client.yml
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  rust:
+    name: Desktop Rust Unit Tests (Windows)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Windows Dev Drive (ReFS)
+        uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 12GB
+          drive-path: ${{ runner.temp }}\dev_drive.vhdx
+          mount-path: ${{ github.workspace }}/../dev-drive
+          workspace-copy: true
+          trusted-dev-drive: true
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}\.cargo
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
+          shared-key: windows-tauri
+          save-if: false
+
+      - name: Ensure placeholder frontendDist for Tauri compile-time check
+        shell: pwsh
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
+        run: |
+          New-Item -ItemType Directory -Force "desktop/dist" | Out-Null
+          if (-not (Test-Path "desktop/dist/index.html")) {
+            Set-Content "desktop/dist/index.html" "<!doctype html><html><body></body></html>" -Encoding UTF8
+          }
+
+      - name: Run Rust unit tests (reusing shared release dependency cache)
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri
+        env:
+          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
+        run: cargo test --release --features tauri/custom-protocol

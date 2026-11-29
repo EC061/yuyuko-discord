@@ -5,11 +5,6 @@ on:
     branches: ["main", "dev"]
     paths:
       - "desktop/**"
-  pull_request:
-    branches: ["main", "dev"]
-    paths:
-      - "desktop/**"
-      - ".github/workflows/build-windows-client.yml"
   workflow_dispatch:
     inputs:
       bump:
@@ -31,117 +26,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-client-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.ref == 'refs/heads/main' && 'release' || github.ref_name) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/dev' }}
+  group: windows-client-${{ github.ref == 'refs/heads/main' && 'release' || github.ref_name }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 
 env:
-  # Keep in sync with desktop/src-tauri/rust-toolchain.toml
+  # Keep in sync with desktop/src-tauri/rust-toolchain.toml and .github/workflows/ci-desktop-rust.yml
   RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # PR CI ONLY (fast path-filtered checks — no NSIS bundling on PRs)
-  # ---------------------------------------------------------------------------
-  pr-detect:
-    name: Detect Desktop Changes
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      frontend: ${{ steps.filter.outputs.frontend }}
-      rust: ${{ steps.filter.outputs.rust }}
-      workflow: ${{ steps.filter.outputs.workflow }}
-    steps:
-      - uses: dorny/paths-filter@v4
-        id: filter
-        with:
-          predicate-quantifier: "some-with-excludes"
-          filters: |
-            frontend:
-              - 'desktop/**'
-              - '!desktop/src-tauri/**'
-              - '!**/*.md'
-            rust:
-              - 'desktop/src-tauri/**'
-            workflow:
-              - '.github/workflows/build-windows-client.yml'
-
-  pr-frontend:
-    name: Desktop Frontend CI (Typecheck, Vitest & Vite)
-    needs: pr-detect
-    if: github.event_name == 'pull_request' && (needs.pr-detect.outputs.frontend == 'true' || needs.pr-detect.outputs.workflow == 'true')
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: "desktop/package-lock.json"
-
-      - name: Install frontend dependencies, test & build
-        working-directory: desktop
-        run: |
-          npm ci
-          npm test
-          npm run build
-
-  pr-rust:
-    name: Desktop Rust Unit Tests (Windows)
-    needs: pr-detect
-    if: github.event_name == 'pull_request' && (needs.pr-detect.outputs.rust == 'true' || needs.pr-detect.outputs.workflow == 'true')
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set up Windows Dev Drive (ReFS)
-        uses: samypr100/setup-dev-drive@v4
-        with:
-          drive-size: 12GB
-          drive-path: ${{ runner.temp }}\dev_drive.vhdx
-          mount-path: ${{ github.workspace }}/../dev-drive
-          workspace-copy: true
-          trusted-dev-drive: true
-          env-mapping: |
-            CARGO_HOME,{{ DEV_DRIVE }}\.cargo
-
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
-          shared-key: windows-tauri
-          save-if: false
-
-      - name: Ensure placeholder frontendDist for Tauri compile-time check
-        shell: pwsh
-        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
-        run: |
-          New-Item -ItemType Directory -Force "desktop/dist" | Out-Null
-          if (-not (Test-Path "desktop/dist/index.html")) {
-            Set-Content "desktop/dist/index.html" "<!doctype html><html><body></body></html>" -Encoding UTF8
-          }
-
-      - name: Run Rust unit tests (reusing shared release dependency cache)
-        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri
-        env:
-          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
-          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
-        run: cargo test --release --features tauri/custom-protocol
-
   # Manual on-demand unsigned installer (workflow_dispatch with publish_release=false)
   build-unsigned:
     name: Windows x64 On-Demand Unsigned Installer

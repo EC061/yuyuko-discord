@@ -1,0 +1,41 @@
+name: Desktop Frontend CI
+
+on:
+  pull_request:
+    branches: ["main", "dev"]
+    paths:
+      - "desktop/**"
+      - "!desktop/src-tauri/**"
+      - "!desktop/**/*.md"
+      - ".github/workflows/ci-desktop-frontend.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-desktop-frontend-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Desktop Frontend CI (Typecheck, Vitest & Vite)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "desktop/package-lock.json"
+
+      - name: Install frontend dependencies, test & build
+        working-directory: desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
