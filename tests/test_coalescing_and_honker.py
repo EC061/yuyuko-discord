@@ -285,18 +285,20 @@ async def test_incomplete_division_defers_finalize_while_third_squadmate_diff_is
     assert o1.match_group_id == o2.match_group_id
     assert o2.finalized_immediately is False
 
-    # Simulate 3rd squadmate currently waiting on a ShipsStatsLagError retry -> must defer!
-    runner._retrying_polls[("na", 1003)] = time.monotonic() + 15.0
-    assert await runner._maybe_defer_incomplete_group(o1.match_group_id, allow_final_recheck=False) is True
+    # Simulate 3rd squadmate currently waiting on a ShipsStatsLagError retry -> must defer with 'inflight'!
+    poller.mark_retry_pending("na", 1003, 15.0)
+    assert poller.has_pending_retry("na", 1003) is True
+    assert await runner._maybe_defer_incomplete_group(o1.match_group_id, allow_final_recheck=False) == "inflight"
 
     # Once the 3rd squadmate's diff finishes and joins, group immediately finalizes with all 3!
+    poller.clear_retry_pending("na", 1003)
     o3 = repo.record_battle_and_coalesce(
         _make_record(account_id=1003, nickname="P3", ship_id=4282267600, ship_tier=10, battle_type="pvp_div3", battle_time=t0)
     )
     assert o3.match_group_id == o1.match_group_id
     assert o3.finalized_immediately is True
     assert o3.member_count == 3
-    assert await runner._maybe_defer_incomplete_group(o1.match_group_id, allow_final_recheck=True) is False
+    assert await runner._maybe_defer_incomplete_group(o1.match_group_id, allow_final_recheck=True) is None
 
     await wg.aclose()
     await pr_client.aclose()

@@ -1,6 +1,6 @@
 [package]
 name = "wows-stats-police"
-version = "0.0.1"
+version = "0.0.3"
 description = "水表警察 WoWS Stats Police — Windows Desktop Stats Client & Live Match Radar"
 authors = ["ec061"]
 edition = "2021"

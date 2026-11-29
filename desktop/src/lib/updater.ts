@@ -44,6 +44,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const busyRef = useRef(false);
   const seenVersionRef = useRef<string | null>(null);
+  const failedInstallVersionRef = useRef<string | null>(null);
 
   // Return "up_to_date" back to "idle" ("Check for Updates") after 30 seconds
   useEffect(() => {
@@ -57,8 +58,10 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
   const runCheck = useCallback(async (silent: boolean) => {
     if (busyRef.current) return;
     busyRef.current = true;
-    if (!silent) setPhase("checking");
-    setError(null);
+    if (!silent) {
+      setPhase("checking");
+      setError(null);
+    }
     try {
       const found = await checkForAppUpdate();
       setLastCheckedAt(Date.now());
@@ -66,13 +69,22 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
       if (found) {
         const isNewerDiscovery = seenVersionRef.current !== found.version;
         seenVersionRef.current = found.version;
-        setPhase("available");
-        if (!silent || isNewerDiscovery) {
-          setBannerDismissed(false);
+        if (isNewerDiscovery) {
+          failedInstallVersionRef.current = null;
+        }
+        const keepInstallError = silent && !isNewerDiscovery && failedInstallVersionRef.current === found.version;
+        if (!keepInstallError) {
+          setError(null);
+          setPhase("available");
+          if (!silent || isNewerDiscovery) {
+            setBannerDismissed(false);
+          }
         }
       } else {
+        setError(null);
         seenVersionRef.current = null;
-        setPhase(silent ? "idle" : "up_to_date");
+        failedInstallVersionRef.current = null;
+        setPhase((cur) => (silent ? (cur === "up_to_date" ? cur : "idle") : "up_to_date"));
       }
     } catch (e) {
       if (!silent) {
@@ -104,6 +116,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
     busyRef.current = true;
     setPhase("installing");
     setError(null);
+    failedInstallVersionRef.current = null;
     setDownloaded(0);
     setTotal(null);
     try {
@@ -113,8 +126,10 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
       });
       // On success the process relaunches; nothing more to do here.
     } catch (e) {
+      failedInstallVersionRef.current = update.version;
       setError(String(e));
       setPhase("error");
+      setBannerDismissed(false);
     } finally {
       busyRef.current = false;
     }

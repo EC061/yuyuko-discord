@@ -104,7 +104,7 @@ async def run_app(settings: Settings) -> None:
     events = EventBus()
     mailer = MailerService(settings)
     auth = AuthService(settings, accounts_repo, mailer)
-    radar = RadarService(repo, accounts_repo, wg, events)
+    radar = RadarService(repo, accounts_repo, wg, events, default_guild_id=settings.default_guild_id)
     renderer = CardRenderer(settings, i18n)
     poller = PollerService(settings, repo, wg, pr_client)
 

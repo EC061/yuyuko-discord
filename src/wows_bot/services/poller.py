@@ -32,6 +32,7 @@ class PollerService:
         self.wg = wg_client
         self.pr_client = pr_client
         self._in_flight_diffs: set[tuple[str, int]] = set()
+        self._retrying_polls: dict[tuple[str, int], float] = {}
 
     async def sync_reference_data(self) -> None:
         """Refresh PR expected values and WG ship encyclopedia (offloaded to thread)."""
@@ -108,10 +109,9 @@ class PollerService:
 
             if needs_seed or has_new_battle:
                 key = (realm, aid)
-                if key in self._in_flight_diffs:
+                if key in self._in_flight_diffs or self.has_pending_retry(realm, aid):
                     continue
                 if poll_q is not None:
-                    self._in_flight_diffs.add(key)
                     poll_q.enqueue(
                         {
                             "type": "fetch_player_diff",
@@ -119,8 +119,10 @@ class PollerService:
                             "account_id": aid,
                             "nickname": nickname,
                             "last_battle_time": last_bt,
+                            "first_seen_at": int(time.time()),
                         }
                     )
+                    self._in_flight_diffs.add(key)
                     enqueued += 1
             elif nickname != tracked.nickname or tracked.hidden_profile:
                 self.repo.update_tracked_account_poll_state(
@@ -134,6 +136,26 @@ class PollerService:
     def has_in_flight_diff(self, realm: Realm, account_id: int) -> bool:
         return (realm, account_id) in self._in_flight_diffs
 
+    def mark_retry_pending(self, realm: Realm, account_id: int, ttl_s: float) -> None:
+        now = time.monotonic()
+        expired = [k for k, exp in self._retrying_polls.items() if exp <= now]
+        for k in expired:
+            self._retrying_polls.pop(k, None)
+        self._retrying_polls[(realm, account_id)] = now + max(1.0, ttl_s)
+
+    def clear_retry_pending(self, realm: Realm, account_id: int) -> None:
+        self._retrying_polls.pop((realm, account_id), None)
+
+    def has_pending_retry(self, realm: Realm, account_id: int) -> bool:
+        key = (realm, account_id)
+        exp = self._retrying_polls.get(key)
+        if exp is None:
+            return False
+        if exp <= time.monotonic():
+            self._retrying_polls.pop(key, None)
+            return False
+        return True
+
     async def process_player_diff(
         self,
         realm: Realm,
@@ -141,14 +163,21 @@ class PollerService:
         *,
         nickname: str | None = None,
         last_battle_time: int | None = None,
+        first_seen_at: int | None = None,
     ) -> list[int]:
         """Fetch per-ship stats, compute diffs, and commit snapshot + battles + outbox atomically."""
+        key = (realm, account_id)
+        self._in_flight_diffs.add(key)
         try:
             return await self._process_player_diff_inner(
-                realm, account_id, nickname=nickname, last_battle_time=last_battle_time
+                realm,
+                account_id,
+                nickname=nickname,
+                last_battle_time=last_battle_time,
+                first_seen_at=first_seen_at,
             )
         finally:
-            self._in_flight_diffs.discard((realm, account_id))
+            self._in_flight_diffs.discard(key)
 
     async def _process_player_diff_inner(
         self,
@@ -157,6 +186,7 @@ class PollerService:
         *,
         nickname: str | None,
         last_battle_time: int | None,
+        first_seen_at: int | None,
     ) -> list[int]:
         tracked = self.repo.get_tracked_account(realm, account_id)
         if tracked is None:
@@ -230,11 +260,19 @@ class PollerService:
             expected_map=expected_map,
         )
 
-        # WG /account/info last_battle_time can advance 5-30s before /ships/stats reflects it.
-        # Do NOT advance watermark while fresh (<90s); retry shortly instead of losing the battle!
+        # WG /account/info last_battle_time (battle START time) can advance 5-30s before /ships/stats reflects it.
+        # Because a normal 5-20m battle finishes with (now - last_battle_time) around 300-1350s, use
+        # first_seen_at (when the poller first observed the new last_battle_time) to retry ~3x (45s) before
+        # advancing the watermark for untracked modes (Co-op/Ops/Brawl/Clan).
         if not deltas and last_battle_time > tracked.last_battle_time:
-            age_s = time.time() - last_battle_time
-            if 0 <= age_s < 90:
+            now_f = time.time()
+            battle_age_s = now_f - last_battle_time
+            if first_seen_at is not None:
+                seen_age_s = now_f - first_seen_at
+                is_fresh_lag = 0 <= seen_age_s < 45 and 0 <= battle_age_s < 2100
+            else:
+                is_fresh_lag = 0 <= battle_age_s < 90
+            if is_fresh_lag:
                 raise ShipsStatsLagError(
                     f"WG ships/stats lagging behind last_battle_time for {realm}:{account_id}"
                 )

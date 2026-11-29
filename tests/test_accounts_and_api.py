@@ -634,7 +634,14 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
         # Create a Discord-linked user with real Discord bindings, then delete account:
         # verify ALL child rows are deleted while real Discord user_bindings survive!
         disc_uid = "555666777"
-        container.repo.bind_account(discord_user_id=disc_uid, realm="eu", account_id=4401, nickname="KeepDiscordBotData")
+        container.repo.bind_account(
+            discord_user_id=disc_uid,
+            realm="eu",
+            account_id=4401,
+            nickname="KeepDiscordBotData",
+            guild_id="guild-main",
+            auto_post_channel_id="chan-main",
+        )
         disc_user = container.accounts.upsert_discord_account(
             discord_user_id=disc_uid,
             discord_username="disc_member",
@@ -654,10 +661,21 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
         # Real Discord bot binding MUST still exist!
         kept = container.repo.get_default_binding(disc_uid)
         assert kept is not None and kept.nickname == "KeepDiscordBotData"
-        # Discord-bot-bound member (even without desktop app_accounts row) counts as a verified guildmate!
-        assert 4401 in container.accounts.get_verified_guildmate_account_ids("eu")
-        # But a banned/unapproved desktop account linked to a Discord ID is excluded
-        container.repo.bind_account(discord_user_id="888999000", realm="eu", account_id=4403, nickname="UnapprovedDisc")
+        # Guild-subscribed Discord-bot member counts as a verified guildmate for that guild!
+        assert 4401 in container.accounts.get_verified_guildmate_account_ids("eu", default_guild_id="guild-main")
+        assert 4401 not in container.accounts.get_verified_guildmate_account_ids("eu", default_guild_id="other-guild")
+        # DM-only Discord binding (no tracked_subscriptions) does NOT spoof guildmate badge!
+        container.repo.bind_account(discord_user_id="777111222", realm="eu", account_id=4404, nickname="DmOutsider")
+        assert 4404 not in container.accounts.get_verified_guildmate_account_ids("eu")
+        # And a banned/unapproved desktop account linked to a Discord ID is excluded
+        container.repo.bind_account(
+            discord_user_id="888999000",
+            realm="eu",
+            account_id=4403,
+            nickname="UnapprovedDisc",
+            guild_id="guild-main",
+            auto_post_channel_id="chan-main",
+        )
         container.accounts.upsert_discord_account(
             discord_user_id="888999000",
             discord_username="unapproved_disc",
@@ -666,7 +684,7 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
             is_approved=False,
             is_admin=False,
         )
-        assert 4403 not in container.accounts.get_verified_guildmate_account_ids("eu")
+        assert 4403 not in container.accounts.get_verified_guildmate_account_ids("eu", default_guild_id="guild-main")
 
         # Delete synthetic app:<user_id> user -> synthetic bindings cleaned too!
         assert client.delete(f"/api/v1/admin/accounts/{user_id}", headers=admin_headers).status_code == 200
