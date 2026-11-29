@@ -320,7 +320,8 @@ export const App: React.FC = () => {
               ev.match.status === "partial";
             if (
               hasResults &&
-              (!curMatch || curMatch.id === ev.match.id) &&
+              curMatch &&
+              curMatch.id === ev.match.id &&
               activeTabRef.current === "radar" &&
               autoSwitchedPostgameMatchIdRef.current !== ev.match.id
             ) {

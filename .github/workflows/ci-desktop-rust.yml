@@ -30,7 +30,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify RUST_TOOLCHAIN matches rust-toolchain.toml
+      - name: Verify RUST_TOOLCHAIN matches rust-toolchain.toml and release workflow
         shell: pwsh
         run: |
           $toml = Get-Content "desktop/src-tauri/rust-toolchain.toml" -Raw
@@ -40,10 +40,20 @@ jobs:
           }
           $tomlVer = $Matches[1]
           if ($tomlVer -ne $env:RUST_TOOLCHAIN) {
-            Write-Error "RUST_TOOLCHAIN ($($env:RUST_TOOLCHAIN)) does not match rust-toolchain.toml ($tomlVer)"
+            Write-Error "ci-desktop-rust.yml RUST_TOOLCHAIN ($($env:RUST_TOOLCHAIN)) does not match rust-toolchain.toml ($tomlVer)"
             exit 1
           }
-          Write-Host "Verified Rust toolchain sync: $tomlVer"
+          $relWf = Get-Content ".github/workflows/build-windows-client.yml" -Raw
+          if ($relWf -notmatch 'RUST_TOOLCHAIN:\s*"([^"]+)"') {
+            Write-Error "Could not parse RUST_TOOLCHAIN from .github/workflows/build-windows-client.yml"
+            exit 1
+          }
+          $relVer = $Matches[1]
+          if ($relVer -ne $tomlVer) {
+            Write-Error "build-windows-client.yml RUST_TOOLCHAIN ($relVer) does not match rust-toolchain.toml ($tomlVer)"
+            exit 1
+          }
+          Write-Host "Verified Rust toolchain sync across toml, PR CI, and release workflow: $tomlVer"
 
       - name: Set up Windows Dev Drive (ReFS)
         uses: samypr100/setup-dev-drive@v4

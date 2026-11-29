@@ -184,6 +184,18 @@ class WorkerRunner:
                     enqueued,
                 )
                 return "rechecked"
+            # Re-check after awaiting poll_realm in case periodic poll queued a squadmate concurrently.
+            if any(
+                self.poller.has_in_flight_diff(realm, aid) or self.poller.has_pending_retry(realm, aid)
+                for aid in missing_related
+            ):
+                logger.info(
+                    "Deferring finalize for match_group #{} ({}/{}): squadmate diff queued concurrently",
+                    mg_id,
+                    len(member_ids),
+                    expected_div,
+                )
+                return "inflight"
         return None
 
     async def _consume_poll_queue(self) -> None:

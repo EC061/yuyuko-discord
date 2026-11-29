@@ -125,7 +125,7 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "${BEFORE_SHA}" "${AFTER_SHA}" | grep -qE '^(desktop/|\.github/workflows/build-windows-client\.yml$)'; then
+          if ! git diff --quiet "${BEFORE_SHA}" "${AFTER_SHA}" -- desktop/ .github/workflows/build-windows-client.yml; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "No desktop changes in this dev push; skipping release-dev."
@@ -448,12 +448,17 @@ jobs:
           shared-key: windows-tauri
           save-if: true
 
-      - name: Install frontend dependencies & verify tests
+      - name: Install frontend dependencies
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
-        run: |
-          npm ci
-          npm test
-          npm run build
+        run: npm ci
+
+      - name: Run frontend unit tests before signing release
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
+        run: npm test
+
+      - name: Build frontend production bundle before signing release
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
+        run: npm run build
 
       - name: Run Rust unit tests before signing release
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri

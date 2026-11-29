@@ -112,7 +112,6 @@ class PollerService:
                 if key in self._in_flight_diffs or self.has_pending_retry(realm, aid):
                     continue
                 if poll_q is not None:
-                    self._in_flight_diffs.add(key)
                     poll_q.enqueue(
                         {
                             "type": "fetch_player_diff",
@@ -122,6 +121,7 @@ class PollerService:
                             "last_battle_time": last_bt,
                         }
                     )
+                    self._in_flight_diffs.add(key)
                     enqueued += 1
             elif nickname != tracked.nickname or tracked.hidden_profile:
                 self.repo.update_tracked_account_poll_state(

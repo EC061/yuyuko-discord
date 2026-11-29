@@ -689,7 +689,6 @@ class RadarService:
             return False
         status = match_doc.get("status")
         now = int(time.time())
-        reopened_partial = False
         if status == "partial":
             created_at = int(match_doc.get("created_at") or now)
             if now - created_at > 86400:
@@ -705,12 +704,25 @@ class RadarService:
             # Preserve original ended_at; extend only the retry deadline for this bounded rescue window.
             match_doc["deadline_at"] = now + 300
             match_doc["coverage"] = _compute_coverage(match_doc["players"], unsupported_mode=False)
-            self.accounts.save_live_match(match_doc)
+            # Save reopened match and enqueue its recurring rescue job atomically in one transaction.
+            with self.accounts.db.transaction() as tx:
+                self.accounts.save_live_match(match_doc, tx=tx)
+                self.repo.dbm.postgame_queue.enqueue(
+                    {
+                        "type": "poll_postgame",
+                        "match_id": match_id,
+                        "attempt": 1,
+                        "lang": lang,
+                        "single_shot": False,
+                    },
+                    tx=tx,
+                    delay=1.5,
+                )
             self.events.publish_to_account(
                 match_doc["owner_account_id"],
                 {"type": "postgame.updated", "match": serialize_match_for_client(match_doc)},
             )
-            reopened_partial = True
+            return True
         elif status != "post_pending":
             # Reject "live" (Stage 2 still hydrating snapshots), "completed", and "unsupported_mode".
             return False
@@ -719,9 +731,9 @@ class RadarService:
             {
                 "type": "poll_postgame",
                 "match_id": match_id,
-                "attempt": 1 if reopened_partial else 0,
+                "attempt": 0,
                 "lang": lang,
-                "single_shot": not reopened_partial,
+                "single_shot": True,
             },
             delay=1.5,
         )
@@ -798,8 +810,8 @@ class RadarService:
             pop_baselines = self.accounts.get_ship_population_baselines()
 
             # Attribution upper bound: WG last_battle_time is battle start time (~started_at + 28..80s).
-            # Any battle recorded >30 min after started_at belongs to a later match (prevents rescue misattribution).
-            max_valid_lbt = started_at + 1800
+            # Any battle starting >5 min after started_at belongs to a later match (prevents rescue misattribution).
+            max_valid_lbt = started_at + 300
 
             for p in pending_players:
                 aid = int(p["account_id"])
@@ -917,6 +929,7 @@ class RadarService:
         e_votes_by_aid: dict[int, bool] = {}
         public_aids: set[int] = set()
         self_exact_win: bool | None = None
+        self_aid: int | None = None
         for p in players:
             aid_raw = p.get("account_id")
             if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
@@ -927,10 +940,19 @@ class RadarService:
                 won = bool(p["actual_win"])
                 if p.get("is_self"):
                     self_exact_win = won
+                    self_aid = aid_int
                 if p.get("team") == "friendly":
                     f_votes_by_aid.setdefault(aid_int, won)
                 elif p.get("team") == "enemy":
                     e_votes_by_aid.setdefault(aid_int, won)
+
+        # Exclude any account appearing on both teams so it can never count twice toward quorum.
+        conflict_aids = set(f_votes_by_aid) & set(e_votes_by_aid)
+        for aid_int in conflict_aids:
+            f_votes_by_aid.pop(aid_int, None)
+            e_votes_by_aid.pop(aid_int, None)
+        if self_aid is not None and self_aid in conflict_aids:
+            self_exact_win = None
 
         f_wins = list(f_votes_by_aid.values())
         e_wins = list(e_votes_by_aid.values())

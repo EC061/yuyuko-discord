@@ -219,7 +219,13 @@ export const PostGameView: React.FC<Props> = ({
                             className="chip"
                             style={{ color: "var(--warning)", background: "color-mix(in srgb, var(--warning) 14%, transparent)" }}
                           >
-                            {zh ? `${p.actual_battles_delta}局均值` : `${p.actual_battles_delta}g avg`}
+                            {p.actual_battles_delta > 1
+                              ? zh
+                                ? `${p.actual_battles_delta}局均值`
+                                : `${p.actual_battles_delta}g avg`
+                              : zh
+                                ? "多局稀释"
+                                : "Diluted"}
                           </span>
                         )}
                       </div>
@@ -466,7 +472,9 @@ export const PostGameView: React.FC<Props> = ({
               const hasFrags = exactSquad.some((p) => p.actual_frags !== null);
               const totalFrags = exactSquad.reduce((sum, p) => sum + (p.actual_frags ?? 0), 0);
               const resolvedCount = exactSquad.length;
-              const isSoloMode = ["pvp_solo", "rank_solo", "ranked"].includes((match.match_group || "").toLowerCase());
+              const isSoloMode = ["pvp_solo", "rank_solo", "ranked", "rank", "ranked_solo"].includes(
+                (match.match_group || "").toLowerCase()
+              );
               const title =
                 !isSoloMode && squadPlayers.length <= 3
                   ? zh
@@ -560,7 +568,13 @@ export const PostGameView: React.FC<Props> = ({
                                   className="chip"
                                   style={{ color: "var(--warning)", background: "color-mix(in srgb, var(--warning) 14%, transparent)" }}
                                 >
-                                  {zh ? `${p.actual_battles_delta}局均值` : `${p.actual_battles_delta}g avg`}
+                                  {p.actual_battles_delta > 1
+                                    ? zh
+                                      ? `${p.actual_battles_delta}局均值`
+                                      : `${p.actual_battles_delta}g avg`
+                                    : zh
+                                      ? "多局稀释"
+                                      : "Diluted"}
                                 </span>
                               )}
                             </div>

@@ -798,7 +798,7 @@ async def test_postgame_outcome_requires_quorum_and_uses_majority_vote(tmp_path:
                             str(aid): {
                                 "account_id": aid,
                                 "hidden_profile": False,
-                                "last_battle_time": now + 300,
+                                "last_battle_time": now + 60,
                                 "statistics": {"pvp": {"battles": 101}},
                             }
                             for aid in (101, 102, 103, 202, 203)

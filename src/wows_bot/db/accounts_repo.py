@@ -1457,6 +1457,7 @@ class AccountsRepository:
             JOIN tracked_subscriptions ts
               ON ts.realm = ub.realm
               AND ts.account_id = ub.account_id
+              AND ts.subscribed_by_user_id = ub.discord_user_id
               AND ts.enabled = 1
             WHERE ub.realm = ?
               AND ub.discord_user_id NOT LIKE 'app:%'
@@ -1583,16 +1584,17 @@ class AccountsRepository:
         )
         return self._decode_live_match(rows[0]) if rows else None
 
-    def save_live_match(self, match: dict[str, Any]) -> None:
+    def save_live_match(self, match: dict[str, Any], *, tx: Any | None = None) -> None:
         now = int(time.time())
-        with self.db.transaction() as tx:
-            owner_exists = tx.query(
+
+        def _write(cur_tx: Any) -> None:
+            owner_exists = cur_tx.query(
                 "SELECT 1 AS ok FROM app_accounts WHERE id = ?",
                 [match["owner_account_id"]],
             )
             if not owner_exists:
                 return
-            tx.execute(
+            cur_tx.execute(
                 """
                 INSERT INTO live_matches (
                     id, owner_account_id, ingest_idempotency_key, correlation_key, realm,
@@ -1633,6 +1635,12 @@ class AccountsRepository:
                     now,
                 ],
             )
+
+        if tx is not None:
+            _write(tx)
+        else:
+            with self.db.transaction() as new_tx:
+                _write(new_tx)
 
     def get_live_match_for_owner(self, match_id: str, owner_account_id: str) -> dict[str, Any] | None:
         rows = self.db.query(

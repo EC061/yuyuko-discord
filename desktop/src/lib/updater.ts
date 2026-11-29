@@ -63,17 +63,20 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
     }
     try {
       const found = await checkForAppUpdate();
-      setError(null);
       setLastCheckedAt(Date.now());
       setUpdate(found);
       if (found) {
         const isNewerDiscovery = seenVersionRef.current !== found.version;
         seenVersionRef.current = found.version;
-        setPhase("available");
         if (!silent || isNewerDiscovery) {
+          setError(null);
+          setPhase("available");
           setBannerDismissed(false);
+        } else {
+          setPhase((cur) => (cur === "error" ? cur : "available"));
         }
       } else {
+        setError(null);
         seenVersionRef.current = null;
         setPhase((cur) => (silent ? (cur === "up_to_date" ? cur : "idle") : "up_to_date"));
       }
