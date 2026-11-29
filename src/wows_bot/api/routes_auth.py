@@ -406,6 +406,7 @@ async def unlink_discord(
 ) -> dict[str, Any]:
     try:
         updated = container.accounts.unlink_discord_account(account.id)
+        container.events.publish_to_account(account.id, {"type": "account.revoked"})
         return {"account": container.auth.public_account_dict(updated)}
     except AccountConflictError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

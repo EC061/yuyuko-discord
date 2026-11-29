@@ -354,10 +354,7 @@ export const App: React.FC = () => {
       if (pathStatus.valid && pathStatus.path) {
         try {
           const existing = await startWowsWatcher(pathStatus.path);
-          if (cancelled) {
-            void stopWowsWatcher();
-            return;
-          }
+          if (cancelled) return;
           setWatcherActive(true);
           pushLog(
             latestLangRef.current === "zh"

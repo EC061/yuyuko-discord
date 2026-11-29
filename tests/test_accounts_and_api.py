@@ -701,3 +701,23 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
         assert all(code not in str(entry["detail"]) for entry in audit)
     finally:
         dbm.close()
+
+
+async def test_event_bus_revocation_never_evicted_under_queue_saturation() -> None:
+    bus = EventBus(max_queue_size=4)
+    async with bus.subscribe("acc_sat") as q:
+        for i in range(10):
+            bus.publish_to_account("acc_sat", {"type": "feed.battle_finalized", "seq": i})
+        # Publish two distinct control frames while queue is completely full
+        bus.publish_to_account("acc_sat", {"type": "session.revoked", "family_id": "fam_a"})
+        bus.publish_to_account("acc_sat", {"type": "session.revoked", "family_id": "fam_b"})
+        # Flood more normal events afterward
+        for i in range(10, 20):
+            bus.publish_to_account("acc_sat", {"type": "feed.battle_finalized", "seq": i})
+
+        drained = []
+        while not q.empty():
+            drained.append(q.get_nowait())
+        assert drained[0] == {"type": "session.revoked", "family_id": "fam_a"}
+        assert drained[1] == {"type": "session.revoked", "family_id": "fam_b"}
+        assert len(drained) == 4

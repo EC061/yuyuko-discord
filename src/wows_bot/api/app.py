@@ -160,40 +160,39 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                 return
 
             initial_tv = account.token_version
+
+            def _is_ws_authorized() -> bool:
+                cur = container.accounts.get_account_by_id(account.id)
+                return (
+                    cur is not None
+                    and cur.is_active
+                    and cur.is_approved
+                    and cur.token_version == initial_tv
+                    and (
+                        family_id is None
+                        or container.accounts.is_session_family_active(cur.id, family_id)
+                    )
+                )
+
             # Subscribe BEFORE re-checking DB state and sending auth.ok so no revocation in flight is missed
             async with container.events.subscribe(account.id) as queue:
-                fresh = container.accounts.get_account_by_id(account.id)
-                if (
-                    fresh is None
-                    or not fresh.is_active
-                    or not fresh.is_approved
-                    or fresh.token_version != initial_tv
-                    or (
-                        family_id is not None
-                        and not container.accounts.is_session_family_active(fresh.id, family_id)
-                    )
-                ):
+                if not _is_ws_authorized():
                     await ws.close(code=4401, reason="session_revoked")
                     return
 
-                await ws.send_json({"type": "auth.ok", "account_id": fresh.id})
+                await ws.send_json({"type": "auth.ok", "account_id": account.id})
 
                 async def _ping_reader() -> str:
                     while True:
-                        msg = await ws.receive_json()
+                        try:
+                            msg = await asyncio.wait_for(ws.receive_json(), timeout=30.0)
+                        except TimeoutError:
+                            # Server-driven periodic DB revalidation even for silent clients
+                            if not _is_ws_authorized():
+                                return "revoked"
+                            continue
                         if isinstance(msg, dict) and msg.get("type") == "ping":
-                            # Periodically revalidate account & session family against SQLite
-                            cur = container.accounts.get_account_by_id(account.id)
-                            if (
-                                cur is None
-                                or not cur.is_active
-                                or not cur.is_approved
-                                or cur.token_version != initial_tv
-                                or (
-                                    family_id is not None
-                                    and not container.accounts.is_session_family_active(cur.id, family_id)
-                                )
-                            ):
+                            if not _is_ws_authorized():
                                 return "revoked"
                             await ws.send_json({"type": "pong"})
 
@@ -227,6 +226,11 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                                 await ws.close(code=4401, reason="session_revoked")
                                 return
                             continue
+                        # Verify account/session is still valid in SQLite before forwarding any event
+                        if not _is_ws_authorized():
+                            await ws.send_json({"type": "account.revoked"})
+                            await ws.close(code=4401, reason="session_revoked")
+                            return
                         await ws.send_json(event)
                 finally:
                     if get_task is not None and not get_task.done():

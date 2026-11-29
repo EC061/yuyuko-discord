@@ -34,33 +34,39 @@ class EventBus:
             return
         is_control = event.get("type") in ("account.revoked", "session.revoked")
         for q in list(queues):
-            if is_control:
-                # Guarantee revocation control frames are never dropped or evicted by a full queue
-                while q.full():
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                with contextlib.suppress(asyncio.QueueFull):
+            if not is_control:
+                try:
                     q.put_nowait(event)
-                continue
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                # Drop oldest non-control message; preserve any pending revocation frame
-                drained: list[dict[str, Any]] = []
-                while not q.empty():
-                    try:
-                        drained.append(q.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
-                controls = [m for m in drained if m.get("type") in ("account.revoked", "session.revoked")]
-                others = [m for m in drained if m.get("type") not in ("account.revoked", "session.revoked")]
-                if others:
-                    others = others[1:]
-                for m in [*controls, *others, event]:
-                    with contextlib.suppress(asyncio.QueueFull):
-                        q.put_nowait(m)
+                    continue
+                except asyncio.QueueFull:
+                    pass
+
+            # Drain and repack so control frames are ALWAYS prioritized, deduplicated,
+            # and never evicted by either normal events or subsequent control frames.
+            drained: list[dict[str, Any]] = []
+            while not q.empty():
+                try:
+                    drained.append(q.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            controls: list[dict[str, Any]] = []
+            seen_controls: set[tuple[Any, Any]] = set()
+            others: list[dict[str, Any]] = []
+            for m in (*drained, event):
+                if m.get("type") in ("account.revoked", "session.revoked"):
+                    key = (m.get("type"), m.get("family_id"))
+                    if key not in seen_controls:
+                        seen_controls.add(key)
+                        controls.append(m)
+                else:
+                    others.append(m)
+
+            max_others = max(0, self._max_queue_size - len(controls))
+            if len(others) > max_others:
+                others = others[-max_others:] if max_others > 0 else []
+            for m in (*controls, *others):
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(m)
 
     def publish_all(self, event: dict[str, Any]) -> None:
         for acc_id in list(self._by_account.keys()):

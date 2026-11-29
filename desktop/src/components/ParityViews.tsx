@@ -127,6 +127,9 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
    * a response only lands if its id is still the latest.
    */
   const reqIdRef = useRef(0);
+  const activeTabRef = useRef<ParityTab>(tab);
+  activeTabRef.current = tab;
+  const mountedRef = useRef(true);
 
   function setRealm(r: Realm) {
     realmTouchedRef.current = true;
@@ -139,7 +142,9 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
   }, [defaultRealm]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       reqIdRef.current += 1;
     };
   }, []);
@@ -277,13 +282,12 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
   }
 
   async function handleRemoveFollow(r: string, aid: number) {
-    const snap = reqIdRef.current;
     try {
       await apiRequest("DELETE", `/api/v1/follows/${r}/${aid}`);
     } catch {
       /* the reload below surfaces any persistent failure */
     }
-    if (reqIdRef.current === snap) {
+    if (mountedRef.current && activeTabRef.current === "feed") {
       await loadFeedAndFollows();
     }
   }

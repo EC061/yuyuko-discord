@@ -104,10 +104,12 @@ async def bind_wows_account(
     except WGApiError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    # Re-read account from DB to prevent stale writes if account was deleted/banned during WG lookup
+    # Re-read account from DB to prevent stale writes if account was deleted/banned/unapproved during WG lookup
     fresh = container.accounts.get_account_by_id(account.id)
     if fresh is None or not fresh.is_active:
         raise HTTPException(status_code=401, detail="account_not_active")
+    if not fresh.is_approved:
+        raise HTTPException(status_code=403, detail="account_not_approved")
     owner_id = fresh.binding_owner_id
     container.repo.bind_account(
         discord_user_id=owner_id,
@@ -136,6 +138,8 @@ async def set_language(
     fresh = container.accounts.get_account_by_id(account.id)
     if fresh is None or not fresh.is_active:
         raise HTTPException(status_code=401, detail="account_not_active")
+    if not fresh.is_approved:
+        raise HTTPException(status_code=403, detail="account_not_approved")
     container.repo.set_user_language(fresh.binding_owner_id, body.lang)
     return {"lang": body.lang}
 

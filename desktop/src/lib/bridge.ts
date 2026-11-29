@@ -291,8 +291,10 @@ export async function connectEventWebSocket(
         return;
       }
       if (ticketResp.status === 403) {
-        closed = true;
         onEvent({ type: "account.approval_changed" });
+        // Keep a slow backoff reconnect alive in case approval was already restored
+        // before /auth/me resolves; if unapproved, React's effect cleanup calls close().
+        scheduleReconnect(5000);
         return;
       }
       scheduleReconnect(8000);

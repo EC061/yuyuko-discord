@@ -671,7 +671,7 @@ impl ReplayWatcherState {
             let mut guard = self.inner.lock().unwrap();
             if guard.generation != my_gen {
                 // Another start_watching or stop_watching superseded us; drop this watcher cleanly
-                return Ok(None);
+                return Err("superseded".to_string());
             }
             guard.watcher = Some(watcher);
             guard.watched_dir = Some(watch_target);
