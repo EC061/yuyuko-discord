@@ -234,6 +234,9 @@ export interface MatchSummaryItem {
   coverage: MatchCoverage;
   summary: LiveMatch["summary"];
   player_count: number;
+  self_ship_tier?: number;
+  self_ship_name_zh?: string;
+  self_ship_name_en?: string;
 }
 
 export interface LogEntry {

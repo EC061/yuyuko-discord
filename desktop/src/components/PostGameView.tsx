@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { Crown, RefreshCw, TrendingUp, TrendingDown, Ban, Info, Clock, Trophy, ArrowRight, ShieldCheck, Swords, Inbox } from "lucide-react";
+import { Crown, RefreshCw, TrendingUp, TrendingDown, Ban, Info, Clock, Trophy, ArrowRight, ShieldCheck, Swords, Inbox, Users } from "lucide-react";
 import { formatTier, shipDisplayName } from "../lib/radarMath";
 import type { Lang, LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
 
@@ -110,6 +110,21 @@ export const PostGameView: React.FC<Props> = ({
     () => (match?.players || []).find((p) => p.is_self) || null,
     [match]
   );
+
+  const squadPlayers = useMemo(() => {
+    const allies = (match?.players || []).filter(
+      (p) =>
+        p.team === "friendly" &&
+        (p.is_self || p.is_guildmate || p.highlight_tags.includes("clanmate"))
+    );
+    return [...allies].sort((a, b) => {
+      if (a.is_self !== b.is_self) return a.is_self ? -1 : 1;
+      const ra = a.post_status === "exact" ? (a.actual_rating ?? -1) : -2;
+      const rb = b.post_status === "exact" ? (b.actual_rating ?? -1) : -2;
+      if (ra !== rb) return rb - ra;
+      return (b.actual_damage ?? -1) - (a.actual_damage ?? -1);
+    });
+  }, [match]);
 
   const sortPost = (rows: RadarPlayer[]) =>
     [...rows].sort((a, b) => {
@@ -268,7 +283,28 @@ export const PostGameView: React.FC<Props> = ({
             ? { label: zh ? "等待结算" : "Awaiting Results", short: zh ? "进行中" : "Live", color: "var(--accent-text)" }
             : status === "partial"
               ? { label: zh ? "部分结算" : "Partial", short: zh ? "部分" : "Partial", color: "var(--warning)" }
-              : { label: status, short: status, color: "var(--accent-text)" };
+              : status === "completed"
+                ? { label: zh ? "已结算" : "Completed", short: zh ? "已结算" : "Done", color: "var(--accent-text)" }
+                : { label: status, short: status, color: "var(--accent-text)" };
+
+  function renderHistoryTitle(item: MatchSummaryItem) {
+    const shipName = zh
+      ? item.self_ship_name_zh || item.self_ship_name_en
+      : item.self_ship_name_en || item.self_ship_name_zh;
+    if (shipName) {
+      return (
+        <span className="truncate flex items-baseline gap-1 min-w-0">
+          {item.self_ship_tier ? (
+            <span className="font-bold tnum shrink-0" style={{ color: "var(--warning)" }}>
+              {formatTier(item.self_ship_tier)}
+            </span>
+          ) : null}
+          <span className="truncate">{shipName}</span>
+        </span>
+      );
+    }
+    return <span className="truncate">{item.map_display_name || item.map_name || (zh ? "对局" : "Battle")}</span>;
+  }
 
   return (
     <div className="flex h-full overflow-hidden">
@@ -302,7 +338,7 @@ export const PostGameView: React.FC<Props> = ({
                 style={{ boxShadow: `inset 3px 0 0 ${om.color}` }}
               >
                 <div className="flex items-center justify-between gap-2 text-xs font-semibold">
-                  <span className="truncate">{item.map_display_name || item.map_name || "Battle"}</span>
+                  {renderHistoryTitle(item)}
                   <span
                     className="chip shrink-0"
                     style={{ color: om.color, background: `color-mix(in srgb, ${om.color} 13%, transparent)` }}
@@ -357,8 +393,17 @@ export const PostGameView: React.FC<Props> = ({
                           {om.label}
                         </div>
                         <div className="text-xs text-[var(--text-secondary)] mt-1 truncate">
-                          <b className="text-[var(--text-primary)]">{match.map_display_name || match.map_name}</b> ·{" "}
-                          {match.realm.toUpperCase()} · {match.match_group}
+                          {selfPlayer ? (
+                            <b className="text-[var(--text-primary)]">
+                              <span className="tnum" style={{ color: "var(--warning)" }}>
+                                {formatTier(selfPlayer.ship_tier)}
+                              </span>{" "}
+                              {shipDisplayName(selfPlayer, lang)}
+                            </b>
+                          ) : (
+                            <b className="text-[var(--text-primary)]">{match.map_display_name || match.map_name}</b>
+                          )}{" "}
+                          · {match.realm.toUpperCase()} · {match.match_group}
                         </div>
                       </div>
                     </div>
@@ -401,8 +446,152 @@ export const PostGameView: React.FC<Props> = ({
               );
             })()}
 
-            {/* Personal Highlight Card */}
-            {selfPlayer && (
+            {/* Division / Personal Highlight Card */}
+            {squadPlayers.length > 1 ? (() => {
+              const predVals = squadPlayers
+                .map((p) => p.predicted_rating)
+                .filter((v): v is number => v !== null);
+              const actVals = squadPlayers
+                .map((p) => p.actual_rating)
+                .filter((v): v is number => v !== null);
+              const avgPred = predVals.length > 0 ? predVals.reduce((a, b) => a + b, 0) / predVals.length : null;
+              const avgAct = actVals.length > 0 ? actVals.reduce((a, b) => a + b, 0) / actVals.length : null;
+              const hasDmg = squadPlayers.some((p) => p.actual_damage !== null);
+              const totalDmg = squadPlayers.reduce((sum, p) => sum + (p.actual_damage ?? 0), 0);
+              const hasFrags = squadPlayers.some((p) => p.actual_frags !== null);
+              const totalFrags = squadPlayers.reduce((sum, p) => sum + (p.actual_frags ?? 0), 0);
+              const resolvedCount = squadPlayers.filter(
+                (p) => p.post_status === "exact" || p.post_status === "diluted"
+              ).length;
+              const title =
+                squadPlayers.length <= 3
+                  ? zh
+                    ? `${squadPlayers.length} 人车队 · 本场表现`
+                    : `${squadPlayers.length}-Player Division Performance`
+                  : zh
+                    ? `同局工会 / 军团 (${squadPlayers.length} 人)`
+                    : `Guild / Clan Squad (${squadPlayers.length})`;
+
+              return (
+                <div
+                  className="card overflow-hidden animate-in"
+                  style={{
+                    borderColor: "color-mix(in srgb, var(--accent) 40%, var(--border-color))",
+                  }}
+                >
+                  <div
+                    className="px-4 py-3 flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-color)]"
+                    style={{
+                      background: "linear-gradient(120deg, var(--accent-soft), var(--bg-surface) 65%)",
+                    }}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Users className="w-4 h-4 shrink-0" style={{ color: "var(--accent-text)" }} />
+                      <span className="text-xs font-extrabold tracking-wide" style={{ color: "var(--accent-text)" }}>
+                        {title}
+                      </span>
+                      <span className="chip tnum text-[var(--text-secondary)] bg-[var(--bg-subtle)]">
+                        {resolvedCount}/{squadPlayers.length} {zh ? "已结算" : "resolved"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-5 tnum">
+                      <div className="text-center">
+                        <div className="text-[10px] text-[var(--text-muted)]">{zh ? "车队均分" : "Squad Avg"}</div>
+                        <div className="text-sm font-bold flex items-center gap-1.5">
+                          <span className="text-[var(--text-secondary)]">{avgPred !== null ? avgPred.toFixed(1) : "—"}</span>
+                          <ArrowRight className="w-3 h-3 text-[var(--text-muted)]" />
+                          <span style={{ color: "var(--accent-text)" }} className="font-black">
+                            {avgAct !== null ? avgAct.toFixed(2) : "—"}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="text-center">
+                        <div className="text-[10px] text-[var(--text-muted)]">{zh ? "车队总伤" : "Total DMG"}</div>
+                        <div className="text-sm font-bold">{hasDmg ? totalDmg.toLocaleString() : "—"}</div>
+                      </div>
+                      <div className="text-center">
+                        <div className="text-[10px] text-[var(--text-muted)]">{zh ? "车队总击杀" : "Total Frags"}</div>
+                        <div className="text-sm font-bold">
+                          {hasFrags ? (Number.isInteger(totalFrags) ? totalFrags : totalFrags.toFixed(1)) : "—"}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="divide-y divide-[var(--border-color)]">
+                    {squadPlayers.map((p, idx) => {
+                      const isClan = p.highlight_tags.includes("clanmate");
+                      return (
+                        <div
+                          key={`squad-${p.nickname}-${idx}`}
+                          className="px-4 py-2.5 grid grid-cols-12 gap-3 items-center"
+                          style={
+                            p.is_self
+                              ? { boxShadow: "inset 3px 0 0 var(--accent)", background: "var(--accent-soft)" }
+                              : p.is_guildmate
+                                ? { boxShadow: "inset 3px 0 0 #7c3aed", background: "rgba(124, 58, 237, 0.04)" }
+                                : { boxShadow: "inset 3px 0 0 #0ea5e9", background: "rgba(14, 165, 233, 0.04)" }
+                          }
+                        >
+                          <div className="col-span-4 min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-sm font-bold truncate">
+                                {p.clan_tag && <span className="text-[var(--accent-text)]">[{p.clan_tag}] </span>}
+                                {p.nickname}
+                              </span>
+                              {p.is_self && (
+                                <span className="chip" style={{ background: "var(--accent)", color: "var(--accent-fg)" }}>YOU</span>
+                              )}
+                              {p.is_guildmate && (
+                                <span className="chip" style={{ color: "#7c3aed", background: "rgba(124, 58, 237, 0.12)" }}>
+                                  {zh ? "工会" : "Guild"}
+                                </span>
+                              )}
+                              {isClan && (
+                                <span className="chip" style={{ color: "#0284c7", background: "rgba(14, 165, 233, 0.12)" }}>
+                                  {zh ? "军团" : "Clan"}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-[var(--text-secondary)]">
+                              <span className="font-bold tnum" style={{ color: "var(--warning)" }}>
+                                {formatTier(p.ship_tier)}
+                              </span>{" "}
+                              {shipDisplayName(p, lang)}
+                            </div>
+                          </div>
+                          <div className="col-span-3 flex items-center justify-center gap-2">
+                            <ScoreBadge value={p.predicted_rating} muted />
+                            <ArrowRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                            {p.actual_rating !== null ? (
+                              <ScoreBadge value={p.actual_rating} color={p.actual_color} />
+                            ) : p.hidden_profile ? (
+                              <span className="text-xs text-[var(--text-muted)] inline-flex items-center gap-0.5">
+                                <Ban className="w-3 h-3" /> {zh ? "隐藏" : "Hidden"}
+                              </span>
+                            ) : p.post_status === "pending" ? (
+                              <span className="text-xs font-semibold text-[var(--accent-text)] inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3 animate-pulse" /> {zh ? "等待" : "Pending"}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-[var(--text-muted)]">N/A</span>
+                            )}
+                          </div>
+                          <div className="col-span-3 text-center tnum">
+                            <div className="text-[10px] text-[var(--text-muted)]">{zh ? "伤害 / 击杀" : "DMG / Frags"}</div>
+                            <div className="text-xs font-bold">
+                              {p.actual_damage?.toLocaleString() ?? "—"} / {p.actual_frags ?? "—"}
+                            </div>
+                          </div>
+                          <div className="col-span-2 text-right">
+                            <DeltaBadge p={p} zh={zh} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })() : selfPlayer && (
               <div
                 className="card p-4 grid grid-cols-6 gap-4 items-center animate-in"
                 style={{

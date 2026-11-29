@@ -87,6 +87,7 @@ async def list_matches(
     # Strip heavy pre_ship_snapshot blobs from list summary view
     compact = []
     for m in matches:
+        self_p = next((p for p in m["players"] if p.get("is_self")), None)
         compact.append(
             {
                 "id": m["id"],
@@ -101,6 +102,9 @@ async def list_matches(
                 "coverage": m["coverage"],
                 "summary": m["summary"],
                 "player_count": len(m["players"]),
+                "self_ship_tier": int(self_p.get("ship_tier") or 0) if self_p else 0,
+                "self_ship_name_zh": str(self_p.get("ship_name_zh") or "") if self_p else "",
+                "self_ship_name_en": str(self_p.get("ship_name_en") or "") if self_p else "",
             }
         )
     return {"matches": compact}
