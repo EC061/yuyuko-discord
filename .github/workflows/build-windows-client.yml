@@ -188,25 +188,6 @@ jobs:
           WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         run: cargo test
 
-      - name: Clean stale assets on rolling desktop-dev pre-release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $assetsJson = gh release view desktop-dev --repo ${{ github.repository }} --json assets 2>$null
-          if ($LASTEXITCODE -eq 0 -and $assetsJson) {
-            $ErrorActionPreference = 'Stop'
-            $assets = ($assetsJson | ConvertFrom-Json).assets
-            foreach ($a in $assets) {
-              gh release delete-asset desktop-dev $a.name --repo ${{ github.repository }} -y
-            }
-            gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/desktop-dev" -f "sha=${{ github.sha }}" -F force=true | Out-Null
-          } else {
-            Write-Host "No existing desktop-dev pre-release yet; will create fresh."
-          }
-          exit 0
-
       - name: Build & Publish Side-by-Side Dev Pre-Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -229,6 +210,37 @@ jobs:
           releaseDraft: false
           prerelease: true
           args: --bundles nsis
+
+      - name: Update desktop-dev tag, release notes, and prune old assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEV_VER: ${{ steps.ver.outputs.version }}
+          DEV_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Point rolling desktop-dev tag at the newly published commit
+          gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/desktop-dev" -f "sha=$env:DEV_SHA" -F force=true | Out-Null
+
+          # Refresh release notes (tauri-action only sets releaseBody on initial creation)
+          $notes = @(
+            ('## 水表警察 Dev · Side-by-Side Pre-Release (`{0}`)' -f $env:DEV_VER),
+            '',
+            '> **Testing Channel (`dev` branch):** Installs separately from the stable **WoWS Stats Police** app (`%LOCALAPPDATA%\WoWS Stats Police Dev`, separate WebView2 profile, separate DPAPI credential vault, separate `dev` auto-updater channel).',
+            '> Does **not** affect production `vX.Y.Z` releases or stable users.',
+            '',
+            ('- Commit: `{0}`' -f $env:DEV_SHA)
+          ) -join "`n"
+          gh release edit desktop-dev --repo ${{ github.repository }} --prerelease --notes $notes
+
+          # Prune ONLY superseded build assets after the new build is live (zero-downtime rolling release)
+          $assets = (gh release view desktop-dev --repo ${{ github.repository }} --json assets | ConvertFrom-Json).assets
+          foreach ($a in $assets) {
+            if ($a.name -ne "latest.json" -and $a.name -notlike "*$env:DEV_VER*") {
+              Write-Host "Pruning stale dev asset: $($a.name)"
+              gh release delete-asset desktop-dev $a.name --repo ${{ github.repository }} -y
+            }
+          }
 
       - name: Upload Dev NSIS Installer Artifact
         uses: actions/upload-artifact@v7

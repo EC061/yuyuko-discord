@@ -446,3 +446,57 @@ def test_upsert_ships_preserve_existing_zh_protects_uncensored_names(tmp_path: P
         assert meta.name_zh == "萨摩"
     finally:
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_yuyuko_v3_global_ship_rank_parser() -> None:
+    from wows_bot.clients.yuyuko_rank import YuyukoRankClient
+
+    client = YuyukoRankClient("https://v3-api.wows.shinoaki.com", enabled=True)
+    try:
+        with respx.mock:
+            respx.get("https://v3-api.wows.shinoaki.com/public/rank/yuyuko_ship/na").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "code": 200,
+                        "message": "success",
+                        "data": {
+                            "value": [
+                                {
+                                    "userInfo": {
+                                        "server": "na",
+                                        "clanInfo": {"tag": "KTR"},
+                                        "accountId": 1032214485,
+                                        "userName": "Apex_captainCaesar",
+                                    },
+                                    "accountId": 1032214485,
+                                    "battle": 150,
+                                    "damage": 210473,
+                                    "frags": 1.89,
+                                    "wins": 78.0,
+                                    "xp": 1859,
+                                    "pr": {"code": 8, "value": 2902, "name": "神佬水平"},
+                                    "shipId": 4178523856,
+                                }
+                            ]
+                        },
+                    },
+                )
+            )
+            entries = await client.fetch_ship_rank("na", 4178523856)
+            assert entries is not None
+            assert len(entries) == 1
+            assert entries[0] == {
+                "account_id": 1032214485,
+                "nickname": "Apex_captainCaesar",
+                "clan_tag": "KTR",
+                "battles": 150,
+                "win_rate": 78.0,
+                "avg_damage": 210473.0,
+                "avg_frags": 1.89,
+                "avg_xp": 1859.0,
+                "pr": 2902,
+            }
+    finally:
+        await client.aclose()
