@@ -268,7 +268,28 @@ export const PostGameView: React.FC<Props> = ({
             ? { label: zh ? "等待结算" : "Awaiting Results", short: zh ? "进行中" : "Live", color: "var(--accent-text)" }
             : status === "partial"
               ? { label: zh ? "部分结算" : "Partial", short: zh ? "部分" : "Partial", color: "var(--warning)" }
-              : { label: status, short: status, color: "var(--accent-text)" };
+              : status === "completed"
+                ? { label: zh ? "已结算" : "Completed", short: zh ? "已结算" : "Done", color: "var(--accent-text)" }
+                : { label: status, short: status, color: "var(--accent-text)" };
+
+  function renderHistoryTitle(item: MatchSummaryItem) {
+    const shipName = zh
+      ? item.self_ship_name_zh || item.self_ship_name_en
+      : item.self_ship_name_en || item.self_ship_name_zh;
+    if (shipName) {
+      return (
+        <span className="truncate flex items-baseline gap-1 min-w-0">
+          {item.self_ship_tier ? (
+            <span className="font-bold tnum shrink-0" style={{ color: "var(--warning)" }}>
+              {formatTier(item.self_ship_tier)}
+            </span>
+          ) : null}
+          <span className="truncate">{shipName}</span>
+        </span>
+      );
+    }
+    return <span className="truncate">{item.map_display_name || item.map_name || (zh ? "对局" : "Battle")}</span>;
+  }
 
   return (
     <div className="flex h-full overflow-hidden">
@@ -302,7 +323,7 @@ export const PostGameView: React.FC<Props> = ({
                 style={{ boxShadow: `inset 3px 0 0 ${om.color}` }}
               >
                 <div className="flex items-center justify-between gap-2 text-xs font-semibold">
-                  <span className="truncate">{item.map_display_name || item.map_name || "Battle"}</span>
+                  {renderHistoryTitle(item)}
                   <span
                     className="chip shrink-0"
                     style={{ color: om.color, background: `color-mix(in srgb, ${om.color} 13%, transparent)` }}
@@ -357,8 +378,17 @@ export const PostGameView: React.FC<Props> = ({
                           {om.label}
                         </div>
                         <div className="text-xs text-[var(--text-secondary)] mt-1 truncate">
-                          <b className="text-[var(--text-primary)]">{match.map_display_name || match.map_name}</b> ·{" "}
-                          {match.realm.toUpperCase()} · {match.match_group}
+                          {selfPlayer ? (
+                            <b className="text-[var(--text-primary)]">
+                              <span className="tnum" style={{ color: "var(--warning)" }}>
+                                {formatTier(selfPlayer.ship_tier)}
+                              </span>{" "}
+                              {shipDisplayName(selfPlayer, lang)}
+                            </b>
+                          ) : (
+                            <b className="text-[var(--text-primary)]">{match.map_display_name || match.map_name}</b>
+                          )}{" "}
+                          · {match.realm.toUpperCase()} · {match.match_group}
                         </div>
                       </div>
                     </div>

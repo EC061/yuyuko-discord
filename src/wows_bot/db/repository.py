@@ -954,19 +954,15 @@ class Repository:
                     tx=tx,
                 )
             elif created_new and is_division and match_q is not None:
-                # Two staggered fast rechecks + finalize deadline so lagging squadmates are caught
-                match_q.enqueue(
-                    {
-                        "type": "fast_squad_recheck",
-                        "realm": record.realm,
-                        "match_group_id": chosen_group_id,
-                        "source_account_id": record.account_id,
-                    },
-                    tx=tx,
-                    delay=float(recheck_delay_s),
-                )
-                second_recheck = min(finalize_delay_s - 8, recheck_delay_s * 2 + 2)
-                if second_recheck > recheck_delay_s:
+                # Staggered fast rechecks across the collection window so lagging squadmates are caught
+                recheck_delays: list[int] = [recheck_delay_s]
+                second_recheck = min(finalize_delay_s - 18, recheck_delay_s * 2 + 6)
+                if second_recheck > recheck_delays[-1]:
+                    recheck_delays.append(second_recheck)
+                third_recheck = min(finalize_delay_s - 10, recheck_delay_s * 4 + 12)
+                if third_recheck > recheck_delays[-1]:
+                    recheck_delays.append(third_recheck)
+                for delay_s in recheck_delays:
                     match_q.enqueue(
                         {
                             "type": "fast_squad_recheck",
@@ -975,7 +971,7 @@ class Repository:
                             "source_account_id": record.account_id,
                         },
                         tx=tx,
-                        delay=float(second_recheck),
+                        delay=float(delay_s),
                     )
                 match_q.enqueue(
                     {"type": "finalize_match_group", "match_group_id": chosen_group_id},
