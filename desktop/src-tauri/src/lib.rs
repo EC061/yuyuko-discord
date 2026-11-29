@@ -59,14 +59,22 @@ async fn api_request(
 }
 
 #[tauri::command]
-fn detect_wows_path() -> WowsPathStatus {
-    auto_detect_wows_dir()
+async fn detect_wows_path() -> Result<WowsPathStatus, String> {
+    tokio::task::spawn_blocking(auto_detect_wows_dir)
+        .await
+        .map_err(|e| format!("Task join failed: {e}"))
 }
 
 #[tauri::command]
-fn validate_wows_path(path: String) -> Result<WowsPathStatus, String> {
-    reject_unc_or_device_path(&path)?;
-    Ok(inspect_wows_dir(&PathBuf::from(path), "manual"))
+async fn validate_wows_path(path: String) -> Result<WowsPathStatus, String> {
+    tokio::task::spawn_blocking(move || inspect_wows_dir(&PathBuf::from(path), "manual"))
+        .await
+        .map_err(|e| format!("Task join failed: {e}"))
+}
+
+#[tauri::command]
+fn stop_wows_watcher(watcher: State<'_, ReplayWatcherState>) {
+    watcher.stop_watching();
 }
 
 #[tauri::command]
@@ -75,14 +83,22 @@ async fn start_wows_watcher(
     game_dir: String,
     watcher: State<'_, ReplayWatcherState>,
 ) -> Result<Option<ParsedArenaInfo>, String> {
-    watcher.start_watching(app, PathBuf::from(game_dir))
+    let dir = PathBuf::from(game_dir);
+    let state = watcher.inner().clone();
+    tokio::task::spawn_blocking(move || state.start_watching(app, dir))
+        .await
+        .map_err(|e| format!("Task join failed: {e}"))?
 }
 
 #[tauri::command]
 async fn read_current_arena(game_dir: String) -> Result<Option<ParsedArenaInfo>, String> {
     reject_unc_or_device_path(&game_dir)?;
     tokio::task::spawn_blocking(move || {
-        let replays_dir = PathBuf::from(game_dir).join("replays");
+        let dir = PathBuf::from(&game_dir);
+        if !inspect_wows_dir(&dir, "arena").valid {
+            return Err("Selected folder is not a valid World of Warships installation directory".to_string());
+        }
+        let replays_dir = dir.join("replays");
         if let Some(p) = wows::find_existing_arena_info(&replays_dir) {
             return read_arena_file_with_retry(&p).map(Some);
         }
@@ -120,6 +136,7 @@ pub fn run() {
             detect_wows_path,
             validate_wows_path,
             start_wows_watcher,
+            stop_wows_watcher,
             read_current_arena,
             parse_replay_file,
         ])

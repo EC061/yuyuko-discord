@@ -13,12 +13,13 @@ from pydantic import BaseModel, Field
 from wows_bot.api.app import (
     ApiContainer,
     get_admin_account,
-    get_approved_account,
+    get_approved_account_with_session,
     get_client_ip,
     get_container,
     get_current_account,
 )
 from wows_bot.db.accounts_repo import AccountAuthError, AccountConflictError, AppAccount
+from wows_bot.version import get_backend_version
 
 router = APIRouter(tags=["auth"])
 
@@ -89,15 +90,16 @@ class AdminActiveRequest(BaseModel):
 
 
 class AdminInviteRequest(BaseModel):
-    max_uses: int = Field(default=1, ge=1, le=50)
-    ttl_hours: int | None = Field(default=168, ge=1, le=24 * 90)
+    max_uses: int = Field(default=5, ge=1, le=100)
+    ttl_hours: int | None = Field(default=168, ge=1, le=24 * 365)
 
 
 @router.get("/meta")
 async def server_meta(container: ApiContainer = Depends(get_container)) -> dict[str, Any]:
     return {
         "name": "水表警察 / WoWS Stats Police",
-        "version": "0.4.0",
+        "version": get_backend_version(),
+        "api_version": 1,
         "registration_mode": container.settings.registration_mode,
         "discord_oauth_enabled": container.settings.discord_oauth_configured,
         "smtp_enabled": container.auth.mailer.is_enabled,
@@ -179,7 +181,12 @@ async def logout(
     body: LogoutRequest,
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, bool]:
-    container.accounts.revoke_refresh_token(body.refresh_token)
+    revoked = container.accounts.revoke_refresh_token(body.refresh_token)
+    if revoked is not None:
+        acc_id, fam_id = revoked
+        container.events.publish_to_account(
+            acc_id, {"type": "session.revoked", "family_id": fam_id}
+        )
     return {"ok": True}
 
 
@@ -283,13 +290,14 @@ async def password_reset_confirm(
     if not container.auth.rate_limiter.allow(f"pwconfirm:ip:{ip}", limit=10, window_seconds=900):
         raise HTTPException(status_code=429, detail="rate_limit_exceeded")
     try:
-        ok = await container.auth.confirm_password_reset(
+        reset_acc_id = await container.auth.confirm_password_reset(
             raw_token=body.token, new_password=body.new_password
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not ok:
+    if not reset_acc_id:
         raise HTTPException(status_code=400, detail="invalid_or_expired_token")
+    container.events.publish_to_account(reset_acc_id, {"type": "account.revoked"})
     return {"ok": True}
 
 
@@ -380,13 +388,15 @@ async def add_email(
     if not container.auth.rate_limiter.allow(f"add_email:acc:{account.id}", limit=3, window_seconds=3600):
         raise HTTPException(status_code=429, detail="rate_limit_exceeded")
     try:
-        return await container.auth.add_email_to_account(
+        result = await container.auth.add_email_to_account(
             account, email=body.email, password=body.password
         )
     except AccountConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    container.events.publish_to_account(account.id, {"type": "account.revoked"})
+    return result
 
 
 @router.post("/auth/unlink-discord")
@@ -396,6 +406,7 @@ async def unlink_discord(
 ) -> dict[str, Any]:
     try:
         updated = container.accounts.unlink_discord_account(account.id)
+        container.events.publish_to_account(account.id, {"type": "account.revoked"})
         return {"account": container.auth.public_account_dict(updated)}
     except AccountConflictError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -430,26 +441,90 @@ async def auth_me(
 
 @router.post("/ws/ticket")
 async def create_ws_ticket(
-    account: AppAccount = Depends(get_approved_account),
+    pair: tuple[AppAccount, str | None] = Depends(get_approved_account_with_session),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    account, family_id = pair
     if not container.auth.rate_limiter.allow(f"ws_ticket:{account.id}", limit=30, window_seconds=300):
         raise HTTPException(status_code=429, detail="rate_limit_exceeded")
-    ticket = container.auth.issue_ws_ticket(account.id)
+    ticket = container.auth.issue_ws_ticket(account.id, family_id=family_id)
     return {"ticket": ticket, "expires_in": 45}
 
 
 # ------------------------------------------------------------------
-# Admin Endpoints (Approval, Ban/Unban, Invite Codes)
+# Admin Endpoints (Users, Auth Inspection, Sessions, Invites, Audit)
 # ------------------------------------------------------------------
+def _enrich_admin_account(
+    acc: AppAccount,
+    container: ApiContainer,
+    bindings_by_owner: dict[str, list[dict[str, Any]]],
+    sessions_by_account: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    base = container.auth.public_account_dict(acc)
+    auth_methods: list[str] = []
+    if acc.discord_user_id:
+        auth_methods.append("discord")
+    if acc.email and acc.password_hash:
+        auth_methods.append("email")
+    sessions = sessions_by_account.get(acc.id, [])
+    return {
+        **base,
+        "auth_methods": auth_methods,
+        "bindings": bindings_by_owner.get(acc.binding_owner_id, []),
+        "active_sessions": sessions,
+        "active_sessions_count": len(sessions),
+    }
+
+
+def _guard_admin_target(
+    target: AppAccount | None,
+    admin: AppAccount,
+    container: ApiContainer,
+    *,
+    allow_self: bool = False,
+) -> AppAccount:
+    if target is None:
+        raise HTTPException(status_code=404, detail="account_not_found")
+    if target.id == admin.id and not allow_self:
+        raise HTTPException(status_code=403, detail="cannot_modify_self")
+    if target.id != admin.id and container.auth.is_effective_admin(target):
+        raise HTTPException(status_code=403, detail="cannot_modify_admin")
+    return target
+
+
 @router.get("/admin/accounts")
 async def admin_list_accounts(
     pending_only: bool = Query(default=False),
+    search: str = Query(default="", max_length=128),
+    status_filter: str = Query(default="all", alias="status", pattern="^(all|pending|approved|banned)$"),
+    auth_type: str = Query(default="all", pattern="^(all|discord|email)$"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     _: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    accs = container.accounts.list_accounts(pending_only=pending_only)
-    return {"accounts": [container.auth.public_account_dict(a) for a in accs]}
+    accs, total, stats = container.accounts.list_accounts_admin(
+        search=search,
+        status=status_filter,
+        auth_type=auth_type,
+        pending_only=pending_only,
+        limit=limit,
+        offset=offset,
+    )
+    bindings_by_owner = container.accounts.get_bindings_for_owners([a.binding_owner_id for a in accs])
+    sessions_by_account = container.accounts.get_active_sessions_for_accounts([a.id for a in accs])
+    return {
+        "accounts": [
+            _enrich_admin_account(a, container, bindings_by_owner, sessions_by_account) for a in accs
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "stats": {
+            **stats,
+            "registration_mode": container.settings.registration_mode,
+        },
+    }
 
 
 @router.post("/admin/accounts/{account_id}/approve")
@@ -459,6 +534,8 @@ async def admin_set_approval(
     admin: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    target = container.accounts.get_account_by_id(account_id)
+    _guard_admin_target(target, admin, container, allow_self=False)
     updated = container.accounts.set_account_approval(
         account_id, approved=body.approved, admin_actor=admin.id
     )
@@ -476,6 +553,8 @@ async def admin_set_active(
     admin: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    target = container.accounts.get_account_by_id(account_id)
+    _guard_admin_target(target, admin, container, allow_self=False)
     updated = container.accounts.set_account_active(
         account_id, active=body.active, admin_actor=admin.id
     )
@@ -484,6 +563,56 @@ async def admin_set_active(
     if not body.active:
         container.events.publish_to_account(account_id, {"type": "account.revoked"})
     return {"account": container.auth.public_account_dict(updated)}
+
+
+@router.post("/admin/accounts/{account_id}/revoke-sessions")
+async def admin_revoke_all_sessions(
+    account_id: str,
+    admin: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    target = container.accounts.get_account_by_id(account_id)
+    _guard_admin_target(target, admin, container, allow_self=True)
+    ok = container.accounts.revoke_all_sessions(account_id, admin_actor=admin.id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="account_not_found")
+    container.events.publish_to_account(account_id, {"type": "account.revoked"})
+    return {"ok": True}
+
+
+@router.delete("/admin/accounts/{account_id}/sessions/{family_id}")
+async def admin_revoke_single_session(
+    account_id: str,
+    family_id: str,
+    admin: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    target = container.accounts.get_account_by_id(account_id)
+    _guard_admin_target(target, admin, container, allow_self=True)
+    revoked_fam = container.accounts.revoke_session_family(
+        account_id, family_id, admin_actor=admin.id
+    )
+    if revoked_fam is None:
+        raise HTTPException(status_code=404, detail="session_not_found")
+    container.events.publish_to_account(
+        account_id, {"type": "session.revoked", "family_id": revoked_fam}
+    )
+    return {"ok": True, "family_id": revoked_fam}
+
+
+@router.delete("/admin/accounts/{account_id}")
+async def admin_delete_account(
+    account_id: str,
+    admin: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    target = container.accounts.get_account_by_id(account_id)
+    _guard_admin_target(target, admin, container, allow_self=False)
+    snapshot = container.accounts.delete_account_admin(account_id, admin_actor=admin.id)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="account_not_found")
+    container.events.publish_to_account(account_id, {"type": "account.revoked"})
+    return {"deleted": True, "account_id": account_id}
 
 
 @router.post("/admin/invites")
@@ -500,7 +629,48 @@ async def admin_create_invite(
 
 @router.get("/admin/invites")
 async def admin_list_invites(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     _: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    return {"invites": container.accounts.list_invite_codes()}
+    return {"invites": container.accounts.list_invite_codes(limit=limit, offset=offset)}
+
+
+@router.post("/admin/invites/{code}/revoke")
+async def admin_revoke_invite(
+    code: str,
+    admin: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    inv = container.accounts.revoke_invite_code(code, admin_actor=admin.id)
+    if inv is None:
+        raise HTTPException(status_code=404, detail="invite_not_found")
+    return {"invite": inv}
+
+
+@router.delete("/admin/invites/{code}")
+async def admin_delete_invite(
+    code: str,
+    admin: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    deleted = container.accounts.delete_invite_code(code, admin_actor=admin.id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="invite_not_found")
+    return {"deleted": True, "code": code}
+
+
+@router.get("/admin/audit")
+async def admin_list_audit(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    account_id: str | None = Query(default=None, max_length=64),
+    _: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    return {
+        "logs": container.accounts.list_audit_logs(
+            limit=limit, offset=offset, account_id=account_id
+        )
+    }

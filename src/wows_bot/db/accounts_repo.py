@@ -150,6 +150,155 @@ class AccountsRepository:
             )
         return [_row_to_account(r) for r in rows]
 
+    def list_accounts_admin(
+        self,
+        *,
+        search: str = "",
+        status: str = "all",
+        auth_type: str = "all",
+        pending_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[AppAccount], int, dict[str, int]]:
+        """Paginated admin listing with server-side search/filter and global COUNT stats."""
+        now = int(time.time())
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        eff_status = "pending" if pending_only else status
+        if eff_status == "pending":
+            clauses.append("is_approved = 0 AND is_active = 1")
+        elif eff_status == "approved":
+            clauses.append("is_approved = 1 AND is_active = 1")
+        elif eff_status == "banned":
+            clauses.append("is_active = 0")
+
+        if auth_type == "discord":
+            clauses.append("discord_user_id IS NOT NULL")
+        elif auth_type == "email":
+            clauses.append("email IS NOT NULL AND password_hash IS NOT NULL")
+
+        q = search.strip()
+        if q:
+            escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pat = f"%{escaped}%"
+            clauses.append(
+                "(display_name LIKE ? ESCAPE '\\' OR COALESCE(email, '') LIKE ? ESCAPE '\\' "
+                "OR discord_username LIKE ? ESCAPE '\\' OR COALESCE(discord_user_id, '') LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pat, pat, pat, pat])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        safe_limit = max(1, min(100, int(limit)))
+        safe_offset = max(0, int(offset))
+
+        total_rows = self.db.query(f"SELECT COUNT(*) AS c FROM app_accounts {where_sql}", params)
+        total = int(total_rows[0]["c"]) if total_rows else 0
+
+        rows = self.db.query(
+            f"SELECT * FROM app_accounts {where_sql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            [*params, safe_limit, safe_offset],
+        )
+        accounts = [_row_to_account(r) for r in rows]
+
+        # Dedicated global COUNT queries (never derived from current page)
+        stat_row = self.db.query(
+            """
+            SELECT
+                COUNT(*) AS total_accounts,
+                SUM(CASE WHEN is_approved = 0 AND is_active = 1 THEN 1 ELSE 0 END) AS pending_accounts,
+                SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) AS banned_accounts
+            FROM app_accounts
+            """
+        )[0]
+        active_sess_row = self.db.query(
+            """
+            SELECT COUNT(DISTINCT family_id) AS c
+            FROM app_sessions
+            WHERE revoked_at IS NULL AND replaced_by IS NULL AND expires_at > ?
+            """,
+            [now],
+        )[0]
+        active_inv_row = self.db.query(
+            """
+            SELECT COUNT(*) AS c
+            FROM invite_codes
+            WHERE revoked_at IS NULL
+              AND uses_count < max_uses
+              AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            [now],
+        )[0]
+        stats = {
+            "total_accounts": int(stat_row["total_accounts"] or 0),
+            "pending_accounts": int(stat_row["pending_accounts"] or 0),
+            "banned_accounts": int(stat_row["banned_accounts"] or 0),
+            "active_sessions": int(active_sess_row["c"] or 0),
+            "active_invites": int(active_inv_row["c"] or 0),
+        }
+        return accounts, total, stats
+
+    def get_bindings_for_owners(self, owner_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Batch-fetch WoWS user_bindings for a list of binding_owner_ids."""
+        unique = [o for o in dict.fromkeys(owner_ids) if o]
+        if not unique:
+            return {}
+        placeholders = ",".join("?" for _ in unique)
+        rows = self.db.query(
+            f"""
+            SELECT discord_user_id, id, realm, account_id, nickname, is_default
+            FROM user_bindings
+            WHERE discord_user_id IN ({placeholders})
+            ORDER BY is_default DESC, id ASC
+            """,
+            unique,
+        )
+        out: dict[str, list[dict[str, Any]]] = {o: [] for o in unique}
+        for r in rows:
+            out[str(r["discord_user_id"])].append(
+                {
+                    "id": int(r["id"]),
+                    "realm": str(r["realm"]),
+                    "account_id": int(r["account_id"]),
+                    "nickname": str(r["nickname"]),
+                    "is_default": bool(r["is_default"]),
+                }
+            )
+        return out
+
+    def get_active_sessions_for_accounts(self, account_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Batch-fetch active session families (never returning refresh_token_hash)."""
+        unique = [a for a in dict.fromkeys(account_ids) if a]
+        if not unique:
+            return {}
+        now = int(time.time())
+        placeholders = ",".join("?" for _ in unique)
+        rows = self.db.query(
+            f"""
+            SELECT id, account_id, family_id, device_name, created_at, last_used_at, expires_at
+            FROM app_sessions
+            WHERE account_id IN ({placeholders})
+              AND revoked_at IS NULL
+              AND replaced_by IS NULL
+              AND expires_at > ?
+            ORDER BY last_used_at DESC, created_at DESC
+            """,
+            [*unique, now],
+        )
+        out: dict[str, list[dict[str, Any]]] = {a: [] for a in unique}
+        for r in rows:
+            out[str(r["account_id"])].append(
+                {
+                    "session_id": str(r["id"]),
+                    "family_id": str(r["family_id"]),
+                    "device_name": str(r["device_name"] or ""),
+                    "created_at": int(r["created_at"]),
+                    "last_used_at": int(r["last_used_at"]),
+                    "expires_at": int(r["expires_at"]),
+                }
+            )
+        return out
+
     def create_email_account(
         self,
         *,
@@ -161,17 +310,18 @@ class AccountsRepository:
         invite_code: str | None = None,
     ) -> AppAccount:
         norm = normalize_email(email)
-        now = int(time.time())
         acc_id = uuid.uuid4().hex
         approved = bool(is_approved)
+        clean_invite = (invite_code or "").strip()
 
         with self.db.transaction() as tx:
+            now = int(time.time())
             existing = tx.query("SELECT id FROM app_accounts WHERE email = ?", [norm])
             if existing:
                 raise AccountConflictError("email_already_registered")
 
-            if invite_code:
-                code = invite_code.strip()
+            if clean_invite:
+                code = clean_invite
                 inv = tx.query(
                     """
                     SELECT code, max_uses, uses_count, expires_at, revoked_at
@@ -192,9 +342,12 @@ class AccountsRepository:
                     """
                     UPDATE invite_codes
                     SET uses_count = uses_count + 1
-                    WHERE code = ? AND revoked_at IS NULL AND uses_count < max_uses
+                    WHERE code = ?
+                      AND revoked_at IS NULL
+                      AND uses_count < max_uses
+                      AND (expires_at IS NULL OR expires_at > ?)
                     """,
-                    [code],
+                    [code, now],
                 )
                 if int(tx.query("SELECT changes() AS c")[0]["c"]) != 1:
                     raise AccountAuthError("invalid_invite_code")
@@ -269,10 +422,10 @@ class AccountsRepository:
                 """,
                 [
                     acc_id,
-                    display_name or discord_username,
+                    sanitize_display_name(display_name or discord_username),
                     avatar_url,
                     did,
-                    discord_username,
+                    sanitize_display_name(discord_username),
                     int(is_approved or is_admin),
                     int(is_admin),
                     now,
@@ -321,6 +474,8 @@ class AccountsRepository:
 
             if other_rows:
                 other = _row_to_account(other_rows[0])
+                if not other.is_active:
+                    raise AccountAuthError("account_disabled")
                 if other.email is not None:
                     raise AccountConflictError("discord_already_linked_to_another_email_account")
                 # Absorb Discord-only shell account atomically
@@ -352,11 +507,9 @@ class AccountsRepository:
                     "UPDATE live_matches SET owner_account_id = ? WHERE owner_account_id = ?",
                     [app_account_id, other.id],
                 )
-                # Revoke all sessions of the absorbed shell account and remove it
-                tx.execute(
-                    "UPDATE app_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ?",
-                    [now, other.id],
-                )
+                # Explicitly clean child rows (do not rely on SQLite FK cascade) before deleting shell account
+                tx.execute("DELETE FROM app_sessions WHERE account_id = ?", [other.id])
+                tx.execute("DELETE FROM email_action_tokens WHERE account_id = ?", [other.id])
                 tx.execute("DELETE FROM app_accounts WHERE id = ?", [other.id])
 
             tx.execute(
@@ -370,7 +523,7 @@ class AccountsRepository:
                     updated_at = ?
                 WHERE id = ?
                 """,
-                [did, discord_username, avatar_url, int(new_approved), int(new_admin), now, app_account_id],
+                [did, sanitize_display_name(discord_username), avatar_url, int(new_approved), int(new_admin), now, app_account_id],
             )
 
             # Reconcile language preferences (prefer existing Discord preference)
@@ -599,6 +752,9 @@ class AccountsRepository:
     def set_account_approval(self, app_account_id: str, *, approved: bool, admin_actor: str) -> AppAccount | None:
         now = int(time.time())
         with self.db.transaction() as tx:
+            rows = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
+            if not rows:
+                return None
             tx.execute(
                 "UPDATE app_accounts SET is_approved = ?, updated_at = ? WHERE id = ?",
                 [int(approved), now, app_account_id],
@@ -606,19 +762,26 @@ class AccountsRepository:
             self._write_audit_tx(
                 tx, app_account_id, "set_approval", {"approved": approved, "by": admin_actor}, now
             )
-            rows = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
-            return _row_to_account(rows[0]) if rows else None
+            updated = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
+            return _row_to_account(updated[0]) if updated else None
 
     def set_account_active(self, app_account_id: str, *, active: bool, admin_actor: str) -> AppAccount | None:
         now = int(time.time())
         with self.db.transaction() as tx:
+            rows = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
+            if not rows:
+                return None
+            cur = _row_to_account(rows[0])
+            should_bump = (not active) or (cur.is_active != bool(active))
             tx.execute(
                 """
                 UPDATE app_accounts
-                SET is_active = ?, token_version = token_version + 1, updated_at = ?
+                SET is_active = ?,
+                    token_version = token_version + ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                [int(active), now, app_account_id],
+                [int(active), int(should_bump), now, app_account_id],
             )
             if not active:
                 tx.execute(
@@ -628,8 +791,36 @@ class AccountsRepository:
             self._write_audit_tx(
                 tx, app_account_id, "set_active", {"active": active, "by": admin_actor}, now
             )
+            updated = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
+            return _row_to_account(updated[0]) if updated else None
+
+    def delete_account_admin(self, app_account_id: str, *, admin_actor: str) -> dict[str, Any] | None:
+        """Delete a desktop account and all owned child rows explicitly while preserving real Discord bot data."""
+        now = int(time.time())
+        synthetic_owner = f"app:{app_account_id}"
+        with self.db.transaction() as tx:
             rows = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
-            return _row_to_account(rows[0]) if rows else None
+            if not rows:
+                return None
+            target = _row_to_account(rows[0])
+            snapshot = {
+                "display_name": target.display_name,
+                "email": target.email,
+                "discord_user_id": target.discord_user_id,
+                "discord_username": target.discord_username,
+                "by": admin_actor,
+            }
+            # Explicit child-table cleanup (never rely on SQLite PRAGMA foreign_keys CASCADE)
+            tx.execute("DELETE FROM app_sessions WHERE account_id = ?", [app_account_id])
+            tx.execute("DELETE FROM email_action_tokens WHERE account_id = ?", [app_account_id])
+            tx.execute("DELETE FROM app_follows WHERE app_account_id = ?", [app_account_id])
+            tx.execute("DELETE FROM live_matches WHERE owner_account_id = ?", [app_account_id])
+            # Delete ONLY synthetic desktop-only bindings/prefs; strictly preserve real Discord user rows!
+            tx.execute("DELETE FROM user_bindings WHERE discord_user_id = ?", [synthetic_owner])
+            tx.execute("DELETE FROM user_preferences WHERE discord_user_id = ?", [synthetic_owner])
+            tx.execute("DELETE FROM app_accounts WHERE id = ?", [app_account_id])
+            self._write_audit_tx(tx, app_account_id, "admin_delete_account", snapshot, now)
+            return snapshot
 
     # ------------------------------------------------------------------
     # Email Verification / Password Reset Tokens
@@ -693,34 +884,161 @@ class AccountsRepository:
         self,
         *,
         admin_id: str,
-        max_uses: int = 1,
+        max_uses: int = 5,
         ttl_hours: int | None = 168,
     ) -> dict[str, Any]:
         now = int(time.time())
         code = secrets.token_urlsafe(12)
         expires_at = (now + ttl_hours * 3600) if ttl_hours else None
+        safe_max = max(1, min(100, int(max_uses)))
         with self.db.transaction() as tx:
             tx.execute(
                 """
                 INSERT INTO invite_codes (code, created_by_admin_id, max_uses, uses_count, expires_at, revoked_at, created_at)
                 VALUES (?, ?, ?, 0, ?, NULL, ?)
                 """,
-                [code, admin_id, max(1, max_uses), expires_at, now],
+                [code, admin_id, safe_max, expires_at, now],
+            )
+            self._write_audit_tx(
+                tx,
+                admin_id,
+                "admin_create_invite",
+                {"code_prefix": f"{code[:4]}…", "max_uses": safe_max, "ttl_hours": ttl_hours, "by": admin_id},
+                now,
             )
         return {
             "code": code,
-            "max_uses": max(1, max_uses),
+            "created_by_admin_id": admin_id,
+            "max_uses": safe_max,
             "uses_count": 0,
             "expires_at": expires_at,
+            "revoked_at": None,
             "created_at": now,
+            "status": "active",
         }
 
-    def list_invite_codes(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_invite_codes(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        now = int(time.time())
         rows = self.db.query(
-            "SELECT * FROM invite_codes ORDER BY created_at DESC LIMIT ?",
-            [limit],
+            """
+            SELECT i.*, a.display_name AS created_by_name
+            FROM invite_codes i
+            LEFT JOIN app_accounts a ON a.id = i.created_by_admin_id
+            ORDER BY i.created_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            [max(1, min(200, int(limit))), max(0, int(offset))],
         )
-        return [dict(r) for r in rows]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            if item["revoked_at"] is not None:
+                st = "revoked"
+            elif item["expires_at"] is not None and int(item["expires_at"]) <= now:
+                st = "expired"
+            elif int(item["uses_count"]) >= int(item["max_uses"]):
+                st = "exhausted"
+            else:
+                st = "active"
+            item["status"] = st
+            item["created_by_name"] = str(item.get("created_by_name") or item.get("created_by_admin_id") or "")
+            out.append(item)
+        return out
+
+    def revoke_invite_code(self, code: str, *, admin_actor: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        clean = code.strip()
+        with self.db.transaction() as tx:
+            rows = tx.query("SELECT * FROM invite_codes WHERE code = ?", [clean])
+            if not rows:
+                return None
+            was_revoked = rows[0]["revoked_at"] is not None
+            if not was_revoked:
+                tx.execute(
+                    "UPDATE invite_codes SET revoked_at = ? WHERE code = ? AND revoked_at IS NULL",
+                    [now, clean],
+                )
+                self._write_audit_tx(
+                    tx,
+                    admin_actor,
+                    "admin_revoke_invite",
+                    {"code_prefix": f"{clean[:4]}…", "by": admin_actor},
+                    now,
+                )
+            updated = tx.query("SELECT * FROM invite_codes WHERE code = ?", [clean])
+            item = dict(updated[0])
+            item["status"] = "revoked"
+            return item
+
+    def delete_invite_code(self, code: str, *, admin_actor: str) -> bool:
+        now = int(time.time())
+        clean = code.strip()
+        with self.db.transaction() as tx:
+            rows = tx.query("SELECT code FROM invite_codes WHERE code = ?", [clean])
+            if not rows:
+                return False
+            tx.execute("DELETE FROM invite_codes WHERE code = ?", [clean])
+            self._write_audit_tx(
+                tx,
+                admin_actor,
+                "admin_delete_invite",
+                {"code_prefix": f"{clean[:4]}…", "by": admin_actor},
+                now,
+            )
+            return True
+
+    def list_audit_logs(
+        self, *, limit: int = 100, offset: int = 0, account_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        params: list[Any] = []
+        where = ""
+        if account_id:
+            where = "WHERE l.account_id = ?"
+            params.append(account_id)
+        params.extend([max(1, min(200, int(limit))), max(0, int(offset))])
+        rows = self.db.query(
+            f"""
+            SELECT l.id, l.account_id, l.action, l.detail_json, l.created_at,
+                   a.display_name AS account_display_name,
+                   a.email AS account_email,
+                   a.discord_username AS account_discord_username
+            FROM account_audit_log l
+            LEFT JOIN app_accounts a ON a.id = l.account_id
+            {where}
+            ORDER BY l.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            params,
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                detail = json.loads(str(r["detail_json"] or "{}"))
+                if not isinstance(detail, dict):
+                    detail = {"raw": str(r["detail_json"])}
+            except Exception:
+                detail = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "account_id": str(r["account_id"]),
+                    "account_display_name": str(
+                        r["account_display_name"]
+                        or detail.get("display_name")
+                        or detail.get("discord_username")
+                        or detail.get("email")
+                        or ""
+                    ),
+                    "account_email": r["account_email"] or detail.get("email"),
+                    "account_discord_username": str(
+                        r["account_discord_username"] or detail.get("discord_username") or ""
+                    ),
+                    "action": str(r["action"]),
+                    "detail": detail,
+                    "created_at": int(r["created_at"]),
+                }
+            )
+        return out
 
     # ------------------------------------------------------------------
     # Sessions & Refresh Token Family Rotation
@@ -731,13 +1049,16 @@ class AccountsRepository:
         *,
         device_name: str = "",
         ttl_days: int = 30,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str]:
         raw_refresh = secrets.token_urlsafe(32)
         now = int(time.time())
         sid = uuid.uuid4().hex
         family_id = uuid.uuid4().hex
         expires_at = now + ttl_days * 86400
         with self.db.transaction() as tx:
+            acc = tx.query("SELECT is_active FROM app_accounts WHERE id = ?", [account_id])
+            if not acc or not int(acc[0]["is_active"]):
+                raise AccountAuthError("account_not_active")
             tx.execute(
                 """
                 INSERT INTO app_sessions (
@@ -756,9 +1077,26 @@ class AccountsRepository:
                     now,
                 ],
             )
-        return sid, raw_refresh
+        return sid, family_id, raw_refresh
 
-    def rotate_refresh_session(self, raw_refresh: str, *, device_name: str = "") -> tuple[AppAccount, str]:
+    def is_session_family_active(self, account_id: str, family_id: str) -> bool:
+        now = int(time.time())
+        rows = self.db.query(
+            """
+            SELECT 1 AS ok
+            FROM app_sessions
+            WHERE account_id = ?
+              AND family_id = ?
+              AND revoked_at IS NULL
+              AND replaced_by IS NULL
+              AND expires_at > ?
+            LIMIT 1
+            """,
+            [account_id, family_id, now],
+        )
+        return bool(rows)
+
+    def rotate_refresh_session(self, raw_refresh: str, *, device_name: str = "") -> tuple[AppAccount, str, str]:
         """Rotate refresh token atomically; reuse of any already-rotated token revokes the whole family."""
         token_hash = hash_opaque_token(raw_refresh)
         now = int(time.time())
@@ -766,6 +1104,7 @@ class AccountsRepository:
         new_sid = uuid.uuid4().hex
         auth_error: str | None = None
         rotated_account: AppAccount | None = None
+        rotated_family: str = ""
 
         with self.db.transaction() as tx:
             rows = tx.query(
@@ -822,22 +1161,72 @@ class AccountsRepository:
                                 ],
                             )
                             rotated_account = account
+                            rotated_family = family_id
 
         if auth_error is not None or rotated_account is None:
             raise AccountAuthError(auth_error or "invalid_refresh_token")
-        return rotated_account, new_raw
+        return rotated_account, rotated_family, new_raw
 
-    def revoke_refresh_token(self, raw_refresh: str) -> None:
+    def revoke_refresh_token(self, raw_refresh: str) -> tuple[str, str] | None:
         now = int(time.time())
+        th = hash_opaque_token(raw_refresh)
         with self.db.transaction() as tx:
-            tx.execute(
-                "UPDATE app_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE refresh_token_hash = ?",
-                [now, hash_opaque_token(raw_refresh)],
+            rows = tx.query(
+                "SELECT account_id, family_id FROM app_sessions WHERE refresh_token_hash = ?",
+                [th],
             )
+            if not rows:
+                return None
+            acc_id = str(rows[0]["account_id"])
+            fam_id = str(rows[0]["family_id"])
+            tx.execute(
+                "UPDATE app_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ? AND family_id = ?",
+                [now, acc_id, fam_id],
+            )
+            return acc_id, fam_id
 
-    def revoke_all_sessions(self, account_id: str) -> None:
+    def revoke_session_family(
+        self, account_id: str, family_or_session_id: str, *, admin_actor: str
+    ) -> str | None:
+        """Revoke a single device session family (resolving either family_id or any rotated session_id)."""
+        now = int(time.time())
+        clean = family_or_session_id.strip()
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                """
+                SELECT DISTINCT family_id
+                FROM app_sessions
+                WHERE account_id = ? AND (family_id = ? OR id = ?)
+                LIMIT 1
+                """,
+                [account_id, clean, clean],
+            )
+            if not rows:
+                return None
+            fam = str(rows[0]["family_id"])
+            tx.execute(
+                """
+                UPDATE app_sessions
+                SET revoked_at = COALESCE(revoked_at, ?)
+                WHERE account_id = ? AND family_id = ?
+                """,
+                [now, account_id, fam],
+            )
+            self._write_audit_tx(
+                tx,
+                account_id,
+                "admin_revoke_session",
+                {"family_id": fam, "by": admin_actor},
+                now,
+            )
+            return fam
+
+    def revoke_all_sessions(self, account_id: str, *, admin_actor: str | None = None) -> bool:
         now = int(time.time())
         with self.db.transaction() as tx:
+            rows = tx.query("SELECT id FROM app_accounts WHERE id = ?", [account_id])
+            if not rows:
+                return False
             tx.execute(
                 "UPDATE app_accounts SET token_version = token_version + 1, updated_at = ? WHERE id = ?",
                 [now, account_id],
@@ -846,7 +1235,10 @@ class AccountsRepository:
                 "UPDATE app_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ?",
                 [now, account_id],
             )
-            self._write_audit_tx(tx, account_id, "revoke_all_sessions", {}, now)
+            action = "admin_revoke_sessions" if admin_actor else "revoke_all_sessions"
+            detail = {"by": admin_actor} if admin_actor else {}
+            self._write_audit_tx(tx, account_id, action, detail, now)
+            return True
 
     # ------------------------------------------------------------------
     # Personal Desktop Follows & Resumable Cursor Battle Feed
@@ -1177,6 +1569,12 @@ class AccountsRepository:
     def save_live_match(self, match: dict[str, Any]) -> None:
         now = int(time.time())
         with self.db.transaction() as tx:
+            owner_exists = tx.query(
+                "SELECT 1 AS ok FROM app_accounts WHERE id = ?",
+                [match["owner_account_id"]],
+            )
+            if not owner_exists:
+                return
             tx.execute(
                 """
                 INSERT INTO live_matches (

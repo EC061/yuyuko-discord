@@ -113,17 +113,64 @@ export async function detectWowsPath(): Promise<WowsPathStatus> {
     replays_enabled: null,
     detected_realm: null,
     source: "browser_dev",
+    error: "not_found",
+    missing_items: [],
+    suggested_path: null,
+    has_replays_dir: false,
   };
 }
 
 export async function validateWowsPath(path: string): Promise<WowsPathStatus> {
   if (isTauriRuntime()) return tauriInvoke<WowsPathStatus>("validate_wows_path", { path });
-  return detectWowsPath();
+  return {
+    path,
+    valid: false,
+    replays_dir: null,
+    replays_enabled: null,
+    detected_realm: null,
+    source: "browser_dev",
+    error: "missing_wows_structure",
+    missing_items: ["WorldOfWarships.exe", "bin/<build>/", "game_info.xml"],
+    suggested_path: null,
+    has_replays_dir: false,
+  };
 }
 
 export async function startWowsWatcher(gameDir: string): Promise<ParsedArenaInfo | null> {
   if (isTauriRuntime()) return tauriInvoke<ParsedArenaInfo | null>("start_wows_watcher", { gameDir });
   return null;
+}
+
+export async function stopWowsWatcher(): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("stop_wows_watcher");
+  }
+}
+
+export async function windowMinimize(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().minimize();
+}
+
+export async function windowToggleMaximize(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  const win = getCurrentWindow();
+  await win.toggleMaximize();
+  return win.isMaximized();
+}
+
+export async function windowIsMaximized(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow().isMaximized();
+}
+
+export async function windowClose(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().close();
 }
 
 export async function readCurrentArena(gameDir: string): Promise<ParsedArenaInfo | null> {
@@ -213,31 +260,76 @@ export async function connectEventWebSocket(
   let closed = false;
   let ws: WebSocket | null = null;
   let pingTimer: number | null = null;
+  let reconnectTimer: number | null = null;
+
+  function scheduleReconnect(delayMs: number) {
+    if (closed) return;
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      void openSocket();
+    }, delayMs);
+  }
 
   async function openSocket() {
     if (closed) return;
-    const ticketResp = await apiRequest<{ ticket: string }>("POST", "/api/v1/ws/ticket");
+    let ticketResp: ApiEnvelope<{ ticket: string }>;
+    try {
+      ticketResp = await apiRequest<{ ticket: string }>("POST", "/api/v1/ws/ticket");
+    } catch {
+      if (closed) return;
+      onStateChange?.(false);
+      scheduleReconnect(8000);
+      return;
+    }
+    if (closed) return;
     if (!ticketResp.ok || !ticketResp.body?.ticket) {
       onStateChange?.(false);
-      if (!closed) window.setTimeout(openSocket, 8000);
+      if (ticketResp.status === 401) {
+        closed = true;
+        onEvent({ type: "account.revoked", reason: "unauthorized" });
+        return;
+      }
+      if (ticketResp.status === 403) {
+        onEvent({ type: "account.approval_changed" });
+        // Keep a slow backoff reconnect alive in case approval was already restored
+        // before /auth/me resolves; if unapproved, React's effect cleanup calls close().
+        scheduleReconnect(5000);
+        return;
+      }
+      scheduleReconnect(8000);
       return;
     }
     const base = await getServerUrl();
+    if (closed) return;
     const wsUrl = base.replace(/^http/, "ws") + "/api/v1/ws";
-    ws = new WebSocket(wsUrl);
-    ws.onopen = () => {
-      ws?.send(JSON.stringify({ type: "auth", ticket: ticketResp.body.ticket }));
+    const socket = new WebSocket(wsUrl);
+    ws = socket;
+    socket.onopen = () => {
+      if (closed) {
+        socket.close();
+        return;
+      }
+      socket.send(JSON.stringify({ type: "auth", ticket: ticketResp.body.ticket }));
       pingTimer = window.setInterval(() => {
-        if (ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "ping" }));
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "ping" }));
         }
       }, 25000);
     };
-    ws.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
+      if (closed) return;
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "auth.ok") {
           onStateChange?.(true);
+        } else if (msg.type === "account.revoked") {
+          // Deduplicate against the imminent 4401 close frame and stop any reconnect
+          closed = true;
+          if (pingTimer !== null) window.clearInterval(pingTimer);
+          if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+          onEvent(msg);
+          socket.close();
         } else if (msg.type !== "pong") {
           onEvent(msg);
         }
@@ -245,20 +337,30 @@ export async function connectEventWebSocket(
         // ignore malformed frame
       }
     };
-    ws.onclose = () => {
+    socket.onclose = (ev) => {
       onStateChange?.(false);
-      if (pingTimer) window.clearInterval(pingTimer);
-      if (!closed) window.setTimeout(openSocket, 5000);
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (closed) return;
+      if (ev.code === 4401 && ev.reason === "session_revoked") {
+        closed = true;
+        onEvent({ type: "account.revoked", reason: ev.reason });
+        return;
+      }
+      scheduleReconnect(5000);
     };
-    ws.onerror = () => {
-      ws?.close();
+    socket.onerror = () => {
+      socket.close();
     };
   }
 
   void openSocket();
   return () => {
     closed = true;
-    if (pingTimer) window.clearInterval(pingTimer);
+    if (pingTimer !== null) window.clearInterval(pingTimer);
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     ws?.close();
   };
 }

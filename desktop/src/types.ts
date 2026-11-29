@@ -4,11 +4,68 @@ export type Lang = "zh" | "en";
 export interface ServerMeta {
   name: string;
   version: string;
+  api_version?: number;
   registration_mode: "guild_or_invite" | "open";
   discord_oauth_enabled: boolean;
   smtp_enabled: boolean;
   supported_realms: Realm[];
   internal_notice: string;
+}
+
+export interface AdminSessionItem {
+  session_id: string;
+  family_id: string;
+  device_name: string;
+  created_at: number;
+  last_used_at: number;
+  expires_at: number;
+}
+
+export interface AdminAccountItem extends AppAccount {
+  auth_methods: Array<"discord" | "email">;
+  bindings: WowsBinding[];
+  active_sessions: AdminSessionItem[];
+  active_sessions_count: number;
+}
+
+export interface AdminStatsSummary {
+  total_accounts: number;
+  pending_accounts: number;
+  banned_accounts: number;
+  active_sessions: number;
+  active_invites: number;
+  registration_mode: "guild_or_invite" | "open";
+}
+
+export interface AdminAccountsResponse {
+  accounts: AdminAccountItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  stats: AdminStatsSummary;
+}
+
+export interface AdminInviteItem {
+  code: string;
+  created_by_admin_id: string;
+  created_by_name?: string;
+  max_uses: number;
+  uses_count: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  created_at: number;
+  status: "active" | "revoked" | "expired" | "exhausted";
+}
+
+export interface AdminAuditLogItem {
+  id: number;
+  account_id: string;
+  account_display_name: string;
+  account_email: string | null;
+  account_discord_username: string;
+  action: string;
+  detail: Record<string, unknown>;
+  created_at: number;
 }
 
 export interface AppAccount {
@@ -49,6 +106,10 @@ export interface WowsPathStatus {
   replays_enabled: boolean | null;
   detected_realm: Realm | null;
   source: string;
+  error: string | null;
+  missing_items: string[];
+  suggested_path: string | null;
+  has_replays_dir: boolean;
 }
 
 export interface ParsedArenaInfo {
