@@ -256,7 +256,11 @@ export const PostGameView: React.FC<Props> = ({
         ? { label: zh ? "失败" : "DEFEAT", short: zh ? "失败" : "LOSS", color: "var(--danger)" }
         : outcome === "draw"
           ? { label: zh ? "平局" : "DRAW", short: zh ? "平局" : "DRAW", color: "var(--text-secondary)" }
-          : { label: status, short: status, color: "var(--accent-text)" };
+          : status === "post_pending" || status === "live"
+            ? { label: zh ? "等待结算" : "Awaiting Results", short: zh ? "进行中" : "Live", color: "var(--accent-text)" }
+            : status === "partial"
+              ? { label: zh ? "部分结算" : "Partial", short: zh ? "部分" : "Partial", color: "var(--warning)" }
+              : { label: status, short: status, color: "var(--accent-text)" };
 
   return (
     <div className="flex h-full overflow-hidden">

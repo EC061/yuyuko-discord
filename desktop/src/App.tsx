@@ -304,10 +304,14 @@ export const App: React.FC = () => {
                 ? `战后总结更新：${cov.exact_count}/${cov.total_humans} 精确归因 (${ev.match.status})`
                 : `Post-game updated: ${cov.exact_count}/${cov.total_humans} exact (${ev.match.status})`
             );
-            // Auto-switch from Live Radar to Post-Game once per match when post-game results arrive
+            // Auto-switch from Live Radar to Post-Game once per match only when the match actually
+            // finished (completed/partial or our own player resolved), never on 1 stray lagged opponent.
             const curMatch = activeMatchRef.current;
+            const selfResolved = (ev.match.players || []).some(
+              (p: any) => p.is_self && (p.post_status === "exact" || p.post_status === "diluted")
+            );
             const hasResults =
-              (cov?.exact_count ?? 0) > 0 ||
+              selfResolved ||
               ev.match.status === "completed" ||
               ev.match.status === "partial";
             if (
