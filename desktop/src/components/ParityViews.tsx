@@ -277,12 +277,15 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
   }
 
   async function handleRemoveFollow(r: string, aid: number) {
+    const snap = reqIdRef.current;
     try {
       await apiRequest("DELETE", `/api/v1/follows/${r}/${aid}`);
     } catch {
       /* the reload below surfaces any persistent failure */
     }
-    await loadFeedAndFollows();
+    if (reqIdRef.current === snap) {
+      await loadFeedAndFollows();
+    }
   }
 
   function pickPreset(d: number) {

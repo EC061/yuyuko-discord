@@ -181,7 +181,12 @@ async def logout(
     body: LogoutRequest,
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, bool]:
-    container.accounts.revoke_refresh_token(body.refresh_token)
+    revoked = container.accounts.revoke_refresh_token(body.refresh_token)
+    if revoked is not None:
+        acc_id, fam_id = revoked
+        container.events.publish_to_account(
+            acc_id, {"type": "session.revoked", "family_id": fam_id}
+        )
     return {"ok": True}
 
 
@@ -285,13 +290,14 @@ async def password_reset_confirm(
     if not container.auth.rate_limiter.allow(f"pwconfirm:ip:{ip}", limit=10, window_seconds=900):
         raise HTTPException(status_code=429, detail="rate_limit_exceeded")
     try:
-        ok = await container.auth.confirm_password_reset(
+        reset_acc_id = await container.auth.confirm_password_reset(
             raw_token=body.token, new_password=body.new_password
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not ok:
+    if not reset_acc_id:
         raise HTTPException(status_code=400, detail="invalid_or_expired_token")
+    container.events.publish_to_account(reset_acc_id, {"type": "account.revoked"})
     return {"ok": True}
 
 
@@ -382,13 +388,15 @@ async def add_email(
     if not container.auth.rate_limiter.allow(f"add_email:acc:{account.id}", limit=3, window_seconds=3600):
         raise HTTPException(status_code=429, detail="rate_limit_exceeded")
     try:
-        return await container.auth.add_email_to_account(
+        result = await container.auth.add_email_to_account(
             account, email=body.email, password=body.password
         )
     except AccountConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    container.events.publish_to_account(account.id, {"type": "account.revoked"})
+    return result
 
 
 @router.post("/auth/unlink-discord")
@@ -526,10 +534,7 @@ async def admin_set_approval(
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
     target = container.accounts.get_account_by_id(account_id)
-    if not body.approved:
-        _guard_admin_target(target, admin, container, allow_self=False)
-    elif target is None:
-        raise HTTPException(status_code=404, detail="account_not_found")
+    _guard_admin_target(target, admin, container, allow_self=False)
     updated = container.accounts.set_account_approval(
         account_id, approved=body.approved, admin_actor=admin.id
     )
@@ -548,10 +553,7 @@ async def admin_set_active(
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
     target = container.accounts.get_account_by_id(account_id)
-    if not body.active:
-        _guard_admin_target(target, admin, container, allow_self=False)
-    elif target is None:
-        raise HTTPException(status_code=404, detail="account_not_found")
+    _guard_admin_target(target, admin, container, allow_self=False)
     updated = container.accounts.set_account_active(
         account_id, active=body.active, admin_actor=admin.id
     )

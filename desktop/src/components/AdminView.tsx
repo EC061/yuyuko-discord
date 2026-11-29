@@ -213,8 +213,17 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
       const res = await call<AdminAccountsResponse>("GET", `/api/v1/admin/accounts?${qs.toString()}`);
       if (id !== usersReqRef.current || !mountedRef.current || !res) return;
       if (res.ok) {
-        setAccounts(Array.isArray(res.body?.accounts) ? res.body.accounts : []);
-        setTotal(typeof res.body?.total === "number" ? res.body.total : 0);
+        const list = Array.isArray(res.body?.accounts) ? res.body.accounts : [];
+        const nextTotal = typeof res.body?.total === "number" ? res.body.total : 0;
+        if (list.length === 0 && offset > 0) {
+          const clamped = Math.max(0, Math.floor((Math.max(1, nextTotal) - 1) / PAGE_SIZE) * PAGE_SIZE);
+          if (clamped !== offset) {
+            setOffset(clamped);
+            return;
+          }
+        }
+        setAccounts(list);
+        setTotal(nextTotal);
         if (res.body?.stats) setStats(res.body.stats);
         setUsersLoaded(true);
       } else {
@@ -389,9 +398,13 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
               <Trash2 className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--danger)]" />
               <span>
                 <b>{zh ? "删除" : "Delete"}</b>
-                {zh
-                  ? "：移除桌面端账号；Discord Bot 的绑定数据会保留。工会成员之后仍可通过 Discord 登录重新创建账号。"
-                  : ": removes the desktop account; Discord bot bindings are preserved. Guild members can recreate an account by signing in with Discord."}
+                {a.discord_linked
+                  ? zh
+                    ? "：移除桌面端账号；Discord Bot 的绑定数据会保留。工会成员之后仍可通过 Discord 登录重新创建账号。"
+                    : ": removes the desktop account; Discord bot bindings are preserved. Guild members can recreate an account by signing in with Discord."
+                  : zh
+                    ? "：永久移除此邮箱账号及其桌面端绑定与偏好设置。"
+                    : ": permanently removes this email-only account along with its desktop bindings and preferences."}
               </span>
             </div>
           </div>
@@ -444,15 +457,17 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [newestCode, setNewestCode] = useState<string | null>(null);
 
+  const invitesReqRef = useRef(0);
   const loadInvites = useCallback(async () => {
+    const id = ++invitesReqRef.current;
     setInvitesLoading(true);
     try {
       const res = await call<{ invites: AdminInviteItem[] }>("GET", "/api/v1/admin/invites?limit=200");
-      if (!res || !mountedRef.current) return;
+      if (id !== invitesReqRef.current || !res || !mountedRef.current) return;
       if (res.ok) setInvites(Array.isArray(res.body?.invites) ? res.body.invites : []);
       else setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
     } finally {
-      if (mountedRef.current) setInvitesLoading(false);
+      if (id === invitesReqRef.current && mountedRef.current) setInvitesLoading(false);
     }
   }, [call]);
 
@@ -473,11 +488,12 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         return;
       }
       const code = res.body?.invite?.code;
+      const prefix = code ? `${code.slice(0, 4)}…` : "";
       if (code) {
         setNewestCode(code);
-        onLog?.(`🎟️ admin: created invite ${code}`);
+        onLog?.(`🎟️ admin: created invite ${prefix}`);
       }
-      setNotice({ kind: "success", text: zh ? `已生成邀请码 ${code ?? ""}` : `Invite ${code ?? ""} created` });
+      setNotice({ kind: "success", text: zh ? `已生成邀请码 ${prefix}` : `Invite ${prefix} created` });
       await Promise.all([loadInvites(), loadUsers()]);
     } finally {
       if (mountedRef.current) setCreatingInvite(false);
@@ -508,11 +524,12 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
       setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
       return;
     }
-    onLog?.(`🎟️ admin: ${kind} invite ${code}`);
+    const prefix = `${code.slice(0, 4)}…`;
+    onLog?.(`🎟️ admin: ${kind} invite ${prefix}`);
     setNotice({
       kind: "success",
       text:
-        kind === "revoke" ? (zh ? `已作废邀请码 ${code}` : `Revoked ${code}`) : zh ? `已删除邀请码 ${code}` : `Deleted ${code}`,
+        kind === "revoke" ? (zh ? `已作废邀请码 ${prefix}` : `Revoked ${prefix}`) : zh ? `已删除邀请码 ${prefix}` : `Deleted ${prefix}`,
     });
     await Promise.all([loadInvites(), loadUsers()]);
   }
@@ -520,15 +537,17 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
   // ---------- Audit ----------
   const [audit, setAudit] = useState<AdminAuditLogItem[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
+  const auditReqRef = useRef(0);
   const loadAudit = useCallback(async () => {
+    const id = ++auditReqRef.current;
     setAuditLoading(true);
     try {
       const res = await call<{ logs: AdminAuditLogItem[] }>("GET", "/api/v1/admin/audit?limit=100");
-      if (!res || !mountedRef.current) return;
+      if (id !== auditReqRef.current || !res || !mountedRef.current) return;
       if (res.ok) setAudit(Array.isArray(res.body?.logs) ? res.body.logs : []);
       else setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
     } finally {
-      if (mountedRef.current) setAuditLoading(false);
+      if (id === auditReqRef.current && mountedRef.current) setAuditLoading(false);
     }
   }, [call]);
 

@@ -47,6 +47,7 @@ import {
   readCurrentArena,
   restoreSession,
   startWowsWatcher,
+  stopWowsWatcher,
   validateWowsPath,
 } from "./lib/bridge";
 import type {
@@ -247,10 +248,14 @@ export const App: React.FC = () => {
   );
 
   const handleLogout = useCallback(async () => {
+    void stopWowsWatcher();
     await logoutSession();
     setAccount(null);
     setActiveMatch(null);
     setMatchHistory([]);
+    setLogs([]);
+    setWatcherActive(false);
+    setWsConnected(false);
   }, []);
 
   const latestIngestRef = useRef(ingestArena);
@@ -259,21 +264,25 @@ export const App: React.FC = () => {
   latestLangRef.current = lang;
   const latestLogoutRef = useRef(handleLogout);
   latestLogoutRef.current = handleLogout;
+  const latestReloadRef = useRef(loadAccountAndHistory);
+  latestReloadRef.current = loadAccountAndHistory;
 
-  // Start filesystem watcher + WebSocket stream once authenticated & approved
+  // WebSocket stream lifecycle (independent of WoWS folder changes so picking a folder never drops WS)
   useEffect(() => {
     if (!account?.is_approved) return;
 
     let cancelled = false;
-    setWatcherActive(false);
     let stopWs: (() => void) | null = null;
-    let stopEvents: (() => void) | null = null;
 
     (async () => {
       const wsCleanup = await connectEventWebSocket((ev) => {
         const curLang = latestLangRef.current;
         if (ev.type === "account.revoked") {
           void latestLogoutRef.current();
+          return;
+        }
+        if (ev.type === "account.approval_changed") {
+          void latestReloadRef.current();
           return;
         }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
@@ -306,7 +315,23 @@ export const App: React.FC = () => {
         return;
       }
       stopWs = wsCleanup;
+    })();
 
+    return () => {
+      cancelled = true;
+      stopWs?.();
+    };
+  }, [account?.is_approved, pushLog]);
+
+  // Native filesystem watcher lifecycle (properly torn down via stopWowsWatcher on logout/path change)
+  useEffect(() => {
+    if (!account?.is_approved) return;
+
+    let cancelled = false;
+    setWatcherActive(false);
+    let stopEvents: (() => void) | null = null;
+
+    (async () => {
       const evCleanup = await listenWowsEvents(
         (arena) => void latestIngestRef.current(arena, false, false),
         (_replayPath) => {
@@ -329,7 +354,10 @@ export const App: React.FC = () => {
       if (pathStatus.valid && pathStatus.path) {
         try {
           const existing = await startWowsWatcher(pathStatus.path);
-          if (cancelled) return;
+          if (cancelled) {
+            void stopWowsWatcher();
+            return;
+          }
           setWatcherActive(true);
           pushLog(
             latestLangRef.current === "zh"
@@ -349,8 +377,8 @@ export const App: React.FC = () => {
 
     return () => {
       cancelled = true;
-      stopWs?.();
       stopEvents?.();
+      void stopWowsWatcher();
     };
   }, [account?.is_approved, pathStatus.valid, pathStatus.path, pathStatus.replays_dir, pushLog]);
 

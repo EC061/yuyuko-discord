@@ -434,8 +434,8 @@ export const AuthScreen: React.FC<Props> = ({ lang, pendingAccount, onAuthentica
                     <input
                       value={inviteCode}
                       onChange={(e) => setInviteCode(e.target.value)}
-                      className="w-full px-3 py-2 field rounded-xl text-sm uppercase"
-                      placeholder="A1B2C3D4"
+                      className="w-full px-3 py-2 field rounded-xl text-sm font-mono"
+                      placeholder="Paste invite code"
                     />
                   </div>
                 </div>

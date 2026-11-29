@@ -10,12 +10,66 @@ use tauri::{AppHandle, Emitter};
 
 const REPLAY_MAGIC: [u8; 4] = [0x12, 0x32, 0x34, 0x11];
 const MAX_ARENA_JSON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CONFIG_TEXT_BYTES: u64 = 1024 * 1024;
 
 pub fn reject_unc_or_device_path(raw: &str) -> Result<(), String> {
-    if raw.starts_with("\\\\") || raw.starts_with("//") {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    // Block UNC, verbatim UNC, device namespace, and mixed-slash Windows UNC prefixes (\\, //, \/, /\)
+    if bytes.len() >= 2
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+    {
         return Err("UNC and device paths are not permitted".to_string());
     }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\\.\") {
+        return Err("UNC and device paths are not permitted".to_string());
+    }
+    for comp in Path::new(trimmed).components() {
+        if let std::path::Component::Prefix(pref) = comp {
+            match pref.kind() {
+                std::path::Prefix::UNC(_, _)
+                | std::path::Prefix::VerbatimUNC(_, _)
+                | std::path::Prefix::DeviceNS(_) => {
+                    return Err("UNC and device paths are not permitted".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
+}
+
+fn verify_canonical_local_path(path: &Path) -> Result<PathBuf, String> {
+    reject_unc_or_device_path(&path.to_string_lossy())?;
+    let canon = fs::canonicalize(path).map_err(|e| format!("Cannot resolve path: {e}"))?;
+    let canon_str = canon.to_string_lossy();
+    let upper = canon_str.to_ascii_uppercase();
+    if upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\\.\") {
+        return Err("Resolved path points to a UNC or device location".to_string());
+    }
+    for comp in canon.components() {
+        if let std::path::Component::Prefix(pref) = comp {
+            match pref.kind() {
+                std::path::Prefix::UNC(_, _)
+                | std::path::Prefix::VerbatimUNC(_, _)
+                | std::path::Prefix::DeviceNS(_) => {
+                    return Err("Resolved path points to a UNC or device location".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(canon)
+}
+
+fn read_bounded_text(path: &Path) -> Option<String> {
+    let canon = verify_canonical_local_path(path).ok()?;
+    let file = File::open(canon).ok()?;
+    let mut buf = String::new();
+    file.take(MAX_CONFIG_TEXT_BYTES).read_to_string(&mut buf).ok()?;
+    Some(buf)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +136,7 @@ struct RawVehicle {
 /// Detect whether `preferences.xml` explicitly disables replays (`<isReplayEnabled>false</isReplayEnabled>`).
 pub fn check_replays_enabled(game_dir: &Path) -> Option<bool> {
     let pref_path = game_dir.join("preferences.xml");
-    let content = fs::read_to_string(pref_path).ok()?;
+    let content = read_bounded_text(&pref_path)?;
     let lower = content.to_ascii_lowercase();
     if let Some(pos) = lower.find("<isreplayenabled>") {
         let rest = &lower[pos + "<isreplayenabled>".len()..];
@@ -96,7 +150,7 @@ pub fn check_replays_enabled(game_dir: &Path) -> Option<bool> {
 /// Best-effort realm detection (`na` | `eu` | `asia`) from `game_info.xml` or `preferences.xml`.
 pub fn detect_realm(game_dir: &Path) -> Option<String> {
     for fname in ["game_info.xml", "preferences.xml"] {
-        if let Ok(content) = fs::read_to_string(game_dir.join(fname)) {
+        if let Some(content) = read_bounded_text(&game_dir.join(fname)) {
             let lower = content.to_ascii_lowercase();
             if lower.contains("wows.na") || lower.contains("worldofwarships.com") || lower.contains("wows_na") {
                 return Some("na".to_string());
@@ -167,6 +221,21 @@ pub fn inspect_wows_dir(dir: &Path, source: &str) -> WowsPathStatus {
             source: source.to_string(),
             error: Some("not_a_directory".to_string()),
             missing_items: vec!["WorldOfWarships.exe / bin/<build> / game_info.xml".to_string()],
+            suggested_path: None,
+            has_replays_dir: false,
+        };
+    }
+
+    if verify_canonical_local_path(dir).is_err() {
+        return WowsPathStatus {
+            path: Some(raw_str),
+            valid: false,
+            replays_dir: None,
+            replays_enabled: None,
+            detected_realm: None,
+            source: source.to_string(),
+            error: Some("unc_not_allowed".to_string()),
+            missing_items: vec![],
             suggested_path: None,
             has_replays_dir: false,
         };
@@ -269,9 +338,9 @@ pub fn auto_detect_wows_dir() -> WowsPathStatus {
                 if name.starts_with("wows") {
                     if let Ok(files) = fs::read_dir(entry.path()) {
                         for f in files.flatten() {
-                            if let Ok(raw) = fs::read_to_string(f.path()) {
+                            if let Some(raw) = read_bounded_text(&f.path()) {
                                 let trimmed = raw.trim();
-                                if !trimmed.is_empty() {
+                                if !trimmed.is_empty() && reject_unc_or_device_path(trimmed).is_ok() {
                                     candidates.push((PathBuf::from(trimmed), "wgc"));
                                 }
                             }
@@ -297,19 +366,21 @@ pub fn auto_detect_wows_dir() -> WowsPathStatus {
             .join("World of Warships");
         candidates.push((p, "steam"));
         let vdf = PathBuf::from(root).join("steamapps").join("libraryfolders.vdf");
-        if let Ok(text) = fs::read_to_string(vdf) {
+        if let Some(text) = read_bounded_text(&vdf) {
             for line in text.lines() {
                 if line.contains("\"path\"") {
                     let parts: Vec<&str> = line.split('"').collect();
                     if parts.len() >= 4 {
                         let lib = parts[3].replace("\\\\", "\\");
-                        candidates.push((
-                            PathBuf::from(lib)
-                                .join("steamapps")
-                                .join("common")
-                                .join("World of Warships"),
-                            "steam_vdf",
-                        ));
+                        if reject_unc_or_device_path(&lib).is_ok() {
+                            candidates.push((
+                                PathBuf::from(lib)
+                                    .join("steamapps")
+                                    .join("common")
+                                    .join("World of Warships"),
+                                "steam_vdf",
+                            ));
+                        }
                     }
                 }
             }
@@ -400,7 +471,8 @@ pub fn read_replay_header_file(path: &Path) -> Result<ParsedArenaInfo, String> {
     if !ext_ok {
         return Err("Only .wowsreplay files are supported".to_string());
     }
-    let mut file = File::open(path).map_err(|e| format!("Failed to open replay: {e}"))?;
+    let canonical = verify_canonical_local_path(path)?;
+    let mut file = File::open(&canonical).map_err(|e| format!("Failed to open replay: {e}"))?;
     let mut header = [0u8; 12];
     file.read_exact(&mut header)
         .map_err(|_| "Replay file too short".to_string())?;
@@ -495,43 +567,53 @@ pub fn find_existing_arena_info(replays_dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-pub struct ReplayWatcherState {
-    watcher: Mutex<Option<RecommendedWatcher>>,
-    watched_dir: Mutex<Option<PathBuf>>,
+#[derive(Default)]
+struct WatcherInner {
+    watcher: Option<RecommendedWatcher>,
+    watched_dir: Option<PathBuf>,
+    generation: u64,
 }
 
-impl Default for ReplayWatcherState {
-    fn default() -> Self {
-        Self {
-            watcher: Mutex::new(None),
-            watched_dir: Mutex::new(None),
-        }
-    }
+#[derive(Clone, Default)]
+pub struct ReplayWatcherState {
+    inner: Arc<Mutex<WatcherInner>>,
 }
 
 impl ReplayWatcherState {
     pub fn stop_watching(&self) {
-        *self.watcher.lock().unwrap() = None;
-        *self.watched_dir.lock().unwrap() = None;
+        let mut guard = self.inner.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.watcher = None;
+        guard.watched_dir = None;
     }
 
     pub fn start_watching(&self, app: AppHandle, game_dir: PathBuf) -> Result<Option<ParsedArenaInfo>, String> {
+        let my_gen = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.generation = guard.generation.wrapping_add(1);
+            // Drop any previous watcher immediately while we prepare the new one
+            guard.watcher = None;
+            guard.watched_dir = None;
+            guard.generation
+        };
+
         reject_unc_or_device_path(&game_dir.to_string_lossy())?;
         let inspected = inspect_wows_dir(&game_dir, "watcher");
         if !inspected.valid {
             return Err("Selected folder is not a valid World of Warships installation directory".to_string());
         }
         let replays_dir = game_dir.join("replays");
-        let mut watch_target = replays_dir.clone();
-        let mut watch_mode = RecursiveMode::Recursive;
         if !replays_dir.exists() {
-            if fs::create_dir_all(&replays_dir).is_err() {
-                // Non-writable install root (e.g. Program Files before first match):
-                // watch game root non-recursively (never recurse into bin/ or res_packages/).
-                watch_target = game_dir.clone();
-                watch_mode = RecursiveMode::NonRecursive;
-            }
+            fs::create_dir_all(&replays_dir).map_err(|e| {
+                format!(
+                    "Replays folder does not exist yet and could not be created ({}): {e}. Start one battle or check folder permissions.",
+                    replays_dir.display()
+                )
+            })?;
         }
+        verify_canonical_local_path(&replays_dir)?;
+        let watch_target = replays_dir.clone();
+        let watch_mode = RecursiveMode::Recursive;
 
         let app_clone = app.clone();
         let last_sig: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -585,13 +667,23 @@ impl ReplayWatcherState {
             .watch(&watch_target, watch_mode)
             .map_err(|e| format!("Failed to watch {}: {e}", watch_target.display()))?;
 
-        *self.watcher.lock().unwrap() = Some(watcher);
-        *self.watched_dir.lock().unwrap() = Some(watch_target);
+        {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.generation != my_gen {
+                // Another start_watching or stop_watching superseded us; drop this watcher cleanly
+                return Ok(None);
+            }
+            guard.watcher = Some(watcher);
+            guard.watched_dir = Some(watch_target);
+        }
 
         // Also check for an existing tempArenaInfo.json at startup (in case user launched mid-match)
         if let Some(existing) = find_existing_arena_info(&replays_dir) {
             if let Ok(parsed) = read_arena_file_with_retry(&existing) {
-                return Ok(Some(parsed));
+                let guard = self.inner.lock().unwrap();
+                if guard.generation == my_gen {
+                    return Ok(Some(parsed));
+                }
             }
         }
         Ok(None)
@@ -673,9 +765,11 @@ mod tests {
         assert_eq!(sub.error.as_deref(), Some("selected_subfolder"));
         assert_eq!(sub.suggested_path.as_deref(), Some(root.path().to_string_lossy().as_ref()));
 
-        // 4. UNC path returns structured error
-        let unc = inspect_wows_dir(Path::new(r"\\server\share\wows"), "manual");
-        assert!(!unc.valid);
-        assert_eq!(unc.error.as_deref(), Some("unc_not_allowed"));
+        // 4. UNC and mixed-slash UNC paths return structured error
+        for raw in [r"\\server\share\wows", "//server/share/wows", r"\/server/share/wows", r"/\server\share\wows"] {
+            let unc = inspect_wows_dir(Path::new(raw), "manual");
+            assert!(!unc.valid, "expected invalid for {raw}");
+            assert_eq!(unc.error.as_deref(), Some("unc_not_allowed"));
+        }
     }
 }

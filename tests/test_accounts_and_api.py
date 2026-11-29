@@ -6,12 +6,15 @@ import base64
 import hashlib
 import sqlite3
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+import pytest
 import respx
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from wows_bot.api.app import ApiContainer, create_api_app
 from wows_bot.clients.wg_api import WGApiClient
@@ -514,8 +517,9 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
             is_admin=True,
         )
         admin_headers = {"Authorization": f"Bearer {container.auth.issue_access_token(admin1)}"}
+        admin2_headers = {"Authorization": f"Bearer {container.auth.issue_access_token(admin2)}"}
 
-        # Admin cannot ban/unapprove/delete self OR another effective admin
+        # Admin cannot ban/unban/approve/unapprove/delete self OR another effective admin (H1 regression)
         assert (
             client.post(f"/api/v1/admin/accounts/{admin1.id}/active", headers=admin_headers, json={"active": False}).status_code
             == 403
@@ -525,10 +529,20 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
             == 403
         )
         assert (
+            client.post(f"/api/v1/admin/accounts/{admin2.id}/active", headers=admin_headers, json={"active": True}).status_code
+            == 403
+        )
+        assert (
             client.post(f"/api/v1/admin/accounts/{admin2.id}/approve", headers=admin_headers, json={"approved": False}).status_code
             == 403
         )
+        assert (
+            client.post(f"/api/v1/admin/accounts/{admin2.id}/approve", headers=admin_headers, json={"approved": True}).status_code
+            == 403
+        )
         assert client.delete(f"/api/v1/admin/accounts/{admin2.id}", headers=admin_headers).status_code == 403
+        # Peer admin's token_version MUST NOT have been bumped by rejected calls
+        assert client.get("/api/v1/auth/me", headers=admin2_headers).status_code == 200
 
         # Register normal user & sign in on two separate devices (Device A & Device B)
         client.post(
@@ -565,21 +579,57 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
         access_a_new = ref_a["access_token"]
         access_b = dev_b["access_token"]
 
-        # Revoke ONLY Device A using its pre-rotation session_id
-        rev_res = client.delete(
-            f"/api/v1/admin/accounts/{user_id}/sessions/{old_sid_a}",
-            headers=admin_headers,
-        )
-        assert rev_res.status_code == 200
-        # Device A is immediately locked out (401), while Device B stays authenticated (200)!
-        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_a_new}"}).status_code == 401
-        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_b}"}).status_code == 200
+        # Non-admin user MUST be strictly blocked (403) by the backend on all admin routes
+        user_b_headers = {"Authorization": f"Bearer {access_b}"}
+        assert client.get("/api/v1/admin/accounts", headers=user_b_headers).status_code == 403
+        assert client.get("/api/v1/admin/invites", headers=user_b_headers).status_code == 403
+        assert client.get("/api/v1/admin/audit", headers=user_b_headers).status_code == 403
+        assert client.post("/api/v1/admin/invites", headers=user_b_headers, json={"max_uses": 1}).status_code == 403
 
-        # Also test future since_date rejected (400) on /stats/recent
-        assert (
-            client.get("/api/v1/stats/recent?since_date=2099-01-01", headers={"Authorization": f"Bearer {access_b}"}).status_code
-            == 400
-        )
+        # Connect Device A and Device B via WebSocket before revoking ONLY Device A
+        ticket_a = client.post("/api/v1/ws/ticket", headers={"Authorization": f"Bearer {access_a_new}"}).json()["ticket"]
+        ticket_b = client.post("/api/v1/ws/ticket", headers=user_b_headers).json()["ticket"]
+        with client.websocket_connect("/api/v1/ws") as ws_a, client.websocket_connect("/api/v1/ws") as ws_b:
+            ws_a.send_json({"type": "auth", "ticket": ticket_a})
+            assert ws_a.receive_json()["type"] == "auth.ok"
+            ws_b.send_json({"type": "auth", "ticket": ticket_b})
+            assert ws_b.receive_json()["type"] == "auth.ok"
+
+            # Revoke ONLY Device A using its pre-rotation session_id
+            rev_res = client.delete(
+                f"/api/v1/admin/accounts/{user_id}/sessions/{old_sid_a}",
+                headers=admin_headers,
+            )
+            assert rev_res.status_code == 200
+
+            # Device A's WS receives guaranteed account.revoked control frame and closes with 4401!
+            rev_msg = ws_a.receive_json()
+            assert rev_msg["type"] == "account.revoked"
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws_a.receive_json()
+            assert exc_info.value.code == 4401
+
+            # Device B's WS stays connected and responds to ping!
+            ws_b.send_json({"type": "ping"})
+            assert ws_b.receive_json()["type"] == "pong"
+
+        # Device A HTTP is immediately locked out (401), while Device B stays authenticated (200)!
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_a_new}"}).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=user_b_headers).status_code == 200
+
+        # Test since_date validation: UTC+1 day allowed (for UTC+8 users), UTC+2 rejected, >365d rejected
+        today_utc = datetime.now(tz=UTC).date()
+        plus_one = (today_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+        plus_two = (today_utc + timedelta(days=2)).strftime("%Y-%m-%d")
+        # User has AppBound binding with no snapshots -> passes date validation and returns 404 (not 400!)
+        r_plus1 = client.get(f"/api/v1/stats/recent?since_date={plus_one}", headers=user_b_headers)
+        assert r_plus1.status_code == 404
+        r_plus2 = client.get(f"/api/v1/stats/recent?since_date={plus_two}", headers=user_b_headers)
+        assert r_plus2.status_code == 400
+        assert r_plus2.json()["detail"] == "since_date_in_future"
+        r_old = client.get("/api/v1/stats/recent?since_date=2020-01-01", headers=user_b_headers)
+        assert r_old.status_code == 400
+        assert r_old.json()["detail"] == "since_date_too_old"
 
         # Create a Discord-linked user with real Discord bindings, then delete account:
         # verify ALL child rows are deleted while real Discord user_bindings survive!
@@ -609,6 +659,20 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
         assert client.delete(f"/api/v1/admin/accounts/{user_id}", headers=admin_headers).status_code == 200
         assert container.repo.list_bindings(f"app:{user_id}") == []
         assert dbm.db.query("SELECT COUNT(*) AS c FROM email_action_tokens WHERE account_id = ?", [user_id])[0]["c"] == 0
+        # Late live-match write for deleted account must no-op (no orphaned rows)
+        container.accounts.save_live_match(
+            {
+                "id": "orphan_match_123",
+                "owner_account_id": user_id,
+                "ingest_idempotency_key": "idem_orphan",
+                "correlation_key": "corr_orphan",
+                "realm": "na",
+                "map_name": "North",
+                "match_group": "pvp",
+                "started_at": int(time.time()),
+            }
+        )
+        assert dbm.db.query("SELECT COUNT(*) AS c FROM live_matches WHERE owner_account_id = ?", [user_id])[0]["c"] == 0
 
         # Invite lifecycle: never-expiring (ttl_hours=None), idempotent revoke, delete, and audit prefix check
         inv_res = client.post(

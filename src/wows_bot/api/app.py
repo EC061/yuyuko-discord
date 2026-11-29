@@ -159,13 +159,42 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                 await ws.close(code=4401, reason="invalid_auth_ticket")
                 return
 
-            await ws.send_json({"type": "auth.ok", "account_id": account.id})
-
+            initial_tv = account.token_version
+            # Subscribe BEFORE re-checking DB state and sending auth.ok so no revocation in flight is missed
             async with container.events.subscribe(account.id) as queue:
-                async def _ping_reader() -> None:
+                fresh = container.accounts.get_account_by_id(account.id)
+                if (
+                    fresh is None
+                    or not fresh.is_active
+                    or not fresh.is_approved
+                    or fresh.token_version != initial_tv
+                    or (
+                        family_id is not None
+                        and not container.accounts.is_session_family_active(fresh.id, family_id)
+                    )
+                ):
+                    await ws.close(code=4401, reason="session_revoked")
+                    return
+
+                await ws.send_json({"type": "auth.ok", "account_id": fresh.id})
+
+                async def _ping_reader() -> str:
                     while True:
                         msg = await ws.receive_json()
                         if isinstance(msg, dict) and msg.get("type") == "ping":
+                            # Periodically revalidate account & session family against SQLite
+                            cur = container.accounts.get_account_by_id(account.id)
+                            if (
+                                cur is None
+                                or not cur.is_active
+                                or not cur.is_approved
+                                or cur.token_version != initial_tv
+                                or (
+                                    family_id is not None
+                                    and not container.accounts.is_session_family_active(cur.id, family_id)
+                                )
+                            ):
+                                return "revoked"
                             await ws.send_json({"type": "pong"})
 
                 reader_task = asyncio.create_task(_ping_reader())
@@ -179,7 +208,9 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                         )
                         if reader_task in done:
                             get_task.cancel()
-                            reader_task.result()
+                            if reader_task.result() == "revoked":
+                                await ws.send_json({"type": "account.revoked"})
+                                await ws.close(code=4401, reason="session_revoked")
                             return
                         event = get_task.result()
                         get_task = None
@@ -190,6 +221,7 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                             return
                         if ev_type == "session.revoked":
                             revoked_fam = event.get("family_id")
+                            # Legacy tokens without fam claim fail closed on single-session revoke
                             if family_id is None or (revoked_fam and revoked_fam == family_id):
                                 await ws.send_json({"type": "account.revoked", "family_id": revoked_fam})
                                 await ws.close(code=4401, reason="session_revoked")

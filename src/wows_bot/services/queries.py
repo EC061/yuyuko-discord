@@ -179,10 +179,15 @@ class QueryService:
                 parsed = datetime.strptime(since_date.strip(), "%Y-%m-%d").date()
             except ValueError as exc:
                 raise ValueError("invalid_since_date") from exc
-            if parsed > today_utc:
+            # Allow +1 UTC day so users east of UTC (e.g., UTC+8 between 00:00-08:00 local) can pick "today"
+            if parsed > today_utc + timedelta(days=1):
                 raise ValueError("since_date_in_future")
-            target_date = parsed.strftime("%Y-%m-%d")
-            clamped_days = max(1, (today_utc - parsed).days)
+            effective_date = min(parsed, today_utc)
+            age_days = (today_utc - effective_date).days
+            if age_days > 365:
+                raise ValueError("since_date_too_old")
+            target_date = effective_date.strftime("%Y-%m-%d")
+            clamped_days = max(1, age_days)
         else:
             clamped_days = max(1, min(365, days))
             target_date = (today_utc - timedelta(days=clamped_days)).strftime("%Y-%m-%d")

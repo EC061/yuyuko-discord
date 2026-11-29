@@ -421,14 +421,14 @@ class AuthService:
             self._spawn_mail(self.mailer.send_password_reset_email(account.email, tok))
         return True
 
-    async def confirm_password_reset(self, *, raw_token: str, new_password: str) -> bool:
+    async def confirm_password_reset(self, *, raw_token: str, new_password: str) -> str | None:
         _validate_password_strength(new_password)
         acc_id = self.accounts.consume_email_action_token(raw_token, "reset_password")
         if acc_id is None:
-            return False
+            return None
         pw_hash = await self.hash_password(new_password)
         self.accounts.update_password_and_revoke_sessions(acc_id, pw_hash)
-        return True
+        return acc_id
 
     def refresh_tokens(self, refresh_token: str, *, device_name: str = "") -> dict[str, Any]:
         account, family_id, new_refresh = self.accounts.rotate_refresh_session(

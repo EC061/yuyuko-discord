@@ -176,7 +176,7 @@ class AccountsRepository:
         if auth_type == "discord":
             clauses.append("discord_user_id IS NOT NULL")
         elif auth_type == "email":
-            clauses.append("email IS NOT NULL")
+            clauses.append("email IS NOT NULL AND password_hash IS NOT NULL")
 
         q = search.strip()
         if q:
@@ -310,17 +310,18 @@ class AccountsRepository:
         invite_code: str | None = None,
     ) -> AppAccount:
         norm = normalize_email(email)
-        now = int(time.time())
         acc_id = uuid.uuid4().hex
         approved = bool(is_approved)
+        clean_invite = (invite_code or "").strip()
 
         with self.db.transaction() as tx:
+            now = int(time.time())
             existing = tx.query("SELECT id FROM app_accounts WHERE email = ?", [norm])
             if existing:
                 raise AccountConflictError("email_already_registered")
 
-            if invite_code:
-                code = invite_code.strip()
+            if clean_invite:
+                code = clean_invite
                 inv = tx.query(
                     """
                     SELECT code, max_uses, uses_count, expires_at, revoked_at
@@ -421,10 +422,10 @@ class AccountsRepository:
                 """,
                 [
                     acc_id,
-                    display_name or discord_username,
+                    sanitize_display_name(display_name or discord_username),
                     avatar_url,
                     did,
-                    discord_username,
+                    sanitize_display_name(discord_username),
                     int(is_approved or is_admin),
                     int(is_admin),
                     now,
@@ -522,7 +523,7 @@ class AccountsRepository:
                     updated_at = ?
                 WHERE id = ?
                 """,
-                [did, discord_username, avatar_url, int(new_approved), int(new_admin), now, app_account_id],
+                [did, sanitize_display_name(discord_username), avatar_url, int(new_approved), int(new_admin), now, app_account_id],
             )
 
             # Reconcile language preferences (prefer existing Discord preference)
@@ -770,13 +771,17 @@ class AccountsRepository:
             rows = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
             if not rows:
                 return None
+            cur = _row_to_account(rows[0])
+            should_bump = (not active) or (cur.is_active != bool(active))
             tx.execute(
                 """
                 UPDATE app_accounts
-                SET is_active = ?, token_version = token_version + 1, updated_at = ?
+                SET is_active = ?,
+                    token_version = token_version + ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                [int(active), now, app_account_id],
+                [int(active), int(should_bump), now, app_account_id],
             )
             if not active:
                 tx.execute(
@@ -947,17 +952,19 @@ class AccountsRepository:
             rows = tx.query("SELECT * FROM invite_codes WHERE code = ?", [clean])
             if not rows:
                 return None
-            tx.execute(
-                "UPDATE invite_codes SET revoked_at = COALESCE(revoked_at, ?) WHERE code = ?",
-                [now, clean],
-            )
-            self._write_audit_tx(
-                tx,
-                admin_actor,
-                "admin_revoke_invite",
-                {"code_prefix": f"{clean[:4]}…", "by": admin_actor},
-                now,
-            )
+            was_revoked = rows[0]["revoked_at"] is not None
+            if not was_revoked:
+                tx.execute(
+                    "UPDATE invite_codes SET revoked_at = ? WHERE code = ? AND revoked_at IS NULL",
+                    [now, clean],
+                )
+                self._write_audit_tx(
+                    tx,
+                    admin_actor,
+                    "admin_revoke_invite",
+                    {"code_prefix": f"{clean[:4]}…", "by": admin_actor},
+                    now,
+                )
             updated = tx.query("SELECT * FROM invite_codes WHERE code = ?", [clean])
             item = dict(updated[0])
             item["status"] = "revoked"
@@ -1160,13 +1167,23 @@ class AccountsRepository:
             raise AccountAuthError(auth_error or "invalid_refresh_token")
         return rotated_account, rotated_family, new_raw
 
-    def revoke_refresh_token(self, raw_refresh: str) -> None:
+    def revoke_refresh_token(self, raw_refresh: str) -> tuple[str, str] | None:
         now = int(time.time())
+        th = hash_opaque_token(raw_refresh)
         with self.db.transaction() as tx:
-            tx.execute(
-                "UPDATE app_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE refresh_token_hash = ?",
-                [now, hash_opaque_token(raw_refresh)],
+            rows = tx.query(
+                "SELECT account_id, family_id FROM app_sessions WHERE refresh_token_hash = ?",
+                [th],
             )
+            if not rows:
+                return None
+            acc_id = str(rows[0]["account_id"])
+            fam_id = str(rows[0]["family_id"])
+            tx.execute(
+                "UPDATE app_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ? AND family_id = ?",
+                [now, acc_id, fam_id],
+            )
+            return acc_id, fam_id
 
     def revoke_session_family(
         self, account_id: str, family_or_session_id: str, *, admin_actor: str
@@ -1552,6 +1569,12 @@ class AccountsRepository:
     def save_live_match(self, match: dict[str, Any]) -> None:
         now = int(time.time())
         with self.db.transaction() as tx:
+            owner_exists = tx.query(
+                "SELECT 1 AS ok FROM app_accounts WHERE id = ?",
+                [match["owner_account_id"]],
+            )
+            if not owner_exists:
+                return
             tx.execute(
                 """
                 INSERT INTO live_matches (
