@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import io
-import random
 import re
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import discord
 from loguru import logger
@@ -15,17 +13,16 @@ from loguru import logger
 from wows_bot.clients.wg_api import WGApiClient, WGApiError
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Language, Realm, Settings, normalize_realm
+from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import Repository, ShipMeta
 from wows_bot.i18n import I18n
-from wows_bot.services.pr import calculate_pr_single_ship, classify_pr
-from wows_bot.services.renderer import CardRenderer
-from wows_bot.services.stats_builder import (
-    build_player_overview,
-    build_recent_stats_view,
-    compact_ship_snapshot,
-    extract_mode_bucket,
-    summarize_mode_across_ships,
+from wows_bot.services.queries import (
+    AmbiguousShipError,
+    HiddenProfileError,
+    QueryNotFoundError,
+    QueryService,
 )
+from wows_bot.services.renderer import CardRenderer
 
 MENTION_RE = re.compile(r"<@!?(\d+)>")
 
@@ -77,6 +74,8 @@ class WoWSDiscordBot(discord.Client):
         yuyuko_rank: YuyukoRankClient,
         renderer: CardRenderer,
         i18n: I18n,
+        queries: QueryService | None = None,
+        accounts_repo: AccountsRepository | None = None,
         on_ready_hook=None,
     ) -> None:
         intents = discord.Intents.default()
@@ -96,6 +95,8 @@ class WoWSDiscordBot(discord.Client):
         self.yuyuko_rank = yuyuko_rank
         self.renderer = renderer
         self.i18n = i18n
+        self.queries = queries or QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank)
+        self.accounts_repo = accounts_repo
         self._on_ready_hook = on_ready_hook
         self._ready_once = False
         self._bot_mention_re: re.Pattern[str] | None = None
@@ -308,6 +309,40 @@ class WoWSDiscordBot(discord.Client):
             await self._safe_reply(message, self.i18n.t("bot.lang_set", lang=new_lang))
             return
 
+        # --- Admin: Approve desktop account / generate invite code (strict ADMIN_USER_IDS only!) ---
+        if cmd in ("approve", "批准") and self.accounts_repo is not None:
+            if not self.is_admin_user_id(user_id):
+                await self._safe_reply(message, self.i18n.t("bot.permission_denied", lang=lang))
+                return
+            if not rest:
+                await self._safe_reply(message, f"Usage: `{prefix} approve <email>`")
+                return
+            acc = self.accounts_repo.get_account_by_email(rest[0])
+            if acc is None:
+                await self._safe_reply(message, f"Account `{_sanitize_echo(rest[0])}` not found.")
+                return
+            self.accounts_repo.set_account_approval(acc.id, approved=True, admin_actor=f"discord:{user_id}")
+            await self._safe_reply(message, f"✅ Approved desktop account `{_sanitize_echo(acc.email or acc.id)}`.")
+            return
+
+        if cmd in ("invite", "邀请码") and self.accounts_repo is not None:
+            if not self.is_admin_user_id(user_id):
+                await self._safe_reply(message, self.i18n.t("bot.permission_denied", lang=lang))
+                return
+            max_uses = int(rest[0]) if (rest and rest[0].isdigit()) else 1
+            max_uses = max(1, min(50, max_uses))
+            inv = self.accounts_repo.create_invite_code(admin_id=f"discord:{user_id}", max_uses=max_uses)
+            dm_text = f"🎟️ Desktop Invite Code: `{inv['code']}` (max uses: {inv['max_uses']}, valid 7 days)"
+            try:
+                await message.author.send(dm_text)
+                await self._safe_reply(message, "🎟️ Invite code sent to your DMs.")
+            except discord.HTTPException:
+                await self._safe_reply(
+                    message,
+                    "⚠️ Invite code generated, but I could not DM you. Enable DMs or copy it from the desktop Admin Console.",
+                )
+            return
+
         # --- Set bound / default auto-post channel (bot admin only) ---
         if cmd in _CHANNEL_BIND_CMDS:
             if not guild_id or not self._is_admin(message):
@@ -433,7 +468,7 @@ class WoWSDiscordBot(discord.Client):
                 await self._safe_reply(message, resolved)
                 return
             realm, aid, nick = resolved
-            group = self.repo.get_latest_match_group_for_account(realm, aid)
+            group = self.queries.get_last_match_group(realm, aid)
             if not group:
                 sub_status = self._format_subscription_status(
                     realm, aid, guild_id, str(message.channel.id), prefix, lang
@@ -459,37 +494,7 @@ class WoWSDiscordBot(discord.Client):
                 await self._safe_reply(message, resolved)
                 return
             realm, aid, nick = resolved
-            since_date = (datetime.now(tz=UTC) - timedelta(days=days)).strftime("%Y-%m-%d")
-            baseline = self.repo.get_daily_snapshot_on_or_before(realm, aid, since_date)
-            if baseline is None:
-                sub_status = self._format_subscription_status(
-                    realm, aid, guild_id, str(message.channel.id), prefix, lang
-                )
-                await self._safe_reply(
-                    message,
-                    self.i18n.t(
-                        "bot.no_recent_data", lang=lang, nickname=nick, days=days, sub_status=sub_status
-                    ),
-                )
-                return
-            raw_ships = await self.wg.get_account_ships_stats(realm, aid)
-            cur_snaps = {int(e["ship_id"]): compact_ship_snapshot(e) for e in raw_ships if e.get("ship_id")}
-            clan = await self.wg.get_account_clan(realm, aid)
-            ships_meta = self.repo.get_ships_map(list(cur_snaps.keys()))
-            expected_map = self.repo.get_pr_expected_map()
-            view = build_recent_stats_view(
-                realm=realm,
-                account_id=aid,
-                nickname=nick,
-                clan_tag=str(clan["tag"]) if clan else "",
-                days=days,
-                since_date=baseline["snapshot_date"],
-                current_snapshots=cur_snaps,
-                baseline_ships=baseline["ships"],
-                ships_meta=ships_meta,
-                expected_map=expected_map,
-                lang=lang,
-            )
+            view = await self.queries.get_recent_stats(realm, aid, nick, days=days, lang=lang)
             if view is None:
                 sub_status = self._format_subscription_status(
                     realm, aid, guild_id, str(message.channel.id), prefix, lang
@@ -524,35 +529,13 @@ class WoWSDiscordBot(discord.Client):
             ship = await self._resolve_ship(message, ship_query, lang)
             if ship is None:
                 return
-            entries = await self.wg.get_account_ships_stats(realm, aid, ship_id=ship.ship_id)
-            if not entries:
+            try:
+                view = await self.queries.get_ship_stats(realm, aid, nick, ship, lang=lang)
+            except QueryNotFoundError:
                 await self._safe_reply(
                     message, self.i18n.t("bot.ship_not_found", lang=lang, query=ship.display_name(lang))
                 )
                 return
-            entry = entries[0]
-            clan = await self.wg.get_account_clan(realm, aid)
-            expected_map = self.repo.get_pr_expected_map()
-            pvp = summarize_mode_across_ships([entry], "pvp", expected_map)
-            modes = {
-                m: summarize_mode_across_ships([entry], m, expected_map)
-                for m in ("pvp_solo", "pvp_div2", "pvp_div3", "rank_solo")
-            }
-            pvp_bucket = extract_mode_bucket(entry, "pvp")
-            view = {
-                "realm": realm,
-                "account_id": aid,
-                "nickname": nick,
-                "clan_tag": str(clan["tag"]) if clan else "",
-                "ship_name": ship.display_name(lang),
-                "ship_tier": ship.tier,
-                "ship_type": ship.ship_type,
-                "ship_icon": ship.icon_medium,
-                "pvp": pvp,
-                "modes": modes,
-                "max_damage": pvp_bucket["max_damage_dealt"],
-                "max_frags": pvp_bucket["max_frags_battle"],
-            }
             img = await self.renderer.render_ship_stats(view, lang=lang)
             await self._send_image_reply(message, img, f"ship_{aid}_{ship.ship_id}")
             return
@@ -569,18 +552,7 @@ class WoWSDiscordBot(discord.Client):
             ship = await self._resolve_ship(message, " ".join(rest[1:]), lang)
             if ship is None:
                 return
-            entries = await self.yuyuko_rank.fetch_ship_rank(realm, ship.ship_id)
-            is_global = entries is not None and len(entries) > 0
-            if not is_global:
-                entries = self.repo.get_local_ship_leaderboard(realm, ship.ship_id)
-                expected = self.repo.get_pr_expected_map().get(ship.ship_id)
-                for e in entries:
-                    b = e["battles"]
-                    e["pr"] = classify_pr(
-                        calculate_pr_single_ship(
-                            b, e["avg_damage"] * b, e["avg_frags"] * b, e["win_rate"] / 100.0 * b, expected
-                        )
-                    ).value
+            entries, is_global = await self.queries.get_ship_rank(realm, ship)
             if not entries:
                 await self._safe_reply(
                     message, self.i18n.t("bot.ship_not_found", lang=lang, query=ship.display_name(lang))
@@ -602,11 +574,9 @@ class WoWSDiscordBot(discord.Client):
                 await self._safe_reply(message, f"Usage: `{prefix} clan <na|eu|asia> <TAG>`")
                 return
             tag = rest[1].strip()
-            clans = await self.wg.search_clan(realm, tag, limit=5)
-            chosen = next((c for c in clans if str(c.get("tag", "")).lower() == tag.lower()), None) or (
-                clans[0] if clans else None
-            )
-            if not chosen:
+            try:
+                view = await self.queries.get_clan_info(realm, tag)
+            except QueryNotFoundError:
                 await self._safe_reply(
                     message,
                     self.i18n.t(
@@ -617,40 +587,6 @@ class WoWSDiscordBot(discord.Client):
                     ),
                 )
                 return
-            detail = await self.wg.get_clan_info(realm, int(chosen["clan_id"]))
-            if not detail:
-                await self._safe_reply(
-                    message,
-                    self.i18n.t(
-                        "bot.clan_not_found",
-                        lang=lang,
-                        realm=self.i18n.t(f"realms.{realm}", lang=lang),
-                        tag=_sanitize_echo(tag),
-                    ),
-                )
-                return
-            members_raw = list((detail.get("members") or {}).values())
-            members_raw.sort(key=lambda m: int(m.get("joined_at") or 0))
-            members = [
-                {
-                    "account_name": m.get("account_name", ""),
-                    "role": m.get("role", ""),
-                    "joined_at_str": datetime.fromtimestamp(int(m.get("joined_at") or 0), tz=UTC).strftime("%Y-%m-%d"),
-                }
-                for m in members_raw
-            ]
-            created_ts = int(detail.get("created_at") or 0)
-            view = {
-                "realm": realm,
-                "clan_id": detail.get("clan_id"),
-                "tag": detail.get("tag", ""),
-                "name": detail.get("name", ""),
-                "description": detail.get("description", ""),
-                "leader_name": detail.get("leader_name", ""),
-                "members_count": detail.get("members_count", len(members)),
-                "created_at_str": datetime.fromtimestamp(created_ts, tz=UTC).strftime("%Y-%m-%d") if created_ts else "-",
-                "members": members,
-            }
             img = await self.renderer.render_clan_info(view, lang=lang)
             await self._send_image_reply(message, img, f"clan_{realm}_{view['tag']}")
             return
@@ -673,15 +609,10 @@ class WoWSDiscordBot(discord.Client):
                     }
                     if lt in type_aliases:
                         type_filter = type_aliases[lt]
-            ships = list(self.repo.get_ships_map().values())
-            if tier_filter is not None:
-                ships = [s for s in ships if s.tier == tier_filter]
-            if type_filter is not None:
-                ships = [s for s in ships if s.ship_type == type_filter]
-            if not ships:
+            pick = self.queries.roll_random_ship(tier=tier_filter, ship_type=type_filter)
+            if pick is None:
                 await self._safe_reply(message, self.i18n.t("bot.roll_empty", lang=lang))
                 return
-            pick = random.choice(ships)
             await self._safe_reply(
                 message,
                 self.i18n.t(
@@ -702,9 +633,11 @@ class WoWSDiscordBot(discord.Client):
             await self._safe_reply(message, resolved)
             return
         realm, aid, nick = resolved
-        batch = await self.wg.get_accounts_info_batch(realm, [aid])
-        acc_info = batch.get(aid)
-        if not acc_info:
+        try:
+            view = await self.queries.get_player_overview(
+                realm, aid, fallback_nickname=nick, lang=lang
+            )
+        except QueryNotFoundError:
             await self._safe_reply(
                 message,
                 self.i18n.t(
@@ -715,22 +648,9 @@ class WoWSDiscordBot(discord.Client):
                 ),
             )
             return
-        if acc_info.get("hidden_profile"):
-            await self._safe_reply(message, self.i18n.t("bot.hidden_profile", lang=lang, nickname=nick))
+        except HiddenProfileError as exc:
+            await self._safe_reply(message, self.i18n.t("bot.hidden_profile", lang=lang, nickname=exc.nickname))
             return
-        ships_stats = await self.wg.get_account_ships_stats(realm, aid)
-        clan = await self.wg.get_account_clan(realm, aid)
-        ships_meta = self.repo.get_ships_map([int(s["ship_id"]) for s in ships_stats if s.get("ship_id")])
-        expected_map = self.repo.get_pr_expected_map()
-        view = build_player_overview(
-            realm=realm,
-            account_info=acc_info,
-            ships_stats=ships_stats,
-            clan_info=clan,
-            ships_meta=ships_meta,
-            expected_map=expected_map,
-            lang=lang,
-        )
         img = await self.renderer.render_player_overview(view, lang=lang)
         await self._send_image_reply(message, img, f"overview_{realm}_{aid}")
 
@@ -781,18 +701,14 @@ class WoWSDiscordBot(discord.Client):
     async def _resolve_ship(
         self, message: discord.Message, query: str, lang: Language
     ) -> ShipMeta | None:
-        matches = self.repo.search_ships(query, limit=6)
-        if not matches:
+        try:
+            return self.queries.resolve_ship(query)
+        except QueryNotFoundError:
             await self._safe_reply(
                 message, self.i18n.t("bot.ship_not_found", lang=lang, query=_sanitize_echo(query))
             )
             return None
-        q_low = query.strip().lower()
-        for m in matches:
-            if m.name_en.lower() == q_low or m.name_zh.lower() == q_low:
-                return m
-        if len(matches) == 1:
-            return matches[0]
-        choices = "\n".join(f"• T{m.tier} {m.name_zh} ({m.name_en})" for m in matches)
-        await self._safe_reply(message, self.i18n.t("bot.ship_multiple", lang=lang, choices=choices))
-        return None
+        except AmbiguousShipError as exc:
+            choices = "\n".join(f"• T{m.tier} {m.name_zh} ({m.name_en})" for m in exc.matches)
+            await self._safe_reply(message, self.i18n.t("bot.ship_multiple", lang=lang, choices=choices))
+            return None

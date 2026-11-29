@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 Realm = Literal["na", "eu", "asia"]
 Language = Literal["zh", "en"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+RegistrationMode = Literal["guild_or_invite", "open"]
 
 SUPPORTED_REALMS: tuple[Realm, ...] = ("na", "eu", "asia")
 REALM_ALIASES: dict[str, Realm] = {
@@ -33,11 +34,19 @@ WG_API_BASES: dict[Realm, str] = {
     "asia": "https://api.worldofwarships.asia/wows",
 }
 
+WG_VORTEX_BASES: dict[Realm, str] = {
+    "na": "https://vortex.worldofwarships.com/api",
+    "eu": "https://vortex.worldofwarships.eu/api",
+    "asia": "https://vortex.worldofwarships.asia/api",
+}
+
 WG_CLAN_PORTAL_BASES: dict[Realm, str] = {
     "na": "https://clans.worldofwarships.com/api",
     "eu": "https://clans.worldofwarships.eu/api",
     "asia": "https://clans.worldofwarships.asia/api",
 }
+
+WG_GLOSS_ICON_BASE = "https://wows-gloss-icons.wgcdn.co/icons/"
 
 ALLOWED_WG_ICON_SUFFIXES: tuple[str, ...] = (
     ".wgcdn.co",
@@ -56,11 +65,43 @@ class Settings(BaseSettings):
     )
 
     # Discord Bot (native Discord API v10)
+    discord_enabled: bool = True
     discord_bot_token: str = ""
     default_guild_id: str | None = None
     default_auto_post_channel_id: str | None = None
     restrict_to_bound_channel: bool = True
     admin_user_ids: str = ""
+
+    # Embedded Desktop Client HTTP/WS API
+    api_enabled: bool = False
+    api_host: str = "0.0.0.0"
+    api_port: int = 8080
+    api_public_url: str = "http://127.0.0.1:8080"
+    api_cors_origins: str = "tauri://localhost,http://tauri.localhost,http://localhost:1420,http://127.0.0.1:1420"
+    api_forwarded_allow_ips: str = "127.0.0.1,172.16.0.0/12"
+
+    # Auth & JWT / Refresh Tokens
+    jwt_secret: str = ""
+    jwt_kid: str = "v1"
+    access_token_ttl_seconds: int = 900
+    refresh_token_ttl_days: int = 30
+    registration_mode: RegistrationMode = "guild_or_invite"
+    radar_quota_per_hour: int = 30
+    render_api_cooldown_seconds: float = 5.0
+
+    # Discord OAuth2 (server-side secret exchange for desktop client)
+    discord_oauth_client_id: str = ""
+    discord_oauth_client_secret: str = ""
+    discord_oauth_redirect_uri: str = ""
+
+    # SMTP (email verification & password reset)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = False
+    smtp_starttls: bool = True
 
     # Wargaming Developer API (NA / EU / ASIA)
     wg_application_id: str = ""
@@ -109,6 +150,24 @@ class Settings(BaseSettings):
     @property
     def admin_user_id_set(self) -> set[str]:
         return {part.strip() for part in self.admin_user_ids.split(",") if part.strip()}
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [part.strip() for part in self.api_cors_origins.split(",") if part.strip()]
+
+    @property
+    def smtp_configured(self) -> bool:
+        return bool(self.smtp_host.strip() and self.smtp_from.strip())
+
+    @property
+    def discord_oauth_configured(self) -> bool:
+        return bool(self.discord_oauth_client_id.strip() and self.discord_oauth_client_secret.strip())
+
+    @property
+    def resolved_discord_redirect_uri(self) -> str:
+        if self.discord_oauth_redirect_uri.strip():
+            return self.discord_oauth_redirect_uri.strip()
+        return f"{self.api_public_url.rstrip('/')}/api/v1/auth/discord/callback"
 
     @property
     def image_file_ext(self) -> str:

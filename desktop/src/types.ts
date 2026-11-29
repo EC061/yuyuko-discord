@@ -1,0 +1,181 @@
+export type Realm = "na" | "eu" | "asia";
+export type Lang = "zh" | "en";
+
+export interface ServerMeta {
+  name: string;
+  version: string;
+  registration_mode: "guild_or_invite" | "open";
+  discord_oauth_enabled: boolean;
+  smtp_enabled: boolean;
+  supported_realms: Realm[];
+  internal_notice: string;
+}
+
+export interface AppAccount {
+  id: string;
+  email: string | null;
+  email_verified: boolean;
+  has_password: boolean;
+  display_name: string;
+  avatar_url: string;
+  discord_linked: boolean;
+  discord_user_id: string | null;
+  discord_username: string;
+  is_approved: boolean;
+  is_admin: boolean;
+  is_active: boolean;
+  created_at: number;
+  last_login_at: number;
+}
+
+export interface WowsBinding {
+  id: number;
+  realm: Realm;
+  account_id: number;
+  nickname: string;
+  is_default: boolean;
+}
+
+export interface AuthMeResponse {
+  account: AppAccount;
+  language: Lang;
+  bindings: WowsBinding[];
+}
+
+export interface WowsPathStatus {
+  path: string | null;
+  valid: boolean;
+  replays_dir: string | null;
+  replays_enabled: boolean | null;
+  detected_realm: Realm | null;
+  source: string;
+}
+
+export interface ParsedArenaInfo {
+  map_name: string;
+  map_display_name: string;
+  match_group: string;
+  game_logic: string;
+  started_at: number;
+  player_name: string;
+  vehicles: Array<{ name: string; ship_id: number; relation: number }>;
+  source_file: string;
+}
+
+export interface RadarPlayer {
+  team: "friendly" | "enemy";
+  relation: number;
+  is_self: boolean;
+  is_bot: boolean;
+  is_guildmate: boolean;
+  account_id: number | null;
+  nickname: string;
+  clan_tag: string;
+  ship_id: number;
+  ship_name_zh: string;
+  ship_name_en: string;
+  ship_tier: number;
+  ship_type: string;
+  ship_icon: string;
+  hidden_profile: boolean;
+  last_battle_time: number;
+  last_battle_days: number | null;
+  account_battles: number | null;
+  account_wr: number | null;
+  account_pr: number | null;
+  weighted_wr: number | null;
+  ship_battles: number | null;
+  ship_wr: number | null;
+  ship_avg_damage: number | null;
+  ship_pr: number | null;
+  predicted_rating: number | null;
+  predicted_tier: string;
+  predicted_color: string;
+  predicted_confidence: string;
+  predicted_breakdown: Record<string, unknown>;
+  post_status: "pending" | "exact" | "diluted" | "hidden" | "bot" | "unresolved" | "unsupported_mode";
+  actual_battles_delta: number;
+  actual_damage: number | null;
+  actual_frags: number | null;
+  actual_xp: number | null;
+  actual_spotting: number | null;
+  actual_potential: number | null;
+  actual_planes: number | null;
+  actual_survived: boolean | null;
+  actual_win: boolean | null;
+  actual_pr: number | null;
+  actual_rating: number | null;
+  actual_tier: string | null;
+  actual_color: string | null;
+  rating_delta: number | null;
+  performance_tag: "overperformer" | "underperformer" | "as_expected" | null;
+  highlight_tags: string[];
+}
+
+export interface TeamAggregate {
+  total_players: number;
+  observed_count: number;
+  hidden_count: number;
+  avg_account_wr: number;
+  avg_weighted_wr: number;
+  avg_battles: number;
+  avg_predicted_rating: number | null;
+  imputed_predicted_rating: number | null;
+  avg_actual_rating: number | null;
+  actual_exact_count: number;
+}
+
+export interface MatchCoverage {
+  total_humans: number;
+  exact_count: number;
+  diluted_count: number;
+  hidden_count: number;
+  pending_count: number;
+  unresolved_count: number;
+  unsupported_mode: boolean;
+  coverage_pct: number;
+}
+
+export interface LiveMatch {
+  id: string;
+  realm: Realm;
+  map_name: string;
+  map_display_name: string;
+  match_group: string;
+  game_logic: string;
+  started_at: number;
+  ended_at: number | null;
+  status: "live" | "post_pending" | "completed" | "partial" | "unsupported_mode";
+  outcome: "win" | "loss" | "draw" | "unknown";
+  rating_model_version: string;
+  coverage: MatchCoverage;
+  summary: {
+    friendly: TeamAggregate;
+    enemy: TeamAggregate;
+    rating_diff: number;
+    edge: "strong_friendly" | "slight_friendly" | "even" | "slight_enemy" | "strong_enemy";
+    briefing_zh: string;
+    briefing_en: string;
+  };
+  players: RadarPlayer[];
+}
+
+export interface MatchSummaryItem {
+  id: string;
+  realm: Realm;
+  map_name: string;
+  map_display_name: string;
+  match_group: string;
+  started_at: number;
+  ended_at: number | null;
+  status: string;
+  outcome: string;
+  coverage: MatchCoverage;
+  summary: LiveMatch["summary"];
+  player_count: number;
+}
+
+export interface LogEntry {
+  time: string;
+  message: string;
+}

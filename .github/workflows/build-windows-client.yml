@@ -1,0 +1,227 @@
+name: Build & Release Windows Desktop Client (Tauri v2)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/build-windows-client.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/build-windows-client.yml"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semantic version increment (patch, minor, major)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      publish_release:
+        description: "Create GitHub Release with auto-updater latest.json"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-client-${{ github.event_name == 'pull_request' && github.head_ref || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-pr:
+    name: Windows x64 PR & Unsigned Check
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "desktop/package-lock.json"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+
+      - name: Configure unsigned PR build
+        shell: pwsh
+        run: |
+          $tauriConfPath = "desktop/src-tauri/tauri.conf.json"
+          $tconf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+          $tconf.bundle.createUpdaterArtifacts = $false
+          $tconf | ConvertTo-Json -Depth 10 | Set-Content $tauriConfPath -Encoding UTF8
+
+      - name: Install frontend dependencies & run tests
+        working-directory: desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test
+
+      - name: Build Tauri NSIS installer (unsigned verification)
+        working-directory: desktop
+        env:
+          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+        run: npx tauri build --bundles nsis
+
+      - name: Upload Unsigned NSIS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wows-stats-police-windows-pr-${{ github.run_number }}
+          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          retention-days: 7
+
+  release-windows:
+    name: Windows x64 Signed Release & Auto-Updater
+    if: github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "desktop/package-lock.json"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+
+      - name: Preflight signing keys & compute next semantic version
+        id: ver
+        shell: pwsh
+        env:
+          BUMP_KIND: ${{ inputs.bump || 'patch' }}
+          UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY || secrets.TAURI_UPDATER_PUBKEY }}
+          SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_PRIVATE_KEY)) {
+            Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is required for signed release builds."
+            exit 1
+          }
+          if ([string]::IsNullOrWhiteSpace($env:UPDATER_PUBKEY)) {
+            Write-Error "TAURI_UPDATER_PUBKEY variable/secret is required for signed release builds."
+            exit 1
+          }
+
+          $pkgPath = "desktop/package.json"
+          $tauriConfPath = "desktop/src-tauri/tauri.conf.json"
+          $cargoPath = "desktop/src-tauri/Cargo.toml"
+
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $baseVer = [string]$pkg.version
+
+          # Strictly match semver vX.Y.Z tags so prerelease/non-semver tags never block monotonic increment.
+          # If no release tag exists yet, publish $baseVer (0.0.1) as the initial v0.0.1 release;
+          # on every subsequent release, auto-increment from max(latestTag, baseVer).
+          $latestTag = git tag --list "v*" --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1
+          if ($latestTag -and $latestTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
+            $tagVer = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+            if ([version]$tagVer -ge [version]$baseVer) {
+              $baseVer = $tagVer
+            }
+            $parts = $baseVer.Split('.')
+            $major = [int]$parts[0]
+            $minor = [int]$parts[1]
+            $patch = [int]$parts[2]
+
+            switch ($env:BUMP_KIND) {
+              "major" { $major += 1; $minor = 0; $patch = 0 }
+              "minor" { $minor += 1; $patch = 0 }
+              default { $patch += 1 }
+            }
+            $nextVer = "$major.$minor.$patch"
+          } else {
+            $nextVer = $baseVer
+          }
+
+          Write-Host "Resolved release version: $nextVer (base=$baseVer, bump=$($env:BUMP_KIND))"
+          "version=$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          # Sync version across package.json, tauri.conf.json, Cargo.toml
+          $pkg.version = $nextVer
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding UTF8
+
+          $tconf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+          $tconf.version = $nextVer
+          $tconf.bundle.createUpdaterArtifacts = $true
+          $tconf.plugins.updater.pubkey = $env:UPDATER_PUBKEY
+          $tconf | ConvertTo-Json -Depth 10 | Set-Content $tauriConfPath -Encoding UTF8
+
+          $cargoRaw = Get-Content $cargoPath -Raw
+          $cargoUpdated = $cargoRaw -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$nextVer`""
+          Set-Content $cargoPath $cargoUpdated -Encoding UTF8
+
+      - name: Install frontend dependencies & run tests
+        working-directory: desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test
+
+      - name: Build & Publish Signed Windows Release with Auto-Updater Manifest
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+        with:
+          projectPath: desktop
+          tagName: ${{ steps.ver.outputs.tag }}
+          releaseName: "WoWS Stats Police Desktop ${{ steps.ver.outputs.tag }}"
+          releaseBody: |
+            ## 水表警察 · WoWS Stats Police Desktop ${{ steps.ver.outputs.tag }}
+
+            > **Internal Use Notice:** The default backend server is for **internal Discord guild use only**.
+            > External users should self-host their own backend using `docker-compose.yml` from this repository and configure their **Server URL** on the client login screen.
+
+            ### Highlights
+            - Live In-Game Match Radar (`tempArenaInfo.json` & `.wowsreplay` watcher) with 0–10 Predicted Performance ratings & team analytics
+            - Post-Game Summary with 0–10 Actual Performance ratings, coverage honesty & `Δ` comparison
+            - Unified Email + Password (SMTP) & Discord OAuth2 login synced with Discord bot data
+            - Full Discord bot feature parity, Light & Dark modes with 4 curated themes, and in-app auto-updates
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis
+
+      - name: Upload NSIS Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wows-stats-police-windows-${{ steps.ver.outputs.version }}
+          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          retention-days: 14

@@ -1,0 +1,184 @@
+"""FastAPI application factory, auth dependencies, healthcheck, and WebSocket hub."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from loguru import logger
+
+from wows_bot.config import Settings
+from wows_bot.db.accounts_repo import AccountAuthError, AccountsRepository, AppAccount
+from wows_bot.db.repository import Repository
+from wows_bot.services.auth import AuthService
+from wows_bot.services.events import EventBus
+from wows_bot.services.queries import QueryService
+from wows_bot.services.radar import RadarService
+from wows_bot.services.renderer import CardRenderer
+
+
+@dataclass
+class ApiContainer:
+    settings: Settings
+    repo: Repository
+    accounts: AccountsRepository
+    auth: AuthService
+    queries: QueryService
+    radar: RadarService
+    events: EventBus
+    renderer: CardRenderer | None = None
+    health_provider: Any = None
+
+
+def get_container(request: Request) -> ApiContainer:
+    return request.app.state.container
+
+
+def get_client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "unknown"
+
+
+def get_current_account(
+    authorization: str | None = Header(default=None),
+    container: ApiContainer = Depends(get_container),
+) -> AppAccount:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_bearer_token")
+    token = authorization[7:].strip()
+    try:
+        return container.auth.verify_access_token(token)
+    except AccountAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+
+
+def get_approved_account(account: AppAccount = Depends(get_current_account)) -> AppAccount:
+    if not account.is_approved:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="account_pending_approval",
+        )
+    return account
+
+
+def get_admin_account(
+    account: AppAccount = Depends(get_current_account),
+    container: ApiContainer = Depends(get_container),
+) -> AppAccount:
+    if not container.auth.is_effective_admin(account):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="admin_required")
+    return account
+
+
+def create_api_app(container: ApiContainer) -> FastAPI:
+    app = FastAPI(
+        title="水表警察 / WoWS Stats Police API",
+        version="0.4.0",
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.container = container
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=container.settings.cors_origin_list,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    from wows_bot.api.routes_auth import router as auth_router
+    from wows_bot.api.routes_parity import router as parity_router
+    from wows_bot.api.routes_radar import router as radar_router
+
+    app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(parity_router, prefix="/api/v1")
+    app.include_router(radar_router, prefix="/api/v1")
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        db_ok = True
+        try:
+            container.repo.db.query("SELECT 1 AS ok")
+        except Exception:
+            db_ok = False
+        extra = container.health_provider() if callable(container.health_provider) else {}
+        if not db_ok:
+            raise HTTPException(status_code=503, detail="database_unhealthy")
+        return {
+            "status": "ok",
+            "db": "ok",
+            "api": "ok",
+            **extra,
+        }
+
+    @app.websocket("/api/v1/ws")
+    async def websocket_endpoint(ws: WebSocket) -> None:
+        await ws.accept()
+        try:
+            # First-frame ticket auth (never accepts JWT in query string!)
+            raw = await asyncio.wait_for(ws.receive_json(), timeout=10.0)
+            if not isinstance(raw, dict) or raw.get("type") != "auth" or not raw.get("ticket"):
+                await ws.close(code=4401, reason="missing_auth_ticket")
+                return
+            try:
+                account = container.auth.consume_ws_ticket(str(raw["ticket"]))
+            except AccountAuthError:
+                await ws.close(code=4401, reason="invalid_auth_ticket")
+                return
+
+            await ws.send_json({"type": "auth.ok", "account_id": account.id})
+
+            async with container.events.subscribe(account.id) as queue:
+                async def _ping_reader() -> None:
+                    while True:
+                        msg = await ws.receive_json()
+                        if isinstance(msg, dict) and msg.get("type") == "ping":
+                            await ws.send_json({"type": "pong"})
+
+                reader_task = asyncio.create_task(_ping_reader())
+                get_task: asyncio.Task[dict[str, Any]] | None = None
+                try:
+                    while True:
+                        get_task = asyncio.create_task(queue.get())
+                        done, _ = await asyncio.wait(
+                            [reader_task, get_task],
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if reader_task in done:
+                            get_task.cancel()
+                            reader_task.result()
+                            return
+                        event = get_task.result()
+                        get_task = None
+                        if event.get("type") == "account.revoked":
+                            await ws.close(code=4401, reason="session_revoked")
+                            return
+                        await ws.send_json(event)
+                finally:
+                    if get_task is not None and not get_task.done():
+                        get_task.cancel()
+                    if not reader_task.done():
+                        reader_task.cancel()
+        except (WebSocketDisconnect, TimeoutError):
+            return
+        except Exception as exc:
+            logger.debug("WS session closed ({})", type(exc).__name__)
+            with contextlib.suppress(Exception):
+                await ws.close(code=1011)
+
+    return app

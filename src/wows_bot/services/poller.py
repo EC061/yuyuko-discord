@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from loguru import logger
 
 from wows_bot.clients.pr_source import PRSourceClient
-from wows_bot.clients.wg_api import WGApiClient
+from wows_bot.clients.wg_api import PRIORITY_POLLER, WGApiClient
 from wows_bot.config import SUPPORTED_REALMS, Realm, Settings
 from wows_bot.db.repository import Repository
 from wows_bot.services.stats_builder import compact_ship_snapshot, compute_ship_deltas
@@ -39,13 +39,13 @@ class PollerService:
         if pr_values:
             await asyncio.to_thread(self.repo.upsert_pr_expected, pr_values)
 
-        if self.settings.wg_application_id:
-            try:
-                ships = await self.wg.fetch_encyclopedia_ships(self.settings.default_realm)
-                if ships:
-                    await asyncio.to_thread(self.repo.upsert_ships, ships)
-            except Exception as exc:
-                logger.warning("Failed to sync WG encyclopedia: {}", exc)
+        try:
+            ships = await self.wg.fetch_encyclopedia_ships(self.settings.default_realm)
+            if ships:
+                preserve_zh = not getattr(self.wg, "last_encyclopedia_had_vortex", True)
+                await asyncio.to_thread(self.repo.upsert_ships, ships, preserve_existing_zh=preserve_zh)
+        except Exception as exc:
+            logger.warning("Failed to sync WG encyclopedia: {}", exc)
 
     async def poll_all_realms(self) -> int:
         if not self.settings.wg_application_id:
@@ -77,6 +77,7 @@ class PollerService:
                 realm,
                 aids,
                 fields="account_id,nickname,last_battle_time,hidden_profile",
+                priority=PRIORITY_POLLER,
             )
         except Exception as exc:
             logger.warning("Batch account/info poll failed for {}: {}", realm, exc)
@@ -166,6 +167,7 @@ class PollerService:
                 realm,
                 [account_id],
                 fields="account_id,nickname,last_battle_time,hidden_profile",
+                priority=PRIORITY_POLLER,
             )
             info = batch.get(account_id)
             if not info:
@@ -178,11 +180,11 @@ class PollerService:
             nickname = str(info.get("nickname") or tracked.nickname)
             last_battle_time = int(info.get("last_battle_time") or 0)
 
-        clan = await self.wg.get_account_clan(realm, account_id)
+        clan = await self.wg.get_account_clan(realm, account_id, priority=PRIORITY_POLLER)
         clan_id = int(clan["clan_id"]) if clan and clan.get("clan_id") else tracked.clan_id
         clan_tag = str(clan["tag"]) if clan and clan.get("tag") else tracked.clan_tag
 
-        raw_ships = await self.wg.get_account_ships_stats(realm, account_id)
+        raw_ships = await self.wg.get_account_ships_stats(realm, account_id, priority=PRIORITY_POLLER)
         new_snapshots = {
             int(entry["ship_id"]): compact_ship_snapshot(entry)
             for entry in raw_ships

@@ -1,9 +1,11 @@
-"""Official Wargaming Developer API & Clan Portal API client (NA / EU / ASIA)."""
+"""Official Wargaming Developer API, Vortex Encyclopedia & Clan Portal client (NA / EU / ASIA)."""
 
 from __future__ import annotations
 
 import asyncio
+import heapq
 import time
+from collections import deque
 from typing import Any
 from urllib.parse import urlparse
 
@@ -14,11 +16,21 @@ from wows_bot.config import (
     ALLOWED_WG_ICON_SUFFIXES,
     WG_API_BASES,
     WG_CLAN_PORTAL_BASES,
+    WG_GLOSS_ICON_BASE,
+    WG_VORTEX_BASES,
     Realm,
 )
 from wows_bot.db.repository import ShipMeta
 
 SHIP_EXTRA_FIELDS = "pvp_solo,pvp_div2,pvp_div3,rank_solo"
+RADAR_SHIP_FIELDS = "ship_id,pvp.battles,pvp.wins,pvp.damage_dealt,pvp.frags,pvp.xp,pvp.survived_battles,pvp.damage_scouting,pvp.art_agro,pvp.torpedo_agro,pvp.planes_killed"
+
+PRIORITY_DISCORD = 0
+PRIORITY_RADAR = 1
+PRIORITY_POSTGAME = 2
+PRIORITY_POLLER = 3
+
+_SHIP_TYPE_TAGS = ("Battleship", "Cruiser", "Destroyer", "AirCarrier", "Submarine")
 
 
 class WGApiError(RuntimeError):
@@ -38,30 +50,166 @@ def sanitize_wg_icon_url(raw_url: str | None) -> str:
     return ""
 
 
-class _AsyncRateLimiter:
-    """Simple async token-bucket rate limiter (default 8 req/s to stay under WG's 10 req/s)."""
+def _vortex_icon_url(rel: str | None) -> str:
+    if not rel or not isinstance(rel, str):
+        return ""
+    clean = rel.strip().lstrip("/")
+    if not clean or clean.startswith("gui/"):
+        return ""
+    if clean.startswith("https://"):
+        return sanitize_wg_icon_url(clean)
+    return sanitize_wg_icon_url(f"{WG_GLOSS_ICON_BASE}{clean}")
+
+
+class _PriorityAsyncRateLimiter:
+    """Priority-lane async token-bucket rate limiter with anti-starvation poller reservation.
+
+    Lanes: 0 (Discord commands) > 1 (Live radar) > 2 (Post-game) > 3 (Background poller).
+    Every 5th slot (or when a poller request has waited >= 2s), a waiting low-priority
+    request is promoted so interactive traffic cannot starve background polling.
+    """
 
     def __init__(self, rate_per_sec: float = 8.0) -> None:
         self._interval = 1.0 / max(1.0, rate_per_sec)
-        self._lock = asyncio.Lock()
         self._next_allowed = 0.0
+        self._seq = 0
+        self._high_streak = 0
+        self._closed = False
+        self._heap: list[tuple[int, int, float, asyncio.Future[None]]] = []
+        self._poller_queue: deque[tuple[int, float, asyncio.Future[None]]] = deque()
+        self._dispatch_task: asyncio.Task[None] | None = None
+        self._wakeup = asyncio.Event()
 
-    async def acquire(self) -> None:
-        async with self._lock:
+    def _ensure_dispatcher(self) -> None:
+        if self._dispatch_task is None or self._dispatch_task.done():
+            self._dispatch_task = asyncio.create_task(self._dispatch_loop())
+
+    async def acquire(self, priority: int = PRIORITY_DISCORD) -> None:
+        if self._closed:
+            raise WGApiError("WG API client is closed")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self._seq += 1
+        now = time.monotonic()
+        if priority >= PRIORITY_POLLER:
+            self._poller_queue.append((self._seq, now, fut))
+        else:
+            heapq.heappush(self._heap, (priority, self._seq, now, fut))
+        self._ensure_dispatcher()
+        self._wakeup.set()
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            raise
+
+    def _pop_next_waiter(self, now: float) -> asyncio.Future[None] | None:
+        while self._heap and self._heap[0][3].cancelled():
+            heapq.heappop(self._heap)
+        while self._poller_queue and self._poller_queue[0][2].cancelled():
+            self._poller_queue.popleft()
+
+        has_high = bool(self._heap)
+        has_poller = bool(self._poller_queue)
+        if not has_high and not has_poller:
+            return None
+
+        promote_poller = False
+        if has_poller and has_high:
+            oldest_poller_ts = self._poller_queue[0][1]
+            if self._high_streak >= 4 or (now - oldest_poller_ts) >= 2.0:
+                promote_poller = True
+
+        if promote_poller or not has_high:
+            self._high_streak = 0
+            _, _, fut = self._poller_queue.popleft()
+            return fut
+
+        self._high_streak += 1
+        _, _, _, fut = heapq.heappop(self._heap)
+        return fut
+
+    async def _dispatch_loop(self) -> None:
+        while not self._closed:
+            if not self._heap and not self._poller_queue:
+                self._wakeup.clear()
+                if not self._heap and not self._poller_queue:
+                    try:
+                        await asyncio.wait_for(self._wakeup.wait(), timeout=30.0)
+                    except TimeoutError:
+                        if not self._heap and not self._poller_queue:
+                            return
+                continue
+
             now = time.monotonic()
             if now < self._next_allowed:
                 await asyncio.sleep(self._next_allowed - now)
                 now = time.monotonic()
+
+            fut = self._pop_next_waiter(now)
+            if fut is None or fut.cancelled():
+                continue
             self._next_allowed = now + self._interval
+            if not fut.done():
+                fut.set_result(None)
+
+    def close(self) -> None:
+        self._closed = True
+        if self._dispatch_task is not None and not self._dispatch_task.done():
+            self._dispatch_task.cancel()
+        self._dispatch_task = None
+        while self._heap:
+            _, _, _, fut = heapq.heappop(self._heap)
+            if not fut.done():
+                fut.set_exception(WGApiError("WG API client closed"))
+        while self._poller_queue:
+            _, _, fut = self._poller_queue.popleft()
+            if not fut.done():
+                fut.set_exception(WGApiError("WG API client closed"))
+
+
+class _ProjectionCache:
+    """In-memory TTL cache keyed by (realm, account_id, projection) with max-size eviction."""
+
+    def __init__(self, ttl_seconds: float = 900.0, max_entries: int = 2000) -> None:
+        self._ttl = ttl_seconds
+        self._max_entries = max_entries
+        self._store: dict[tuple[str, int, str], tuple[float, Any]] = {}
+
+    def get(self, realm: str, account_id: int, projection: str) -> Any | None:
+        key = (realm, account_id, projection)
+        item = self._store.get(key)
+        if item is None:
+            return None
+        expires_at, val = item
+        if time.monotonic() > expires_at:
+            self._store.pop(key, None)
+            return None
+        return val
+
+    def set(self, realm: str, account_id: int, projection: str, value: Any) -> None:
+        now = time.monotonic()
+        if len(self._store) >= self._max_entries:
+            expired = [k for k, (exp, _) in self._store.items() if exp <= now]
+            for k in expired:
+                self._store.pop(k, None)
+            if len(self._store) >= self._max_entries:
+                oldest = sorted(self._store.items(), key=lambda kv: kv[1][0])[: self._max_entries // 4]
+                for k, _ in oldest:
+                    self._store.pop(k, None)
+        self._store[(realm, account_id, projection)] = (now + self._ttl, value)
 
 
 class WGApiClient:
     def __init__(self, application_id: str, timeout: float = 15.0, rate_per_sec: float = 8.0) -> None:
         self.application_id = application_id.strip()
         self._client = httpx.AsyncClient(timeout=timeout, http2=False)
-        self._limiter = _AsyncRateLimiter(rate_per_sec=rate_per_sec)
+        self._limiter = _PriorityAsyncRateLimiter(rate_per_sec=rate_per_sec)
+        self._cache = _ProjectionCache(ttl_seconds=900.0, max_entries=2000)
 
     async def aclose(self) -> None:
+        self._limiter.close()
         await self._client.aclose()
 
     def _ensure_key(self) -> None:
@@ -75,8 +223,9 @@ class WGApiClient:
         params: dict[str, Any] | None = None,
         *,
         max_retries: int = 3,
+        priority: int = PRIORITY_DISCORD,
     ) -> dict[str, Any]:
-        """Issue a rate-limited WG API GET with retries; never leaks application_id in errors."""
+        """Issue a priority-rate-limited WG API GET with retries; never leaks application_id."""
         self._ensure_key()
         query = {"application_id": self.application_id}
         if params:
@@ -85,7 +234,7 @@ class WGApiClient:
 
         last_err: WGApiError | None = None
         for attempt in range(max_retries):
-            await self._limiter.acquire()
+            await self._limiter.acquire(priority=priority)
             try:
                 resp = await self._client.get(url, params=query)
             except httpx.TimeoutException as exc:
@@ -94,9 +243,9 @@ class WGApiClient:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
                 raise last_err from exc
-            except httpx.HTTPError as exc:
+            except httpx.HTTPError:
                 # Never include exc's raw message (may contain request URL with application_id)
-                raise WGApiError(f"WG API network error ({type(exc).__name__}) on {realm}:{path}") from None
+                raise WGApiError(f"WG API network error on {realm}:{path}") from None
 
             if resp.status_code in (429, 500, 502, 503, 504):
                 last_err = WGApiError(f"WG API HTTP {resp.status_code} on {realm}:{path}")
@@ -126,13 +275,65 @@ class WGApiClient:
 
         raise last_err or WGApiError(f"WG API failed on {realm}:{path}")
 
-    async def _get(self, realm: Realm, path: str, params: dict[str, Any] | None = None) -> Any:
-        payload = await self._request_raw(realm, path, params)
+    async def _get(
+        self,
+        realm: Realm,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> Any:
+        payload = await self._request_raw(realm, path, params, priority=priority)
         return payload.get("data")
 
-    async def search_account(self, realm: Realm, nickname: str, limit: int = 5) -> list[dict[str, Any]]:
-        data = await self._get(realm, "/account/list/", {"search": nickname, "limit": limit})
+    async def search_account(
+        self,
+        realm: Realm,
+        nickname: str,
+        limit: int = 5,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> list[dict[str, Any]]:
+        data = await self._get(realm, "/account/list/", {"search": nickname, "limit": limit}, priority=priority)
         return data or []
+
+    async def search_accounts_exact_batch(
+        self,
+        realm: Realm,
+        nicknames: list[str],
+        *,
+        priority: int = PRIORITY_RADAR,
+    ) -> dict[str, dict[str, Any]]:
+        """Resolve up to 100 comma-separated nicknames per WG API call with type=exact.
+
+        Never performs fuzzy fallback; keys in returned dict are lowercased nicknames.
+        """
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in nicknames:
+            name = raw.strip()
+            if not name or "," in name:
+                continue
+            low = name.lower()
+            if low not in seen:
+                seen.add(low)
+                cleaned.append(name)
+
+        result: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(cleaned), 100):
+            chunk = cleaned[i : i + 100]
+            data = await self._get(
+                realm,
+                "/account/list/",
+                {"search": ",".join(chunk), "type": "exact"},
+                priority=priority,
+            )
+            if isinstance(data, list):
+                for entry in data:
+                    nick = str(entry.get("nickname") or "")
+                    if nick:
+                        result[nick.lower()] = entry
+        return result
 
     async def get_accounts_info_batch(
         self,
@@ -140,6 +341,7 @@ class WGApiClient:
         account_ids: list[int],
         *,
         fields: str | None = None,
+        priority: int = PRIORITY_DISCORD,
     ) -> dict[int, dict[str, Any]]:
         """Fetch up to 100 accounts per HTTP call (chunks automatically)."""
         result: dict[int, dict[str, Any]] = {}
@@ -152,6 +354,7 @@ class WGApiClient:
                     "account_id": ",".join(str(aid) for aid in chunk),
                     "fields": fields,
                 },
+                priority=priority,
             )
             if isinstance(data, dict):
                 for aid_str, info in data.items():
@@ -165,8 +368,18 @@ class WGApiClient:
         account_id: int,
         *,
         ship_id: int | None = None,
-        extra: str = SHIP_EXTRA_FIELDS,
+        extra: str | None = SHIP_EXTRA_FIELDS,
+        fields: str | None = None,
+        priority: int = PRIORITY_DISCORD,
+        use_cache: bool = False,
+        bypass_cache: bool = False,
     ) -> list[dict[str, Any]]:
+        projection = f"ships:{ship_id or 'all'}:{extra or ''}:{fields or ''}"
+        if use_cache and not bypass_cache:
+            cached = self._cache.get(realm, account_id, projection)
+            if cached is not None:
+                return cached
+
         data = await self._get(
             realm,
             "/ships/stats/",
@@ -174,34 +387,71 @@ class WGApiClient:
                 "account_id": account_id,
                 "ship_id": ship_id,
                 "extra": extra,
+                "fields": fields,
             },
+            priority=priority,
         )
-        if not isinstance(data, dict):
-            return []
-        return data.get(str(account_id)) or []
+        rows = (data.get(str(account_id)) or []) if isinstance(data, dict) else []
+        if use_cache:
+            self._cache.set(realm, account_id, projection, rows)
+        return rows
 
-    async def get_account_clan(self, realm: Realm, account_id: int) -> dict[str, Any] | None:
-        data = await self._get(
-            realm,
-            "/clans/accountinfo/",
-            {"account_id": account_id, "extra": "clan"},
-        )
-        if not isinstance(data, dict):
-            return None
-        entry = data.get(str(account_id))
-        if not entry:
-            return None
-        return entry.get("clan")
+    async def get_account_clan(
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any] | None:
+        batch = await self.get_accounts_clan_batch(realm, [account_id], priority=priority)
+        return batch.get(account_id)
 
-    async def search_clan(self, realm: Realm, tag: str, limit: int = 5) -> list[dict[str, Any]]:
-        data = await self._get(realm, "/clans/list/", {"search": tag, "limit": limit})
+    async def get_accounts_clan_batch(
+        self,
+        realm: Realm,
+        account_ids: list[int],
+        *,
+        priority: int = PRIORITY_RADAR,
+    ) -> dict[int, dict[str, Any] | None]:
+        """Batch-fetch clan memberships for up to 100 account IDs per WG call."""
+        result: dict[int, dict[str, Any] | None] = {}
+        unique_ids = list(dict.fromkeys(account_ids))
+        for i in range(0, len(unique_ids), 100):
+            chunk = unique_ids[i : i + 100]
+            data = await self._get(
+                realm,
+                "/clans/accountinfo/",
+                {"account_id": ",".join(str(aid) for aid in chunk), "extra": "clan"},
+                priority=priority,
+            )
+            if isinstance(data, dict):
+                for aid_str, entry in data.items():
+                    result[int(aid_str)] = entry.get("clan") if isinstance(entry, dict) else None
+        return result
+
+    async def search_clan(
+        self,
+        realm: Realm,
+        tag: str,
+        limit: int = 5,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> list[dict[str, Any]]:
+        data = await self._get(realm, "/clans/list/", {"search": tag, "limit": limit}, priority=priority)
         return data or []
 
-    async def get_clan_info(self, realm: Realm, clan_id: int) -> dict[str, Any] | None:
+    async def get_clan_info(
+        self,
+        realm: Realm,
+        clan_id: int,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any] | None:
         data = await self._get(
             realm,
             "/clans/info/",
             {"clan_id": clan_id, "extra": "members"},
+            priority=priority,
         )
         if not isinstance(data, dict):
             return None
@@ -226,34 +476,110 @@ class WGApiClient:
                 raise WGApiError(f"WG Clan Portal HTTP {resp.status_code}")
             data = resp.json()
             return data if isinstance(data, list) else []
-        except httpx.HTTPError as exc:
-            raise WGApiError(f"WG Clan Portal network error ({type(exc).__name__})") from None
+        except httpx.HTTPError:
+            raise WGApiError("WG Clan Portal network error") from None
+
+    async def fetch_vortex_vehicles(self, realm: Realm = "na") -> dict[int, dict[str, Any]]:
+        """Fetch official WG Vortex vehicle encyclopedia containing uncensored zh_sg names."""
+        url = f"{WG_VORTEX_BASES[realm]}/encyclopedia/en/vehicles/"
+        try:
+            resp = await self._client.get(url, headers={"User-Agent": "wows-stats-police/1.0"})
+            if resp.status_code >= 400:
+                logger.warning("WG Vortex encyclopedia HTTP {} on {}", resp.status_code, realm)
+                return {}
+            payload = resp.json()
+            raw = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(raw, dict):
+                return {}
+            return {int(sid): info for sid, info in raw.items() if str(sid).isdigit() and isinstance(info, dict)}
+        except Exception as exc:
+            logger.warning("WG Vortex encyclopedia fetch failed ({}): {}", type(exc).__name__, exc)
+            return {}
 
     async def fetch_encyclopedia_ships(self, realm: Realm = "na") -> list[ShipMeta]:
-        """Fetch full WG ship encyclopedia in both English and Simplified Chinese."""
-        en_map = await self._fetch_encyclopedia_lang(realm, "en")
-        zh_map = await self._fetch_encyclopedia_lang(realm, "zh-cn")
+        """Fetch WG ship encyclopedia using uncensored Simplified Chinese (zh_sg) from WG Vortex.
 
+        Overlays WG Vortex `localization.shortmark.zh_sg` (e.g. 萨摩, 大和, 岛风) over WG
+        Developer API entries (which only offer censored `zh-cn` names like 鹏, 鲸, 芒), and
+        backfills newer ships present in Vortex that are missing from `/encyclopedia/ships/`.
+        """
+        vortex_map = await self.fetch_vortex_vehicles(realm)
+        en_map: dict[int, dict[str, Any]] = {}
+        zh_cn_map: dict[int, dict[str, Any]] = {}
+
+        if self.application_id:
+            try:
+                en_map = await self._fetch_encyclopedia_lang(realm, "en")
+            except Exception as exc:
+                logger.warning("WG /encyclopedia/ships en fetch failed ({}): {}", type(exc).__name__, exc)
+            try:
+                zh_cn_map = await self._fetch_encyclopedia_lang(realm, "zh-cn")
+            except Exception as exc:
+                logger.warning("WG /encyclopedia/ships zh-cn fetch failed ({}): {}", type(exc).__name__, exc)
+
+        self.last_encyclopedia_had_vortex = bool(vortex_map)
+
+        all_ids = set(en_map.keys()) | set(vortex_map.keys())
         ships: list[ShipMeta] = []
-        for sid, en in en_map.items():
-            zh = zh_map.get(sid) or {}
+        for sid in all_ids:
+            en = en_map.get(sid) or {}
+            zh_cn = zh_cn_map.get(sid) or {}
+            vortex = vortex_map.get(sid) or {}
+
+            v_loc = vortex.get("localization") or {}
+            v_short = v_loc.get("shortmark") or {}
+            v_mark = v_loc.get("mark") or {}
+
+            name_en = str(
+                en.get("name")
+                or v_short.get("en")
+                or v_mark.get("en")
+                or f"Ship-{sid}"
+            )
+            # Prefer uncensored Simplified Chinese (zh_sg) from WG Vortex -> zh_cn -> en
+            name_zh = str(
+                v_short.get("zh_sg")
+                or v_mark.get("zh_sg")
+                or zh_cn.get("name")
+                or v_short.get("zh_cn")
+                or name_en
+            )
+
+            tags = vortex.get("tags") or []
+            v_type = next((t for t in _SHIP_TYPE_TAGS if t in tags), "")
+            tier = int(en.get("tier") or vortex.get("level") or 0)
+            ship_type = str(en.get("type") or v_type or "")
+            nation = str(en.get("nation") or vortex.get("nation") or "")
+            is_premium = bool(en.get("is_premium") or ("premium" in tags))
+            is_special = bool(en.get("is_special") or ("special" in tags) or ("superShip" in tags))
+
             images = en.get("images") or {}
+            v_icons = vortex.get("icons") or {}
+            icon_small = sanitize_wg_icon_url(images.get("small")) or _vortex_icon_url(v_icons.get("small"))
+            icon_medium = sanitize_wg_icon_url(images.get("medium")) or _vortex_icon_url(v_icons.get("medium"))
+            icon_large = sanitize_wg_icon_url(images.get("large")) or _vortex_icon_url(v_icons.get("large"))
+
             ships.append(
                 ShipMeta(
                     ship_id=sid,
-                    name_en=str(en.get("name") or f"Ship-{sid}"),
-                    name_zh=str(zh.get("name") or en.get("name") or f"Ship-{sid}"),
-                    tier=int(en.get("tier") or 0),
-                    ship_type=str(en.get("type") or ""),
-                    nation=str(en.get("nation") or ""),
-                    is_premium=bool(en.get("is_premium")),
-                    is_special=bool(en.get("is_special")),
-                    icon_small=sanitize_wg_icon_url(images.get("small")),
-                    icon_medium=sanitize_wg_icon_url(images.get("medium")),
-                    icon_large=sanitize_wg_icon_url(images.get("large")),
+                    name_en=name_en,
+                    name_zh=name_zh,
+                    tier=tier,
+                    ship_type=ship_type,
+                    nation=nation,
+                    is_premium=is_premium,
+                    is_special=is_special,
+                    icon_small=icon_small,
+                    icon_medium=icon_medium,
+                    icon_large=icon_large,
                 )
             )
-        logger.info("Fetched {} ships from WG encyclopedia (en + zh-cn)", len(ships))
+        logger.info(
+            "Fetched {} ships (WG encyclopedia={} + Vortex zh_sg={})",
+            len(ships),
+            len(en_map),
+            len(vortex_map),
+        )
         return ships
 
     async def _fetch_encyclopedia_lang(self, realm: Realm, language: str) -> dict[int, dict[str, Any]]:
@@ -269,6 +595,7 @@ class WGApiClient:
                     "page_no": page,
                     "fields": "ship_id,name,tier,type,nation,is_premium,is_special,images",
                 },
+                priority=PRIORITY_POLLER,
             )
             data = payload.get("data") or {}
             for sid_str, info in data.items():

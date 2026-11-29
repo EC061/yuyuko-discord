@@ -1,0 +1,286 @@
+"""Shared query & view-model service used by both the Discord bot and Desktop API."""
+
+from __future__ import annotations
+
+import random
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from wows_bot.clients.wg_api import PRIORITY_DISCORD, WGApiClient
+from wows_bot.clients.yuyuko_rank import YuyukoRankClient
+from wows_bot.config import Language, Realm
+from wows_bot.db.repository import Repository, ShipMeta
+from wows_bot.services.pr import calculate_pr_single_ship, classify_pr
+from wows_bot.services.stats_builder import (
+    build_player_overview,
+    build_recent_stats_view,
+    compact_ship_snapshot,
+    extract_mode_bucket,
+    summarize_mode_across_ships,
+)
+
+
+class QueryNotFoundError(LookupError):
+    """Raised when a requested player, ship, clan, or history record does not exist."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+class HiddenProfileError(RuntimeError):
+    """Raised when a target WoWS player has hidden their profile."""
+
+    def __init__(self, nickname: str) -> None:
+        super().__init__(f"Hidden profile: {nickname}")
+        self.nickname = nickname
+
+
+class AmbiguousShipError(LookupError):
+    """Raised when a ship query matches multiple ships with no exact match."""
+
+    def __init__(self, matches: list[ShipMeta]) -> None:
+        super().__init__("Multiple ships matched")
+        self.matches = matches
+
+
+class QueryService:
+    """Stateless orchestrator over Repository + WG API + Yuyuko Rank returning view dicts."""
+
+    def __init__(
+        self,
+        repo: Repository,
+        wg: WGApiClient,
+        yuyuko_rank: YuyukoRankClient,
+    ) -> None:
+        self.repo = repo
+        self.wg = wg
+        self.yuyuko_rank = yuyuko_rank
+
+    async def search_player(
+        self,
+        realm: Realm,
+        nickname: str,
+        *,
+        exact_only: bool = False,
+        priority: int = PRIORITY_DISCORD,
+    ) -> tuple[int, str]:
+        nick = nickname.strip()
+        if not nick:
+            raise QueryNotFoundError("player_not_found")
+        if exact_only:
+            exact_map = await self.wg.search_accounts_exact_batch(realm, [nick], priority=priority)
+            chosen = exact_map.get(nick.lower())
+        else:
+            matches = await self.wg.search_account(realm, nick, limit=5, priority=priority)
+            exact = next((m for m in matches if str(m.get("nickname", "")).lower() == nick.lower()), None)
+            chosen = exact or (matches[0] if matches else None)
+        if not chosen:
+            raise QueryNotFoundError("player_not_found")
+        return int(chosen["account_id"]), str(chosen["nickname"])
+
+    def resolve_ship(self, query: str) -> ShipMeta:
+        matches = self.repo.search_ships(query, limit=6)
+        if not matches:
+            raise QueryNotFoundError("ship_not_found")
+        q_low = query.strip().lower()
+        for m in matches:
+            if m.name_en.lower() == q_low or m.name_zh.lower() == q_low:
+                return m
+        if len(matches) == 1:
+            return matches[0]
+        raise AmbiguousShipError(matches)
+
+    async def get_player_overview(
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        fallback_nickname: str = "",
+        lang: Language = "zh",
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any]:
+        batch = await self.wg.get_accounts_info_batch(realm, [account_id], priority=priority)
+        acc_info = batch.get(account_id)
+        if not acc_info:
+            raise QueryNotFoundError("player_not_found")
+        nick = str(acc_info.get("nickname") or fallback_nickname)
+        if acc_info.get("hidden_profile"):
+            raise HiddenProfileError(nick)
+
+        ships_stats = await self.wg.get_account_ships_stats(realm, account_id, priority=priority)
+        clan = await self.wg.get_account_clan(realm, account_id, priority=priority)
+        ships_meta = self.repo.get_ships_map([int(s["ship_id"]) for s in ships_stats if s.get("ship_id")])
+        expected_map = self.repo.get_pr_expected_map()
+        return build_player_overview(
+            realm=realm,
+            account_info=acc_info,
+            ships_stats=ships_stats,
+            clan_info=clan,
+            ships_meta=ships_meta,
+            expected_map=expected_map,
+            lang=lang,
+        )
+
+    async def get_ship_stats(
+        self,
+        realm: Realm,
+        account_id: int,
+        nickname: str,
+        ship: ShipMeta,
+        *,
+        lang: Language = "zh",
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any]:
+        entries = await self.wg.get_account_ships_stats(
+            realm, account_id, ship_id=ship.ship_id, priority=priority
+        )
+        if not entries:
+            raise QueryNotFoundError("ship_not_found")
+        entry = entries[0]
+        clan = await self.wg.get_account_clan(realm, account_id, priority=priority)
+        expected_map = self.repo.get_pr_expected_map()
+        pvp = summarize_mode_across_ships([entry], "pvp", expected_map)
+        modes = {
+            m: summarize_mode_across_ships([entry], m, expected_map)
+            for m in ("pvp_solo", "pvp_div2", "pvp_div3", "rank_solo")
+        }
+        pvp_bucket = extract_mode_bucket(entry, "pvp")
+        return {
+            "realm": realm,
+            "account_id": account_id,
+            "nickname": nickname,
+            "clan_tag": str(clan["tag"]) if clan else "",
+            "ship_id": ship.ship_id,
+            "ship_name": ship.display_name(lang),
+            "ship_tier": ship.tier,
+            "ship_type": ship.ship_type,
+            "ship_icon": ship.icon_medium,
+            "pvp": pvp,
+            "modes": modes,
+            "max_damage": pvp_bucket["max_damage_dealt"],
+            "max_frags": pvp_bucket["max_frags_battle"],
+        }
+
+    async def get_recent_stats(
+        self,
+        realm: Realm,
+        account_id: int,
+        nickname: str,
+        *,
+        days: int = 7,
+        lang: Language = "zh",
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any] | None:
+        clamped_days = max(1, min(90, days))
+        since_date = (datetime.now(tz=UTC) - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
+        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, since_date)
+        if baseline is None:
+            return None
+
+        raw_ships = await self.wg.get_account_ships_stats(realm, account_id, priority=priority)
+        cur_snaps = {int(e["ship_id"]): compact_ship_snapshot(e) for e in raw_ships if e.get("ship_id")}
+        clan = await self.wg.get_account_clan(realm, account_id, priority=priority)
+        ships_meta = self.repo.get_ships_map(list(cur_snaps.keys()))
+        expected_map = self.repo.get_pr_expected_map()
+        return build_recent_stats_view(
+            realm=realm,
+            account_id=account_id,
+            nickname=nickname,
+            clan_tag=str(clan["tag"]) if clan else "",
+            days=clamped_days,
+            since_date=baseline["snapshot_date"],
+            current_snapshots=cur_snaps,
+            baseline_ships=baseline["ships"],
+            ships_meta=ships_meta,
+            expected_map=expected_map,
+            lang=lang,
+        )
+
+    def get_last_match_group(self, realm: Realm, account_id: int) -> dict[str, Any] | None:
+        return self.repo.get_latest_match_group_for_account(realm, account_id)
+
+    async def get_ship_rank(
+        self,
+        realm: Realm,
+        ship: ShipMeta,
+        *,
+        limit: int = 15,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        entries = await self.yuyuko_rank.fetch_ship_rank(realm, ship.ship_id)
+        is_global = entries is not None and len(entries) > 0
+        if not is_global:
+            entries = self.repo.get_local_ship_leaderboard(realm, ship.ship_id, limit=limit)
+            expected = self.repo.get_pr_expected_map().get(ship.ship_id)
+            for e in entries:
+                b = e["battles"]
+                e["pr"] = classify_pr(
+                    calculate_pr_single_ship(
+                        b,
+                        e["avg_damage"] * b,
+                        e["avg_frags"] * b,
+                        e["win_rate"] / 100.0 * b,
+                        expected,
+                    )
+                ).value
+        return (entries or [])[:limit], is_global
+
+    async def get_clan_info(
+        self,
+        realm: Realm,
+        tag: str,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any]:
+        clans = await self.wg.search_clan(realm, tag.strip(), limit=5, priority=priority)
+        chosen = next(
+            (c for c in clans if str(c.get("tag", "")).lower() == tag.strip().lower()),
+            None,
+        ) or (clans[0] if clans else None)
+        if not chosen:
+            raise QueryNotFoundError("clan_not_found")
+        detail = await self.wg.get_clan_info(realm, int(chosen["clan_id"]), priority=priority)
+        if not detail:
+            raise QueryNotFoundError("clan_not_found")
+
+        members_raw = list((detail.get("members") or {}).values())
+        members_raw.sort(key=lambda m: int(m.get("joined_at") or 0))
+        members = [
+            {
+                "account_name": m.get("account_name", ""),
+                "role": m.get("role", ""),
+                "joined_at_str": datetime.fromtimestamp(int(m.get("joined_at") or 0), tz=UTC).strftime(
+                    "%Y-%m-%d"
+                ),
+            }
+            for m in members_raw
+        ]
+        created_ts = int(detail.get("created_at") or 0)
+        return {
+            "realm": realm,
+            "clan_id": detail.get("clan_id"),
+            "tag": detail.get("tag", ""),
+            "name": detail.get("name", ""),
+            "description": detail.get("description", ""),
+            "leader_name": detail.get("leader_name", ""),
+            "members_count": detail.get("members_count", len(members)),
+            "created_at_str": datetime.fromtimestamp(created_ts, tz=UTC).strftime("%Y-%m-%d")
+            if created_ts
+            else "-",
+            "members": members,
+        }
+
+    def roll_random_ship(
+        self,
+        *,
+        tier: int | None = None,
+        ship_type: str | None = None,
+    ) -> ShipMeta | None:
+        ships = list(self.repo.get_ships_map().values())
+        if tier is not None:
+            ships = [s for s in ships if s.tier == tier]
+        if ship_type is not None:
+            ships = [s for s in ships if s.ship_type == ship_type]
+        if not ships:
+            return None
+        return random.choice(ships)

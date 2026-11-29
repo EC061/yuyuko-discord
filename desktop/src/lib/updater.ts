@@ -1,0 +1,114 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { checkForAppUpdate, getAppVersion, type AvailableUpdateInfo } from "./bridge";
+
+export type UpdatePhase = "idle" | "checking" | "available" | "up_to_date" | "installing" | "error";
+
+export interface AppUpdaterState {
+  currentVersion: string | null;
+  phase: UpdatePhase;
+  update: AvailableUpdateInfo | null;
+  downloaded: number;
+  total: number | null;
+  error: string | null;
+  lastCheckedAt: number | null;
+  bannerDismissed: boolean;
+  check: () => Promise<void>;
+  install: () => Promise<void>;
+  dismissBanner: () => void;
+}
+
+/** 0–100, or null when the server didn't send Content-Length. */
+export function updateProgressPct(downloaded: number, total: number | null): number | null {
+  if (!total || total <= 0) return null;
+  return Math.max(0, Math.min(100, Math.round((downloaded / total) * 100)));
+}
+
+export function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Owns the whole update lifecycle so the top banner and the Settings card share one state.
+ * The startup check is silent and deferred so it never competes with boot / session restore.
+ */
+export function useAppUpdater(startupDelayMs = 3000): AppUpdaterState {
+  const [currentVersion, setCurrentVersion] = useState<string | null>(null);
+  const [phase, setPhase] = useState<UpdatePhase>("idle");
+  const [update, setUpdate] = useState<AvailableUpdateInfo | null>(null);
+  const [downloaded, setDownloaded] = useState(0);
+  const [total, setTotal] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const busyRef = useRef(false);
+
+  const runCheck = useCallback(async (silent: boolean) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    if (!silent) setPhase("checking");
+    setError(null);
+    try {
+      const found = await checkForAppUpdate();
+      setLastCheckedAt(Date.now());
+      setUpdate(found);
+      if (found) {
+        setPhase("available");
+        setBannerDismissed(false);
+      } else {
+        setPhase(silent ? "idle" : "up_to_date");
+      }
+    } catch (e) {
+      if (!silent) {
+        setError(String(e));
+        setPhase("error");
+      }
+    } finally {
+      busyRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    void getAppVersion()
+      .then(setCurrentVersion)
+      .catch(() => setCurrentVersion(null));
+    const t = window.setTimeout(() => void runCheck(true), startupDelayMs);
+    return () => window.clearTimeout(t);
+  }, [runCheck, startupDelayMs]);
+
+  const install = useCallback(async () => {
+    if (!update || busyRef.current) return;
+    busyRef.current = true;
+    setPhase("installing");
+    setError(null);
+    setDownloaded(0);
+    setTotal(null);
+    try {
+      await update.install((d, t) => {
+        setDownloaded(d);
+        setTotal(t);
+      });
+      // On success the process relaunches; nothing more to do here.
+    } catch (e) {
+      setError(String(e));
+      setPhase("error");
+    } finally {
+      busyRef.current = false;
+    }
+  }, [update]);
+
+  return {
+    currentVersion,
+    phase,
+    update,
+    downloaded,
+    total,
+    error,
+    lastCheckedAt,
+    bannerDismissed,
+    check: () => runCheck(false),
+    install,
+    dismissBanner: () => setBannerDismissed(true),
+  };
+}

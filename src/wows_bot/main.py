@@ -1,4 +1,4 @@
-"""Application entrypoint for wows-discord-bot."""
+"""Application entrypoint for wows-discord-bot & embedded Desktop API server."""
 
 from __future__ import annotations
 
@@ -11,23 +11,32 @@ import sqlite3
 import sys
 import time
 
+import discord
+import uvicorn
 from loguru import logger
 
+from wows_bot.api.app import ApiContainer, create_api_app
 from wows_bot.bot.discord_bot import WoWSDiscordBot
 from wows_bot.clients.pr_source import PRSourceClient
 from wows_bot.clients.wg_api import WGApiClient
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Settings
+from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import Repository
 from wows_bot.db.schema import DatabaseManager
 from wows_bot.i18n import I18n
+from wows_bot.services.auth import AuthService
+from wows_bot.services.events import EventBus
+from wows_bot.services.mailer import MailerService
 from wows_bot.services.poller import PollerService
+from wows_bot.services.queries import QueryService
+from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
 from wows_bot.services.worker import WorkerRunner
 
 
 class _InterceptHandler(logging.Handler):
-    """Forward stdlib logging (discord.py) to Loguru without leaking secrets."""
+    """Forward stdlib logging (discord.py / uvicorn) to Loguru without leaking secrets."""
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -43,6 +52,7 @@ def _configure_logging(level: str) -> None:
     logger.add(sys.stderr, level=level, diagnose=False, backtrace=False)
     logging.basicConfig(handlers=[_InterceptHandler()], level=logging.WARNING, force=True)
     logging.getLogger("discord").setLevel(logging.INFO)
+    logging.getLogger("uvicorn.error").setLevel(logging.INFO)
     # Never log httpx request URLs (which contain WG application_id query params)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -72,11 +82,14 @@ def _run_healthcheck(settings: Settings) -> int:
 async def run_app(settings: Settings) -> None:
     _configure_logging(settings.log_level)
 
-    if not settings.discord_bot_token:
-        raise RuntimeError("DISCORD_BOT_TOKEN is required to start the Discord bot")
+    run_discord = settings.discord_enabled and bool(settings.discord_bot_token.strip())
+    run_api = settings.api_enabled
+    if not run_discord and not run_api:
+        raise RuntimeError("Either DISCORD_BOT_TOKEN (with DISCORD_ENABLED=true) or API_ENABLED=true is required")
 
     dbm = DatabaseManager(settings.resolved_db_path, settings.honker_watch_interval_ms).open()
     repo = Repository(dbm)
+    accounts_repo = AccountsRepository(dbm)
     i18n = I18n(settings.locales_dir, default_lang=settings.default_language)
     wg = WGApiClient(settings.wg_application_id)
     pr_client = PRSourceClient(
@@ -87,46 +100,165 @@ async def run_app(settings: Settings) -> None:
         settings.yuyuko_api_base,
         enabled=settings.enable_yuyuko_ship_rank,
     )
+    queries = QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank)
+    events = EventBus()
+    mailer = MailerService(settings)
+    auth = AuthService(settings, accounts_repo, mailer)
+    radar = RadarService(repo, accounts_repo, wg, events)
     renderer = CardRenderer(settings, i18n)
     poller = PollerService(settings, repo, wg, pr_client)
 
-    worker_holder: dict[str, WorkerRunner] = {}
+    bot_holder: list[WoWSDiscordBot | None] = [None]
 
-    async def on_bot_ready() -> None:
-        await renderer.start()
-        worker = WorkerRunner(
+    def _build_bot() -> WoWSDiscordBot:
+        return WoWSDiscordBot(
             settings=settings,
             repo=repo,
-            poller=poller,
+            wg=wg,
+            yuyuko_rank=yuyuko_rank,
             renderer=renderer,
-            deliver_image=bot.deliver_image,
-            is_gateway_healthy=bot.is_gateway_healthy,
+            i18n=i18n,
+            queries=queries,
+            accounts_repo=accounts_repo,
         )
-        worker.start()
-        worker_holder["worker"] = worker
-        repo.touch_heartbeat("ready")
 
-    bot = WoWSDiscordBot(
+    if run_discord:
+        bot_holder[0] = _build_bot()
+
+    async def deliver_image(channel_id: str, image_bytes: bytes, filename: str) -> str | None:
+        cur = bot_holder[0]
+        if cur is None or not cur.is_gateway_healthy():
+            raise RuntimeError("discord_gateway_unavailable")
+        return await cur.deliver_image(channel_id, image_bytes, filename)
+
+    def is_discord_healthy() -> bool:
+        cur = bot_holder[0]
+        return cur.is_gateway_healthy() if cur is not None else False
+
+    await renderer.start()
+    worker = WorkerRunner(
         settings=settings,
         repo=repo,
-        wg=wg,
-        yuyuko_rank=yuyuko_rank,
+        poller=poller,
         renderer=renderer,
-        i18n=i18n,
-        on_ready_hook=on_bot_ready,
+        deliver_image=deliver_image,
+        is_gateway_healthy=is_discord_healthy,
+        accounts_repo=accounts_repo,
+        radar=radar,
+        events=events,
     )
+    worker.start()
+    repo.touch_heartbeat("ready")
+
+    shutdown_event = asyncio.Event()
+    uvicorn_server: uvicorn.Server | None = None
+
+    def _request_shutdown() -> None:
+        shutdown_event.set()
+        if uvicorn_server is not None:
+            uvicorn_server.should_exit = True
+        cur = bot_holder[0]
+        if cur is not None and not cur.is_closed():
+            asyncio.create_task(cur.close())
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, lambda: asyncio.create_task(bot.close()))
+            loop.add_signal_handler(sig, _request_shutdown)
+
+    # Explicit independent component supervision (never cancels sibling components on error)
+    supervised_tasks: list[asyncio.Task[None]] = []
+
+    if run_api:
+        def _health_extra() -> dict[str, str]:
+            return {
+                "worker": "ok" if worker.is_healthy() else "degraded",
+                "discord": (
+                    "disabled"
+                    if not run_discord
+                    else ("ok" if is_discord_healthy() else "degraded")
+                ),
+            }
+
+        api_container = ApiContainer(
+            settings=settings,
+            repo=repo,
+            accounts=accounts_repo,
+            auth=auth,
+            queries=queries,
+            radar=radar,
+            events=events,
+            renderer=renderer,
+            health_provider=_health_extra,
+        )
+        api_app = create_api_app(api_container)
+        uv_config = uvicorn.Config(
+            app=api_app,
+            host=settings.api_host,
+            port=settings.api_port,
+            proxy_headers=True,
+            forwarded_allow_ips=settings.api_forwarded_allow_ips,
+            access_log=False,
+            log_config=None,
+        )
+        uvicorn_server = uvicorn.Server(uv_config)
+        # Prevent uvicorn from overwriting our unified signal handlers
+        uvicorn_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+        async def _run_api_supervised() -> None:
+            while not shutdown_event.is_set():
+                try:
+                    logger.info("Starting embedded Desktop API on {}:{}", settings.api_host, settings.api_port)
+                    await uvicorn_server.serve()
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except (Exception, SystemExit) as exc:
+                    logger.error("API server stopped ({}); retrying in 5s", type(exc).__name__)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(shutdown_event.wait(), timeout=5.0)
+
+        supervised_tasks.append(asyncio.create_task(_run_api_supervised(), name="api-server"))
+
+    if run_discord:
+        async def _run_discord_supervised() -> None:
+            backoff = 10.0
+            while not shutdown_event.is_set():
+                cur = bot_holder[0] or _build_bot()
+                bot_holder[0] = cur
+                try:
+                    await cur.start(settings.discord_bot_token)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except (discord.LoginFailure, discord.PrivilegedIntentsRequired) as exc:
+                    logger.error("Fatal Discord auth/intent error ({}); stopping Discord component", type(exc).__name__)
+                    break
+                except Exception as exc:
+                    logger.exception("Discord bot stopped ({}); recreating client in {}s", type(exc).__name__, int(backoff))
+                    with contextlib.suppress(Exception):
+                        await cur.close()
+                    bot_holder[0] = None
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(shutdown_event.wait(), timeout=backoff)
+                    backoff = min(60.0, backoff * 1.5)
+
+        supervised_tasks.append(asyncio.create_task(_run_discord_supervised(), name="discord-bot"))
 
     try:
-        await bot.start(settings.discord_bot_token)
+        if supervised_tasks:
+            await asyncio.gather(*supervised_tasks, return_exceptions=True)
     finally:
-        if "worker" in worker_holder:
-            await worker_holder["worker"].stop()
+        shutdown_event.set()
+        if uvicorn_server is not None:
+            uvicorn_server.should_exit = True
+        cur = bot_holder[0]
+        if cur is not None and not cur.is_closed():
+            with contextlib.suppress(Exception):
+                await cur.close()
+        await worker.stop()
         await renderer.close()
+        await auth.aclose()
         await wg.aclose()
         await pr_client.aclose()
         await yuyuko_rank.aclose()
@@ -134,7 +266,7 @@ async def run_app(settings: Settings) -> None:
 
 
 def cli() -> None:
-    parser = argparse.ArgumentParser(description="Self-hosted WoWS Discord Bot")
+    parser = argparse.ArgumentParser(description="Self-hosted WoWS Discord Bot & Desktop API")
     parser.add_argument("--healthcheck", action="store_true", help="Verify SQLite WAL + heartbeat")
     args = parser.parse_args()
 

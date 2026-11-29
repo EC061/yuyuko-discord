@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WoWS Stats Police",
+  "version": "0.0.1",
+  "identifier": "com.ec061.wowsstatspolice",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "水表警察 · WoWS Stats Police",
+        "width": 1380,
+        "height": 860,
+        "minWidth": 1120,
+        "minHeight": 720,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob: https://wows-gloss-icons.wgcdn.co https://cdn.discordapp.com https://*.wgcdn.co https://*.gcdn.co https://*.worldofwarships.com https://*.worldofwarships.eu https://*.worldofwarships.asia; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss://* http://127.0.0.1:* http://localhost:* https://*"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc1NEEwNTA5M0EzMTU0NDAKUldSQVZERTZDUVZLZFFneExCZHh1anRoT0h1cEwwQlk3K1A4Y0lBU0RDUHRjbGNpQ0t4cDZIeEsK",
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/EC061/yuyuko-discord/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

@@ -1,0 +1,487 @@
+"""Tests for unified accounts, SMTP tokens, OAuth2 PKCE, link/merge/unlink, and FastAPI endpoints."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import sqlite3
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import respx
+from fastapi.testclient import TestClient
+
+from wows_bot.api.app import ApiContainer, create_api_app
+from wows_bot.clients.wg_api import WGApiClient
+from wows_bot.clients.yuyuko_rank import YuyukoRankClient
+from wows_bot.config import Settings
+from wows_bot.db.accounts_repo import AccountsRepository
+from wows_bot.db.repository import BattleRecordInput, Repository, ShipMeta
+from wows_bot.db.schema import MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL, DatabaseManager
+from wows_bot.services.auth import AuthService
+from wows_bot.services.events import EventBus
+from wows_bot.services.mailer import MailerService
+from wows_bot.services.queries import QueryService
+from wows_bot.services.radar import RadarService
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = "a" * 48
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _build_test_app(
+    tmp_path: Path,
+    *,
+    registration_mode: str = "guild_or_invite",
+    capture_emails: list[tuple[str, str, str]] | None = None,
+    with_smtp: bool = True,
+) -> tuple[TestClient, ApiContainer, DatabaseManager]:
+    dbm = DatabaseManager(tmp_path / "api_test.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    settings = Settings(
+        db_path=tmp_path / "api_test.db",
+        api_enabled=True,
+        jwt_secret="test-secret-at-least-32-chars-long-for-hmac",
+        registration_mode=registration_mode,  # type: ignore[arg-type]
+        default_guild_id="999000111",
+        admin_user_ids="777000111",
+        discord_oauth_client_id="client_123",
+        discord_oauth_client_secret="secret_456",
+        api_public_url="https://stats.example.com",
+        wg_application_id="test_wg_key",
+    )
+
+    async def _send_hook(to_email: str, subject: str, body: str) -> None:
+        if capture_emails is not None:
+            capture_emails.append((to_email, subject, body))
+
+    mailer = MailerService(settings, send_hook=_send_hook if with_smtp else None)
+    wg = WGApiClient("test_wg_key", rate_per_sec=200.0)
+    yuyuko = YuyukoRankClient("https://example.invalid", enabled=False)
+    queries = QueryService(repo, wg, yuyuko)
+    events = EventBus()
+    auth = AuthService(settings, accounts, mailer)
+    radar = RadarService(repo, accounts, wg, events)
+
+    container = ApiContainer(
+        settings=settings,
+        repo=repo,
+        accounts=accounts,
+        auth=auth,
+        queries=queries,
+        radar=radar,
+        events=events,
+    )
+    app = create_api_app(container)
+    return TestClient(app), container, dbm
+
+
+def test_schema_v3_to_v4_migration_preserves_discord_bindings(tmp_path: Path) -> None:
+    db_path = tmp_path / "v3.db"
+    conn = sqlite3.connect(str(db_path))
+    for stmt in (*MIGRATION_V1_SQL, *MIGRATION_V2_SQL, *MIGRATION_V3_SQL):
+        conn.execute(stmt)
+    now = int(time.time())
+    conn.execute(
+        """
+        INSERT INTO user_bindings (discord_user_id, realm, account_id, nickname, is_default, created_at, updated_at)
+        VALUES ('123456', 'na', 1001, 'OldSailor', 1, ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    conn.close()
+
+    dbm = DatabaseManager(db_path).open()
+    try:
+        repo = Repository(dbm)
+        binding = repo.get_default_binding("123456")
+        assert binding is not None
+        assert binding.nickname == "OldSailor"
+        # Verify v4 tables exist and backup was taken
+        assert list(tmp_path.glob("v3.db.v3.*.bak"))
+        assert dbm.db.query("SELECT COUNT(*) AS c FROM app_accounts")[0]["c"] == 0
+    finally:
+        dbm.close()
+
+
+def test_email_registration_smtp_verify_reset_and_refresh_reuse(tmp_path: Path) -> None:
+    sent: list[tuple[str, str, str]] = []
+    client, container, dbm = _build_test_app(tmp_path, registration_mode="guild_or_invite", capture_emails=sent)
+    try:
+        # 1. Register without invite -> fail-closed is_approved=False, email_verified=False
+        r = client.post(
+            "/api/v1/auth/register",
+            json={"email": "Captain@Example.com", "password": "SuperSecurePassword123!", "display_name": "Cap"},
+        )
+        assert r.status_code == 201
+        data = r.json()
+        assert data["account"]["is_approved"] is False
+        assert data["account"]["email_verified"] is False
+        assert len(sent) == 1
+
+        # Cannot login before verifying email
+        r_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "captain@example.com", "password": "SuperSecurePassword123!"},
+        )
+        assert r_login.status_code == 403
+
+        # Extract token from verification email and verify
+        token_line = next(line for line in sent[0][2].splitlines() if line.startswith("Verification Token:"))
+        verify_tok = token_line.split(":", 1)[1].strip()
+        assert client.post("/api/v1/auth/verify-email", json={"token": verify_tok}).status_code == 200
+
+        # Login succeeds, but approved endpoints return 403 until approved!
+        r_login2 = client.post(
+            "/api/v1/auth/login",
+            json={"email": "captain@example.com", "password": "SuperSecurePassword123!"},
+        )
+        assert r_login2.status_code == 200
+        toks = r_login2.json()
+        access = toks["access_token"]
+        refresh1 = toks["refresh_token"]
+
+        assert client.get("/api/v1/bindings", headers={"Authorization": f"Bearer {access}"}).status_code == 403
+
+        # Admin approves account -> parity endpoints now work!
+        container.accounts.set_account_approval(data["account"]["id"], approved=True, admin_actor="admin")
+        assert client.get("/api/v1/bindings", headers={"Authorization": f"Bearer {access}"}).status_code == 200
+
+        # 2. Refresh rotation + reuse detection revokes entire family!
+        r_ref = client.post("/api/v1/auth/refresh", json={"refresh_token": refresh1})
+        assert r_ref.status_code == 200
+        refresh2 = r_ref.json()["refresh_token"]
+        assert refresh2 != refresh1
+
+        # Replaying refresh1 triggers reuse detection and revokes refresh2 as well!
+        assert client.post("/api/v1/auth/refresh", json={"refresh_token": refresh1}).status_code == 401
+        assert client.post("/api/v1/auth/refresh", json={"refresh_token": refresh2}).status_code == 401
+
+        # 3. Password reset via SMTP revokes existing tokens and changes password
+        assert client.post("/api/v1/auth/password-reset/request", json={"email": "captain@example.com"}).status_code == 200
+        assert len(sent) == 2
+        reset_line = next(line for line in sent[1][2].splitlines() if line.startswith("Password Reset Token:"))
+        reset_tok = reset_line.split(":", 1)[1].strip()
+        assert (
+            client.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": reset_tok, "new_password": "BrandNewPassword999!"},
+            ).status_code
+            == 200
+        )
+        # Old access token invalidated by token_version bump
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access}"}).status_code == 401
+        # Login with new password works
+        assert (
+            client.post(
+                "/api/v1/auth/login",
+                json={"email": "captain@example.com", "password": "BrandNewPassword999!"},
+            ).status_code
+            == 200
+        )
+    finally:
+        dbm.close()
+
+
+def test_discord_oauth_link_merge_preserves_discord_bindings_and_single_default(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path, registration_mode="guild_or_invite", with_smtp=False)
+    try:
+        # Existing Discord bot user already bound SatsumaCaptain on Discord with lang='en'
+        discord_uid = "363790401582268416"
+        container.repo.bind_account(
+            discord_user_id=discord_uid, realm="na", account_id=5001, nickname="DiscordMain"
+        )
+        container.repo.set_user_language(discord_uid, "en")
+
+        # User creates an email desktop account with an invite code and binds a second WoWS account
+        inv = container.accounts.create_invite_code(admin_id="777000111", max_uses=1)
+        reg = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "player@example.com",
+                "password": "DesktopPassword123!",
+                "invite_code": inv["code"],
+            },
+        )
+        assert reg.status_code == 201
+        assert reg.json()["account"]["is_approved"] is True
+
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "player@example.com", "password": "DesktopPassword123!"},
+        ).json()
+        access = login["access_token"]
+        acc_id = login["account"]["id"]
+
+        # Bind an account under synthetic app:<id> BEFORE linking Discord
+        container.repo.bind_account(
+            discord_user_id=f"app:{acc_id}", realm="eu", account_id=9002, nickname="DesktopAlt"
+        )
+        container.repo.set_user_language(f"app:{acc_id}", "zh")
+
+        # Start Discord OAuth2 link flow with PKCE
+        verifier, challenge = _pkce_pair()
+        start = client.post(
+            "/api/v1/auth/discord/start",
+            headers={"Authorization": f"Bearer {access}"},
+            json={"purpose": "link", "code_challenge": challenge, "local_redirect_port": 54321},
+        )
+        assert start.status_code == 200
+        state = start.json()["state"]
+
+        # Mock Discord token + /users/@me + /users/@me/guilds
+        with respx.mock:
+            respx.post("https://discord.com/api/v10/oauth2/token").mock(
+                return_value=httpx.Response(200, json={"access_token": "disc_tok"})
+            )
+            respx.get("https://discord.com/api/v10/users/@me").mock(
+                return_value=httpx.Response(
+                    200, json={"id": discord_uid, "username": "edward", "global_name": "Edward", "avatar": None}
+                )
+            )
+            respx.get("https://discord.com/api/v10/users/@me/guilds").mock(
+                return_value=httpx.Response(200, json=[{"id": "999000111"}])
+            )
+            cb = client.get(
+                f"/api/v1/auth/discord/callback?code=fake_code&state={state}",
+                follow_redirects=False,
+            )
+            assert cb.status_code == 302
+            loc = cb.headers["location"]
+            parsed = urlparse(loc)
+            assert parsed.scheme == "http"
+            assert parsed.hostname == "127.0.0.1"
+            assert parsed.port == 54321
+            ex_code = parse_qs(parsed.query)["exchange_code"][0]
+
+        # Security check (C1): /callback MUST NOT mutate DB before /exchange with PKCE + Bearer!
+        pre_ex = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access}"}).json()
+        assert pre_ex["account"]["discord_linked"] is False
+
+        # /exchange for purpose="link" MUST fail without matching Bearer token (anti-CSRF)
+        # Note: a failed /exchange burns the one-time exchange_code, so we verify that on a fresh link attempt first
+        # and then verify the valid Bearer exchange commits the merge.
+        v_bad, c_bad = _pkce_pair()
+        start_bad = client.post(
+            "/api/v1/auth/discord/start",
+            headers={"Authorization": f"Bearer {access}"},
+            json={"purpose": "link", "code_challenge": c_bad, "local_redirect_port": 54321},
+        ).json()
+        with respx.mock:
+            respx.post("https://discord.com/api/v10/oauth2/token").mock(
+                return_value=httpx.Response(200, json={"access_token": "disc_tok"})
+            )
+            respx.get("https://discord.com/api/v10/users/@me").mock(
+                return_value=httpx.Response(
+                    200, json={"id": discord_uid, "username": "edward", "global_name": "Edward", "avatar": None}
+                )
+            )
+            respx.get("https://discord.com/api/v10/users/@me/guilds").mock(
+                return_value=httpx.Response(200, json=[{"id": "999000111"}])
+            )
+            cb_bad = client.get(
+                f"/api/v1/auth/discord/callback?code=fake_code&state={start_bad['state']}",
+                follow_redirects=False,
+            )
+            ex_code_bad = parse_qs(urlparse(cb_bad.headers["location"]).query)["exchange_code"][0]
+
+        ex_no_auth = client.post(
+            "/api/v1/auth/discord/exchange",
+            json={"exchange_code": ex_code_bad, "state": start_bad["state"], "code_verifier": v_bad},
+        )
+        assert ex_no_auth.status_code == 401
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access}"}).json()["account"]["discord_linked"] is False
+
+        ex = client.post(
+            "/api/v1/auth/discord/exchange",
+            headers={"Authorization": f"Bearer {access}"},
+            json={"exchange_code": ex_code, "state": state, "code_verifier": verifier},
+        )
+        assert ex.status_code == 200
+        new_access = ex.json()["access_token"]
+        assert ex.json()["account"]["discord_linked"] is True
+
+        # Verify BOTH bindings exist under discord_uid, strictly ONE is_default=1 (DiscordMain wins!),
+        # language reconciled to Discord's 'en', and synthetic app:<id> rows deleted!
+        me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {new_access}"}).json()
+        assert me["language"] == "en"
+        bindings = me["bindings"]
+        assert len(bindings) == 2
+        defaults = [b for b in bindings if b["is_default"]]
+        assert len(defaults) == 1
+        assert defaults[0]["nickname"] == "DiscordMain"
+        assert container.repo.list_bindings(f"app:{acc_id}") == []
+
+        # Unlink Discord succeeds because password is set and email is verified; Discord bot still retains DiscordMain!
+        un = client.post("/api/v1/auth/unlink-discord", headers={"Authorization": f"Bearer {new_access}"})
+        assert un.status_code == 200
+        assert un.json()["account"]["discord_linked"] is False
+        assert container.repo.get_default_binding(discord_uid).nickname == "DiscordMain"  # type: ignore[union-attr]
+        assert container.repo.get_default_binding(f"app:{acc_id}").nickname == "DiscordMain"  # type: ignore[union-attr]
+    finally:
+        dbm.close()
+
+
+def test_security_audit_hardening_regressions(tmp_path: Path) -> None:
+    sent: list[tuple[str, str, str]] = []
+    client, container, dbm = _build_test_app(tmp_path, registration_mode="open", capture_emails=sent, with_smtp=True)
+    try:
+        # 1. Register -> resend verification email works -> verify -> login
+        reg = client.post(
+            "/api/v1/auth/register",
+            json={"email": "secure@example.com", "password": "SecurePassword123!"},
+        )
+        assert reg.status_code == 201
+        assert len(sent) == 1
+        assert client.post("/api/v1/auth/verify-email/resend", json={"email": "secure@example.com"}).status_code == 200
+        assert len(sent) == 2
+        verify_tok = next(
+            line.split(":", 1)[1].strip()
+            for line in sent[-1][2].splitlines()
+            if line.startswith("Verification Token:")
+        )
+        assert client.post("/api/v1/auth/verify-email", json={"token": verify_tok}).status_code == 200
+
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "secure@example.com", "password": "SecurePassword123!"},
+        )
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        # 2. add-email MUST reject (409) when email/password is already configured (prevents takeover)
+        overwrite = client.post(
+            "/api/v1/auth/add-email",
+            headers=headers,
+            json={"email": "attacker@example.com", "password": "AttackerPassword123!"},
+        )
+        assert overwrite.status_code == 409
+
+        # 3. Full-width Unicode email normalization shares the exact same login rate-limit bucket (limit=8)
+        for i in range(8):
+            variant = "ｓｅｃｕｒｅ@example.com" if i % 2 == 0 else "secure@example.com"
+            r = client.post("/api/v1/auth/login", json={"email": variant, "password": "WrongPassword123!"})
+            assert r.status_code == 401
+        r_blocked = client.post(
+            "/api/v1/auth/login",
+            json={"email": "ＳＥＣＵＲＥ@example.com", "password": "SecurePassword123!"},
+        )
+        assert r_blocked.status_code == 429
+
+        # 4. Dynamic admin derivation: removing discord_id from ADMIN_USER_IDS revokes admin immediately
+        admin_acc = container.accounts.upsert_discord_account(
+            discord_user_id="777000111",
+            discord_username="boss",
+            display_name="Boss",
+            avatar_url="",
+            is_approved=True,
+            is_admin=True,
+        )
+        assert container.auth.is_effective_admin(admin_acc) is True
+        container.settings.admin_user_ids = ""
+        assert container.auth.is_effective_admin(admin_acc) is False
+
+        # 5. Unlink Discord refused if email is not verified yet
+        disc_only = container.accounts.upsert_discord_account(
+            discord_user_id="888000222",
+            discord_username="sailor",
+            display_name="Sailor",
+            avatar_url="",
+            is_approved=True,
+            is_admin=False,
+        )
+        disc_tok = container.auth.issue_access_token(disc_only)
+        add_res = client.post(
+            "/api/v1/auth/add-email",
+            headers={"Authorization": f"Bearer {disc_tok}"},
+            json={"email": "sailor@example.com", "password": "SailorPassword123!"},
+        )
+        assert add_res.status_code == 200
+        # Re-issue token since add-email bumped token_version
+        refreshed_disc = container.accounts.get_account_by_id(disc_only.id)
+        assert refreshed_disc is not None
+        disc_tok2 = container.auth.issue_access_token(refreshed_disc)
+        unlink_unverified = client.post(
+            "/api/v1/auth/unlink-discord",
+            headers={"Authorization": f"Bearer {disc_tok2}"},
+        )
+        assert unlink_unverified.status_code == 400
+    finally:
+        dbm.close()
+
+
+def test_personal_follows_and_cursor_battle_feed_and_ws_ticket(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path, registration_mode="open", with_smtp=False)
+    try:
+        container.repo.upsert_ships(
+            [ShipMeta(4178523856, "Satsuma", "萨摩", 11, "Battleship", "japan", False, True, "", "", "")]
+        )
+        client.post(
+            "/api/v1/auth/register",
+            json={"email": "feed@example.com", "password": "FeedPassword123!"},
+        )
+        tok = client.post(
+            "/api/v1/auth/login",
+            json={"email": "feed@example.com", "password": "FeedPassword123!"},
+        ).json()["access_token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        acc = container.accounts.get_account_by_email("feed@example.com")
+        assert acc is not None
+        container.accounts.add_follow(acc.id, "na", 7001, "StarPlayer")
+
+        # Seed two finalized solo matches
+        for idx in range(2):
+            container.repo.record_battle_and_coalesce(
+                BattleRecordInput(
+                    realm="na",
+                    account_id=7001,
+                    nickname="StarPlayer",
+                    clan_tag="SQ8",
+                    ship_id=4178523856,
+                    ship_tier=11,
+                    battle_type="pvp_solo",
+                    battle_time=1700000000 + idx * 600,
+                    battles_delta=1,
+                    wins_delta=1,
+                    survived_delta=1,
+                    damage_delta=120000 + idx * 10000,
+                    frags_delta=2,
+                    xp_delta=2100,
+                    spotting_delta=15000,
+                    potential_delta=1200000,
+                    planes_delta=3,
+                    main_hits_delta=40,
+                    main_shots_delta=120,
+                    pr_value=1900.0,
+                ),
+                enqueue_jobs=False,
+            )
+
+        page1 = client.get("/api/v1/feed?limit=1", headers=headers).json()
+        assert len(page1["items"]) == 1
+        assert page1["items"][0]["records"][0]["ship_name"] == "萨摩"
+        assert page1["next_cursor"] is not None
+
+        page2 = client.get(f"/api/v1/feed?limit=1&before_group_id={page1['next_cursor']}", headers=headers).json()
+        assert len(page2["items"]) == 1
+        assert page2["items"][0]["id"] < page1["items"][0]["id"]
+
+        # WebSocket ticket auth works via first frame (no query string JWT)
+        ticket = client.post("/api/v1/ws/ticket", headers=headers).json()["ticket"]
+        with client.websocket_connect("/api/v1/ws") as ws:
+            ws.send_json({"type": "auth", "ticket": ticket})
+            msg = ws.receive_json()
+            assert msg["type"] == "auth.ok"
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json()["type"] == "pong"
+    finally:
+        dbm.close()

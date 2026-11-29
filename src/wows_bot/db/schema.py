@@ -9,7 +9,7 @@ from pathlib import Path
 import honker
 from loguru import logger
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -204,10 +204,148 @@ MIGRATION_V3_SQL: tuple[str, ...] = (
     "ALTER TABLE user_preferences RENAME COLUMN gamevox_user_id TO discord_user_id",
 )
 
+MIGRATION_V4_SQL: tuple[str, ...] = (
+    # Unified desktop/API accounts (fail-closed is_approved=0; links to Discord bot data via discord_user_id)
+    """
+    CREATE TABLE IF NOT EXISTS app_accounts (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE,
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        password_hash TEXT,
+        display_name TEXT NOT NULL DEFAULT '',
+        avatar_url TEXT NOT NULL DEFAULT '',
+        discord_user_id TEXT UNIQUE,
+        discord_username TEXT NOT NULL DEFAULT '',
+        token_version INTEGER NOT NULL DEFAULT 1,
+        is_approved INTEGER NOT NULL DEFAULT 0,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_login_at INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_app_accounts_discord ON app_accounts(discord_user_id)",
+    """
+    CREATE TABLE IF NOT EXISTS email_action_tokens (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_at INTEGER,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (account_id) REFERENCES app_accounts(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_email_tokens_account ON email_action_tokens(account_id, purpose)",
+    """
+    CREATE TABLE IF NOT EXISTS invite_codes (
+        code TEXT PRIMARY KEY,
+        created_by_admin_id TEXT NOT NULL DEFAULT '',
+        max_uses INTEGER NOT NULL DEFAULT 1,
+        uses_count INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS app_sessions (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        family_id TEXT NOT NULL,
+        refresh_token_hash TEXT UNIQUE NOT NULL,
+        replaced_by TEXT,
+        device_name TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        last_used_at INTEGER NOT NULL,
+        FOREIGN KEY (account_id) REFERENCES app_accounts(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_app_sessions_account ON app_sessions(account_id, revoked_at)",
+    "CREATE INDEX IF NOT EXISTS idx_app_sessions_family ON app_sessions(family_id)",
+    """
+    CREATE TABLE IF NOT EXISTS app_follows (
+        app_account_id TEXT NOT NULL,
+        realm TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        nickname TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (app_account_id, realm, account_id),
+        FOREIGN KEY (app_account_id) REFERENCES app_accounts(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS account_audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_audit_account ON account_audit_log(account_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS player_name_cache (
+        realm TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        nickname TEXT NOT NULL,
+        nickname_lower TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (realm, account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_player_name_cache_lookup ON player_name_cache(realm, nickname_lower)",
+    """
+    CREATE TABLE IF NOT EXISTS ship_population_baselines (
+        ship_id INTEGER PRIMARY KEY,
+        sample_players INTEGER NOT NULL DEFAULT 0,
+        total_battles INTEGER NOT NULL DEFAULT 0,
+        avg_spotting REAL NOT NULL DEFAULT 0.0,
+        avg_potential REAL NOT NULL DEFAULT 0.0,
+        avg_planes REAL NOT NULL DEFAULT 0.0,
+        avg_survival REAL NOT NULL DEFAULT 0.0,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS live_matches (
+        id TEXT PRIMARY KEY,
+        owner_account_id TEXT NOT NULL,
+        ingest_idempotency_key TEXT NOT NULL,
+        correlation_key TEXT NOT NULL,
+        realm TEXT NOT NULL,
+        map_name TEXT NOT NULL DEFAULT '',
+        map_display_name TEXT NOT NULL DEFAULT '',
+        match_group TEXT NOT NULL DEFAULT 'pvp',
+        game_logic TEXT NOT NULL DEFAULT '',
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        deadline_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'live',
+        outcome TEXT NOT NULL DEFAULT 'unknown',
+        rating_model_version TEXT NOT NULL DEFAULT 'v1',
+        coverage_json TEXT NOT NULL DEFAULT '{}',
+        summary_json TEXT NOT NULL DEFAULT '{}',
+        players_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(owner_account_id, ingest_idempotency_key),
+        FOREIGN KEY (owner_account_id) REFERENCES app_accounts(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_live_matches_owner ON live_matches(owner_account_id, started_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_live_matches_corr ON live_matches(correlation_key, started_at DESC)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
     3: MIGRATION_V3_SQL,
+    4: MIGRATION_V4_SQL,
 }
 
 
@@ -222,6 +360,7 @@ class DatabaseManager:
         self.poll_queue: honker.Queue | None = None
         self.match_queue: honker.Queue | None = None
         self.render_queue: honker.Queue | None = None
+        self.postgame_queue: honker.Queue | None = None
 
     @property
     def db(self) -> honker.Database:
@@ -256,6 +395,7 @@ class DatabaseManager:
         self.poll_queue = self._db.queue("wows_poll", visibility_timeout_s=120, max_attempts=3)
         self.match_queue = self._db.queue("wows_match", visibility_timeout_s=120, max_attempts=5)
         self.render_queue = self._db.queue("wows_render", visibility_timeout_s=180, max_attempts=5)
+        self.postgame_queue = self._db.queue("wows_postgame", visibility_timeout_s=90, max_attempts=40)
         return self
 
     def _pre_open_backup_if_needed(self) -> None:
@@ -303,3 +443,4 @@ class DatabaseManager:
             self.poll_queue = None
             self.match_queue = None
             self.render_queue = None
+            self.postgame_queue = None

@@ -1187,27 +1187,32 @@ class Repository:
     # ------------------------------------------------------------------
     # Encyclopedia & PR Expected Values Cache
     # ------------------------------------------------------------------
-    def upsert_ships(self, ships: list[ShipMeta]) -> None:
+    def upsert_ships(self, ships: list[ShipMeta], *, preserve_existing_zh: bool = False) -> None:
         now = int(time.time())
+        name_zh_expr = (
+            "CASE WHEN encyclopedia_ships.name_zh != '' THEN encyclopedia_ships.name_zh ELSE excluded.name_zh END"
+            if preserve_existing_zh
+            else "excluded.name_zh"
+        )
         with self.db.transaction() as tx:
             for s in ships:
                 tx.execute(
-                    """
+                    f"""
                     INSERT INTO encyclopedia_ships (
                         ship_id, name_en, name_zh, tier, ship_type, nation,
                         is_premium, is_special, icon_small, icon_medium, icon_large, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(ship_id) DO UPDATE SET
                         name_en = excluded.name_en,
-                        name_zh = excluded.name_zh,
-                        tier = excluded.tier,
-                        ship_type = excluded.ship_type,
-                        nation = excluded.nation,
+                        name_zh = {name_zh_expr},
+                        tier = CASE WHEN excluded.tier > 0 THEN excluded.tier ELSE encyclopedia_ships.tier END,
+                        ship_type = CASE WHEN excluded.ship_type != '' THEN excluded.ship_type ELSE encyclopedia_ships.ship_type END,
+                        nation = CASE WHEN excluded.nation != '' THEN excluded.nation ELSE encyclopedia_ships.nation END,
                         is_premium = excluded.is_premium,
                         is_special = excluded.is_special,
-                        icon_small = excluded.icon_small,
-                        icon_medium = excluded.icon_medium,
-                        icon_large = excluded.icon_large,
+                        icon_small = CASE WHEN excluded.icon_small != '' THEN excluded.icon_small ELSE encyclopedia_ships.icon_small END,
+                        icon_medium = CASE WHEN excluded.icon_medium != '' THEN excluded.icon_medium ELSE encyclopedia_ships.icon_medium END,
+                        icon_large = CASE WHEN excluded.icon_large != '' THEN excluded.icon_large ELSE encyclopedia_ships.icon_large END,
                         updated_at = excluded.updated_at
                     """,
                     [

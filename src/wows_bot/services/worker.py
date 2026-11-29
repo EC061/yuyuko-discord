@@ -8,8 +8,11 @@ from collections.abc import Awaitable, Callable
 from loguru import logger
 
 from wows_bot.config import Settings
+from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import Repository
+from wows_bot.services.events import EventBus
 from wows_bot.services.poller import PollerService, ShipsStatsLagError
+from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
 
 DeliverFn = Callable[[str, bytes, str], Awaitable[str | None]]
@@ -17,7 +20,7 @@ LivenessFn = Callable[[], bool]
 
 
 class WorkerRunner:
-    """Consumes Honker's wows_poll, wows_match, and wows_render queues with supervision."""
+    """Consumes Honker's wows_poll, wows_match, wows_render, and wows_postgame queues."""
 
     def __init__(
         self,
@@ -27,6 +30,9 @@ class WorkerRunner:
         renderer: CardRenderer,
         deliver_image: DeliverFn,
         is_gateway_healthy: LivenessFn | None = None,
+        accounts_repo: AccountsRepository | None = None,
+        radar: RadarService | None = None,
+        events: EventBus | None = None,
     ) -> None:
         self.settings = settings
         self.repo = repo
@@ -34,8 +40,14 @@ class WorkerRunner:
         self.renderer = renderer
         self.deliver_image = deliver_image
         self.is_gateway_healthy = is_gateway_healthy or (lambda: True)
+        self.accounts_repo = accounts_repo
+        self.radar = radar
+        self.events = events
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
+
+    def is_healthy(self) -> bool:
+        return bool(self._tasks) and all(not t.done() for t in self._tasks)
 
     def start(self) -> None:
         self._stop.clear()
@@ -47,6 +59,13 @@ class WorkerRunner:
             asyncio.create_task(self._supervise("worker-match", self._consume_match_queue), name="worker-match"),
             asyncio.create_task(self._supervise("worker-render", self._consume_render_queue), name="worker-render"),
         ]
+        if self.radar is not None and self.repo.dbm.postgame_queue is not None:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._supervise("worker-postgame", self._consume_postgame_queue),
+                    name="worker-postgame",
+                )
+            )
         logger.info("Started {} supervised background Honker worker tasks", len(self._tasks))
 
     async def stop(self) -> None:
@@ -74,8 +93,9 @@ class WorkerRunner:
         while not self._stop.is_set():
             try:
                 workers_alive = all(not t.done() for t in self._tasks)
-                if self.is_gateway_healthy() and workers_alive:
-                    await asyncio.to_thread(self.repo.touch_heartbeat, "ok")
+                if workers_alive and (self.settings.api_enabled or self.is_gateway_healthy()):
+                    status = "ok" if self.is_gateway_healthy() else "degraded_discord"
+                    await asyncio.to_thread(self.repo.touch_heartbeat, status)
             except Exception as exc:
                 logger.warning("Heartbeat write failed: {}", type(exc).__name__)
             try:
@@ -88,6 +108,8 @@ class WorkerRunner:
             try:
                 await self.poller.sync_reference_data()
                 await asyncio.to_thread(self.repo.prune_old_data)
+                if self.accounts_repo is not None:
+                    await asyncio.to_thread(self.accounts_repo.prune_account_tables)
             except Exception as exc:
                 logger.warning("Reference data sync / prune failed: {}", exc)
             try:
@@ -160,10 +182,32 @@ class WorkerRunner:
                     mg_id = int(payload["match_group_id"])
                     finalized = self.repo.finalize_match_group(mg_id, enqueue_render=True)
                     logger.debug("Delayed finalize match_group #{} -> {}", mg_id, finalized)
+                    if finalized and self.events is not None:
+                        self.events.publish_all({"type": "feed.new_match", "match_group_id": mg_id})
                 job.ack()
             except Exception as exc:
                 logger.warning("match job #{} failed ({}): {}", job.id, type(exc).__name__, exc)
                 job.retry(10, type(exc).__name__)
+
+    async def _consume_postgame_queue(self) -> None:
+        q = self.repo.dbm.postgame_queue
+        assert q is not None and self.radar is not None
+        async for job in q.claim("postgame-worker", idle_poll_s=1.0):
+            if self._stop.is_set():
+                break
+            payload = job.payload or {}
+            try:
+                if payload.get("type") == "poll_postgame":
+                    await self.radar.process_postgame_poll(
+                        str(payload["match_id"]),
+                        attempt=int(payload.get("attempt") or 0),
+                        lang=str(payload.get("lang") or self.settings.default_language),
+                        single_shot=bool(payload.get("single_shot", False)),
+                    )
+                job.ack()
+            except Exception as exc:
+                logger.warning("postgame job #{} failed ({}): {}", job.id, type(exc).__name__, exc)
+                job.retry(20, type(exc).__name__)
 
     async def _consume_render_queue(self) -> None:
         q = self.repo.dbm.render_queue

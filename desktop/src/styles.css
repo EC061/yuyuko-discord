@@ -1,0 +1,330 @@
+@import "tailwindcss";
+
+/* `dark:` utilities follow the `.dark` class that lib/themes.ts toggles, not the OS preference. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Fallback tokens (Porcelain Police · Light). lib/themes.ts overwrites every one of these
+ * inline on <html> before first paint, so components must only ever reference the variables.
+ */
+:root {
+  --bg-app: #e8eef6;
+  --bg-card: #f8fafd;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1f5fb;
+  --border-color: #d7e0ec;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --accent-text: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --friendly: #0d9488;
+  --friendly-soft: rgba(13, 148, 136, 0.1);
+  --enemy: #dc2626;
+  --enemy-soft: rgba(220, 38, 38, 0.09);
+  --success: #059669;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --stripe-gradient: linear-gradient(90deg, #1d4ed8 0%, #2563eb 48%, #0284c7 52%, #dc2626 100%);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --chart-grid: #e2e8f0;
+  --chart-axis: #64748b;
+  --chart-tooltip-bg: #ffffff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC",
+    system-ui, sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+/* Numbers line up in every table, badge and stat. */
+table,
+.tnum,
+input,
+select {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono {
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Scrollbars that respect the theme */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-color) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+.top-stripe {
+  height: 3px;
+  width: 100%;
+  background: var(--stripe-gradient);
+}
+
+@layer components {
+  .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+  }
+
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.5rem 0.75rem;
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  .section-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .field {
+    padding: 0.375rem 0.75rem;
+    border-radius: 0.6rem;
+    border: 1px solid var(--border-color);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 12px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .field::placeholder {
+    color: var(--text-muted);
+    opacity: 0.85;
+  }
+  .field:hover {
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--border-color));
+  }
+  .field:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    padding: 0.45rem 0.85rem;
+    border-radius: 0.65rem;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid var(--border-color);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.08s ease, box-shadow 0.15s ease,
+      opacity 0.15s ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--border-color));
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  .btn:disabled {
+    opacity: 0.5;
+  }
+
+  .btn-primary {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: transparent;
+    box-shadow: 0 1px 2px color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, #000);
+    border-color: transparent;
+  }
+
+  .btn-danger {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+    background: transparent;
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
+    border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+  }
+
+  .btn-discord {
+    background: #5865f2;
+    color: #fff;
+    border-color: transparent;
+  }
+  .btn-discord:hover:not(:disabled) {
+    background: #4752c4;
+    border-color: transparent;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0 0.35rem;
+    height: 16px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    white-space: nowrap;
+    border: 1px solid transparent;
+  }
+
+  .alert {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    padding: 0.65rem 0.8rem;
+    border-radius: 0.75rem;
+    font-size: 12px;
+    border: 1px solid;
+  }
+  .alert-success {
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 9%, transparent);
+    border-color: color-mix(in srgb, var(--success) 30%, transparent);
+  }
+  .alert-danger {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 9%, transparent);
+    border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  }
+  .alert-info {
+    color: var(--text-secondary);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12px;
+    padding: 2rem 1.5rem;
+  }
+  .empty-state-icon {
+    width: 2.5rem;
+    height: 2.5rem;
+    border-radius: 9999px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .row-hover {
+    transition: background-color 0.12s ease;
+  }
+  .row-hover:hover {
+    background: var(--accent-soft);
+  }
+}
+
+@keyframes wsp-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.animate-in {
+  animation: wsp-fade-in 0.22s ease-out both;
+}
+
+@keyframes wsp-slide-in-right {
+  from {
+    transform: translateX(16px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+.drawer-in {
+  animation: wsp-slide-in-right 0.2s ease-out both;
+}
+
+@keyframes wsp-sweep {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.radar-sweep {
+  animation: wsp-sweep 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-in,
+  .drawer-in,
+  .radar-sweep {
+    animation: none;
+  }
+}
