@@ -104,8 +104,12 @@ async def bind_wows_account(
     except WGApiError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    # Re-read account from DB to prevent stale owner_key during concurrent link/unlink
-    fresh = container.accounts.get_account_by_id(account.id) or account
+    # Re-read account from DB to prevent stale writes if account was deleted/banned/unapproved during WG lookup
+    fresh = container.accounts.get_account_by_id(account.id)
+    if fresh is None or not fresh.is_active:
+        raise HTTPException(status_code=401, detail="account_not_active")
+    if not fresh.is_approved:
+        raise HTTPException(status_code=403, detail="account_not_approved")
     owner_id = fresh.binding_owner_id
     container.repo.bind_account(
         discord_user_id=owner_id,
@@ -131,7 +135,11 @@ async def set_language(
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, str]:
-    fresh = container.accounts.get_account_by_id(account.id) or account
+    fresh = container.accounts.get_account_by_id(account.id)
+    if fresh is None or not fresh.is_active:
+        raise HTTPException(status_code=401, detail="account_not_active")
+    if not fresh.is_approved:
+        raise HTTPException(status_code=403, detail="account_not_approved")
     container.repo.set_user_language(fresh.binding_owner_id, body.lang)
     return {"lang": body.lang}
 
@@ -287,7 +295,8 @@ async def stats_ship(
 
 @router.get("/stats/recent")
 async def stats_recent(
-    days: int = Query(default=7, ge=1, le=90),
+    days: int = Query(default=7, ge=1, le=365),
+    since_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     realm: str | None = Query(default=None),
     nickname: str | None = Query(default=None),
     lang: str | None = Query(default=None),
@@ -298,8 +307,10 @@ async def stats_recent(
     r, aid, nick = await _resolve_target(account, container, realm, nickname)
     try:
         view = await container.queries.get_recent_stats(
-            r, aid, nick, days=days, lang=resolved_lang
+            r, aid, nick, days=days, since_date=since_date, lang=resolved_lang
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except WGApiError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     if view is None:

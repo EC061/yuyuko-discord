@@ -12,7 +12,9 @@ import {
   Radar as RadarIcon,
   ScrollText,
   Users,
+  Loader2,
 } from "lucide-react";
+import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
 import {
   CartesianGrid,
   Line,
@@ -41,6 +43,13 @@ interface Props {
   lang: Lang;
   match: LiveMatch | null;
   pathStatus: WowsPathStatus;
+  /** Last rejected folder pick (does not replace a valid `pathStatus`). */
+  pathNotice: WowsPathStatus | null;
+  watcherActive: boolean;
+  pathBusy: boolean;
+  onPickWowsFolder: () => void;
+  onSelectWowsPath: (dir: string) => void;
+  onDismissPathNotice: () => void;
   realm: Realm;
   logs: LogEntry[];
   busy: boolean;
@@ -159,6 +168,12 @@ export const LiveRadarView: React.FC<Props> = ({
   lang,
   match,
   pathStatus,
+  pathNotice,
+  watcherActive,
+  pathBusy,
+  onPickWowsFolder,
+  onSelectWowsPath,
+  onDismissPathNotice,
   realm,
   logs,
   busy,
@@ -387,9 +402,89 @@ export const LiveRadarView: React.FC<Props> = ({
   const diff = match?.summary.rating_diff ?? 0;
   // Map rating diff (-3..+3) onto the edge meter; centre = even.
   const meterPct = Math.max(4, Math.min(96, 50 + (diff / 3) * 46));
+  const pathOk = pathStatus.valid && watcherActive;
 
   return (
     <div ref={captureRef} className="flex flex-col h-full gap-2.5 p-3 overflow-hidden bg-[var(--bg-app)]">
+      {/* Toolbar: path / watcher status (always clickable, even mid-match) + realm. Doubles as a window drag zone. */}
+      <div data-tauri-drag-region className="chrome-safe-r flex items-center gap-2 min-h-[30px] -mt-0.5">
+        <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
+          <RadarIcon className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+          <h1 data-tauri-drag-region className="text-[15px] font-bold tracking-tight shrink-0">
+            {zh ? "实时雷达" : "Live Radar"}
+          </h1>
+        </div>
+        <button
+          type="button"
+          onClick={onPickWowsFolder}
+          disabled={pathBusy}
+          className="pill min-w-0 max-w-[460px]"
+          style={{
+            color: pathOk ? "var(--success)" : "var(--warning)",
+            borderColor: `color-mix(in srgb, ${pathOk ? "var(--success)" : "var(--warning)"} 35%, transparent)`,
+            background: `color-mix(in srgb, ${pathOk ? "var(--success)" : "var(--warning)"} 8%, transparent)`,
+          }}
+          title={
+            (pathStatus.path ? `${pathStatus.path}\n` : "") +
+            (zh ? "点击选择 / 更换游戏目录" : "Click to choose / change the game folder")
+          }
+          aria-label={zh ? "选择游戏目录" : "Choose game folder"}
+        >
+          {pathBusy ? (
+            <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+          ) : (
+            <span className="relative flex w-1.5 h-1.5 shrink-0">
+              {pathOk && <span className="absolute inset-0 rounded-full bg-[var(--success)] opacity-60 animate-ping" />}
+              <span className="relative w-1.5 h-1.5 rounded-full" style={{ background: "currentColor" }} />
+            </span>
+          )}
+          <span className="shrink-0">
+            {pathOk
+              ? zh
+                ? "游戏路径已设置 · 监听中"
+                : "Game path ready · watching"
+              : pathStatus.valid
+                ? zh
+                  ? "游戏路径已设置 · 监听未启动"
+                  : "Game path set · watcher idle"
+                : zh
+                  ? "未检测到游戏路径"
+                  : "Game path not set"}
+          </span>
+          {pathStatus.valid && pathStatus.path && (
+            <span className="font-mono font-normal text-[10.5px] opacity-75 truncate">{pathStatus.path}</span>
+          )}
+          <FolderOpen className="w-3 h-3 shrink-0 opacity-80" />
+        </button>
+        <div data-tauri-drag-region className="flex-1 self-stretch" />
+        <select
+          value={realm}
+          onChange={(e) => onChangeRealm(e.target.value as Realm)}
+          className="field py-1 font-semibold shrink-0"
+          title="NA / EU / ASIA (CN & RU unsupported)"
+          aria-label={zh ? "服务器" : "Realm"}
+        >
+          <option value="na">NA (美服)</option>
+          <option value="eu">EU (欧服)</option>
+          <option value="asia">ASIA (亚服)</option>
+        </select>
+      </div>
+
+      {pathNotice && (
+        <WowsPathNotice
+          lang={lang}
+          notice={pathNotice}
+          keptPath={pathStatus.valid ? pathStatus.path : null}
+          onUseSuggested={onSelectWowsPath}
+          onPickAgain={onPickWowsFolder}
+          onDismiss={onDismissPathNotice}
+          compact
+        />
+      )}
+      {!pathNotice && !pathStatus.valid && pathStatus.source !== "init" && (
+        <WowsSetupPrompt lang={lang} onPick={onPickWowsFolder} busy={pathBusy} />
+      )}
+
       {/* Top Team Summary Strip matching 海猴雷达 */}
       <div className="card grid grid-cols-12 items-stretch overflow-hidden">
         {(["friendly", "enemy"] as const).map((side) => {
@@ -456,33 +551,12 @@ export const LiveRadarView: React.FC<Props> = ({
                 </div>
               </>
             ) : (
-              <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <span
-                  className="w-1.5 h-1.5 rounded-full"
-                  style={{ background: pathStatus.valid ? "var(--success)" : "var(--warning)" }}
-                />
-                <span style={{ color: pathStatus.valid ? "var(--success)" : "var(--warning)" }}>
-                  {pathStatus.valid
-                    ? zh
-                      ? "游戏路径已设置 · 监听中"
-                      : "Game path ready · watching"
-                    : zh
-                      ? "未检测到游戏路径"
-                      : "Game Path Not Set"}
-                </span>
+              <div className="text-xs text-[var(--text-muted)] leading-relaxed">
+                <div className="font-semibold text-[var(--text-secondary)]">{zh ? "等待对局" : "No active match"}</div>
+                {zh ? "进入战斗后自动显示双方实力对比" : "Team edge appears once a battle loads"}
               </div>
             )}
           </div>
-          <select
-            value={realm}
-            onChange={(e) => onChangeRealm(e.target.value as Realm)}
-            className="field py-1 font-semibold shrink-0"
-            title="NA / EU / ASIA (CN & RU unsupported)"
-          >
-            <option value="na">NA (美服)</option>
-            <option value="eu">EU (欧服)</option>
-            <option value="asia">ASIA (亚服)</option>
-          </select>
         </div>
       </div>
 

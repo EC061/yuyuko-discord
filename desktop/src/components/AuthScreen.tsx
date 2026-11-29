@@ -24,7 +24,7 @@ const BACKDROP: React.CSSProperties = {
 
 function ThemeCorner({ lang }: { lang: Lang }) {
   return (
-    <div className="absolute top-4 right-4 flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)]/80 backdrop-blur">
+    <div className="chrome-corner absolute top-4 right-4 flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)]/80 backdrop-blur">
       <ThemeDots lang={lang} />
       <ModeToggle lang={lang} compact />
     </div>
@@ -213,7 +213,7 @@ export const AuthScreen: React.FC<Props> = ({ lang, pendingAccount, onAuthentica
 
   if (pendingAccount && !pendingAccount.is_approved) {
     return (
-      <div className="relative min-h-full flex items-center justify-center p-6" style={BACKDROP}>
+      <div data-tauri-drag-region className="relative min-h-full flex items-center justify-center p-6" style={BACKDROP}>
         <ThemeCorner lang={lang} />
         <div className="animate-in w-full max-w-md rounded-2xl border border-[var(--border-color)] bg-[var(--bg-card)] shadow-xl overflow-hidden">
           <div className="top-stripe" />
@@ -283,7 +283,7 @@ export const AuthScreen: React.FC<Props> = ({ lang, pendingAccount, onAuthentica
                 <Shield className="w-6 h-6 text-[var(--accent-text)]" />
               </div>
               <div>
-                <h1 className="text-lg font-bold tracking-tight">水表警察 · WoWS Stats Police</h1>
+                <h1 className="text-[17px] font-bold tracking-tight">水表警察 · WoWS Stats Police</h1>
                 <p className="text-xs text-[var(--text-muted)]">
                   {zh ? "实时雷达 • 0-10 评分预测 • 战后总结 • Discord 同步" : "Live Radar • 0-10 Ratings • Post-Game • Discord Sync"}
                 </p>
@@ -325,11 +325,18 @@ export const AuthScreen: React.FC<Props> = ({ lang, pendingAccount, onAuthentica
                 </button>
               </div>
               <div className="text-[11px] text-[var(--text-muted)]">
-                {meta
-                  ? `${zh ? "已连接" : "Connected"}: v${meta.version} (${meta.registration_mode})`
-                  : zh
-                    ? "尚未连接到服务器"
-                    : "Server unreachable"}
+                {meta ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
+                    {zh ? "后端已连接: " : "Connected: "}
+                    <span className="font-semibold text-[var(--text-secondary)] tnum">Backend v{meta.version}</span>
+                    <span>({meta.registration_mode})</span>
+                  </span>
+                ) : zh ? (
+                  "尚未连接到服务器"
+                ) : (
+                  "Server unreachable"
+                )}
               </div>
             </div>
           )}
@@ -427,8 +434,8 @@ export const AuthScreen: React.FC<Props> = ({ lang, pendingAccount, onAuthentica
                     <input
                       value={inviteCode}
                       onChange={(e) => setInviteCode(e.target.value)}
-                      className="w-full px-3 py-2 field rounded-xl text-sm uppercase"
-                      placeholder="A1B2C3D4"
+                      className="w-full px-3 py-2 field rounded-xl text-sm font-mono"
+                      placeholder="Paste invite code"
                     />
                   </div>
                 </div>

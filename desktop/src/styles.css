@@ -8,6 +8,9 @@
  * inline on <html> before first paint, so components must only ever reference the variables.
  */
 :root {
+  --font-sans: "Inter Variable", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC", "Source Han Sans SC",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, monospace;
   --bg-app: #e8eef6;
   --bg-card: #f8fafd;
   --bg-surface: #ffffff;
@@ -45,11 +48,23 @@ body,
   margin: 0;
   background: var(--bg-app);
   color: var(--text-primary);
-  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC",
-    system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
+  line-height: 1.5;
+  /* Inter stylistic sets: cv11 single-storey a, ss01 open digits, ss03 round quotes. */
+  font-feature-settings: "cv11", "ss01", "ss03";
+  font-optical-sizing: auto;
+  letter-spacing: -0.006em;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3 {
+  letter-spacing: -0.018em;
+  font-weight: 700;
 }
 
 body {
@@ -60,17 +75,44 @@ body {
   background: var(--accent-soft);
 }
 
+/* Tailwind's theme fonts follow the same stacks so `font-sans` / `font-mono` utilities agree. */
+@theme {
+  --font-sans: "Inter Variable", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC", "Source Han Sans SC",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, monospace;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  letter-spacing: inherit;
+}
+
 /* Numbers line up in every table, badge and stat. */
 table,
 .tnum,
 input,
-select {
+select,
+time {
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum", "cv11", "ss01";
 }
 
-.font-mono {
-  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
+.font-mono,
+code,
+kbd,
+pre.font-mono {
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "calt" 0, "zero";
+  letter-spacing: 0;
+}
+
+.font-black,
+.font-extrabold {
+  letter-spacing: -0.02em;
 }
 
 /* Scrollbars that respect the theme */
@@ -102,6 +144,65 @@ button:disabled {
   cursor: not-allowed;
 }
 
+/* ---------- Frameless window chrome ---------- */
+.window-controls {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 60;
+  display: flex;
+  align-items: stretch;
+  height: 32px;
+  border-bottom-left-radius: 10px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--bg-card) 72%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-left: 1px solid color-mix(in srgb, var(--border-color) 70%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border-color) 70%, transparent);
+}
+.window-control {
+  width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  cursor: default;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.window-control:hover {
+  background: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  color: var(--text-primary);
+}
+.window-control:active {
+  background: color-mix(in srgb, var(--text-primary) 14%, transparent);
+}
+.window-control-close:hover {
+  background: #e81123;
+  color: #fff;
+}
+.window-control-close:active {
+  background: #c50f1f;
+  color: #fff;
+}
+.window-control:focus-visible {
+  outline-offset: -2px;
+  border-radius: 0;
+}
+
+/* Views reserve room for the floating window controls only when they are actually rendered. */
+html[data-chrome="frameless"] .chrome-safe-r {
+  padding-right: 148px;
+}
+html[data-chrome="frameless"] .chrome-corner {
+  top: 44px;
+}
+html[data-chrome="frameless"] .chrome-safe-t {
+  padding-top: 40px;
+}
+
 .top-stripe {
   height: 3px;
   width: 100%;
@@ -128,8 +229,8 @@ button:disabled {
 
   .section-label {
     font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: 0.06em;
+    font-weight: 650;
+    letter-spacing: 0.07em;
     text-transform: uppercase;
     color: var(--text-muted);
   }
@@ -165,6 +266,7 @@ button:disabled {
     border-radius: 0.65rem;
     font-size: 12px;
     font-weight: 600;
+    letter-spacing: -0.005em;
     cursor: pointer;
     border: 1px solid var(--border-color);
     background: var(--bg-surface);
@@ -274,6 +376,73 @@ button:disabled {
     justify-content: center;
     background: var(--accent-soft);
     color: var(--accent-text);
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.3rem 0.7rem;
+    border-radius: 9999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid var(--border-color);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    white-space: nowrap;
+  }
+  .pill:hover {
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--border-color));
+  }
+  .pill[aria-pressed="true"],
+  .pill-active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+
+  .segmented {
+    display: inline-flex;
+    padding: 2px;
+    gap: 2px;
+    border-radius: 0.65rem;
+    border: 1px solid var(--border-color);
+    background: var(--bg-subtle);
+  }
+  .segmented > button {
+    padding: 0.3rem 0.75rem;
+    border-radius: 0.5rem;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+    white-space: nowrap;
+  }
+  .segmented > button:hover {
+    color: var(--text-primary);
+  }
+  .segmented > button[aria-pressed="true"] {
+    background: var(--bg-surface);
+    color: var(--accent-text);
+    box-shadow: var(--shadow-card);
+  }
+
+  .kpi-value {
+    font-size: 22px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    line-height: 1.1;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .alert-warning {
+    color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 9%, transparent);
+    border-color: color-mix(in srgb, var(--warning) 32%, transparent);
   }
 
   .row-hover {

@@ -28,6 +28,7 @@ from wows_bot.services.events import EventBus
 from wows_bot.services.queries import QueryService
 from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
+from wows_bot.version import get_backend_version
 
 
 @dataclass
@@ -53,26 +54,43 @@ def get_client_ip(request: Request) -> str:
     return "unknown"
 
 
-def get_current_account(
+def get_current_account_with_session(
     authorization: str | None = Header(default=None),
     container: ApiContainer = Depends(get_container),
-) -> AppAccount:
+) -> tuple[AppAccount, str | None]:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_bearer_token")
     token = authorization[7:].strip()
     try:
-        return container.auth.verify_access_token(token)
+        return container.auth.verify_access_token_with_session(token)
     except AccountAuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
 
 
-def get_approved_account(account: AppAccount = Depends(get_current_account)) -> AppAccount:
+def get_current_account(
+    authorization: str | None = Header(default=None),
+    container: ApiContainer = Depends(get_container),
+) -> AppAccount:
+    account, _ = get_current_account_with_session(authorization, container)
+    return account
+
+
+def get_approved_account_with_session(
+    pair: tuple[AppAccount, str | None] = Depends(get_current_account_with_session),
+) -> tuple[AppAccount, str | None]:
+    account, fam = pair
     if not account.is_approved:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="account_pending_approval",
         )
-    return account
+    return account, fam
+
+
+def get_approved_account(
+    pair: tuple[AppAccount, str | None] = Depends(get_approved_account_with_session),
+) -> AppAccount:
+    return pair[0]
 
 
 def get_admin_account(
@@ -87,7 +105,7 @@ def get_admin_account(
 def create_api_app(container: ApiContainer) -> FastAPI:
     app = FastAPI(
         title="水表警察 / WoWS Stats Police API",
-        version="0.4.0",
+        version=get_backend_version(),
         docs_url=None,
         redoc_url=None,
     )
@@ -136,18 +154,55 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                 await ws.close(code=4401, reason="missing_auth_ticket")
                 return
             try:
-                account = container.auth.consume_ws_ticket(str(raw["ticket"]))
+                account, family_id = container.auth.consume_ws_ticket(str(raw["ticket"]))
             except AccountAuthError:
                 await ws.close(code=4401, reason="invalid_auth_ticket")
                 return
 
-            await ws.send_json({"type": "auth.ok", "account_id": account.id})
+            initial_tv = account.token_version
 
+            def _is_ws_authorized() -> bool:
+                cur = container.accounts.get_account_by_id(account.id)
+                return (
+                    cur is not None
+                    and cur.is_active
+                    and cur.is_approved
+                    and cur.token_version == initial_tv
+                    and (
+                        family_id is None
+                        or container.accounts.is_session_family_active(cur.id, family_id)
+                    )
+                )
+
+            # Subscribe BEFORE re-checking DB state and sending auth.ok so no revocation in flight is missed
             async with container.events.subscribe(account.id) as queue:
-                async def _ping_reader() -> None:
+                if not _is_ws_authorized():
+                    await ws.close(code=4401, reason="session_revoked")
+                    return
+
+                await ws.send_json({"type": "auth.ok", "account_id": account.id})
+
+                async def _ping_reader() -> str:
+                    last_check = asyncio.get_running_loop().time()
+                    recheck_interval = 30.0
                     while True:
-                        msg = await ws.receive_json()
-                        if isinstance(msg, dict) and msg.get("type") == "ping":
+                        now = asyncio.get_running_loop().time()
+                        remaining = max(0.0, recheck_interval - (now - last_check))
+                        try:
+                            msg = await asyncio.wait_for(ws.receive_json(), timeout=remaining)
+                        except TimeoutError:
+                            # Wall-clock periodic DB revalidation even for silent or non-ping clients
+                            last_check = asyncio.get_running_loop().time()
+                            if not _is_ws_authorized():
+                                return "revoked"
+                            continue
+                        now = asyncio.get_running_loop().time()
+                        is_ping = isinstance(msg, dict) and msg.get("type") == "ping"
+                        if is_ping or (now - last_check) >= recheck_interval:
+                            last_check = now
+                            if not _is_ws_authorized():
+                                return "revoked"
+                        if is_ping:
                             await ws.send_json({"type": "pong"})
 
                 reader_task = asyncio.create_task(_ping_reader())
@@ -161,11 +216,28 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                         )
                         if reader_task in done:
                             get_task.cancel()
-                            reader_task.result()
+                            if reader_task.result() == "revoked":
+                                await ws.send_json({"type": "account.revoked"})
+                                await ws.close(code=4401, reason="session_revoked")
                             return
                         event = get_task.result()
                         get_task = None
-                        if event.get("type") == "account.revoked":
+                        ev_type = event.get("type")
+                        if ev_type == "account.revoked":
+                            await ws.send_json({"type": "account.revoked"})
+                            await ws.close(code=4401, reason="session_revoked")
+                            return
+                        if ev_type == "session.revoked":
+                            revoked_fam = event.get("family_id")
+                            # Legacy tokens without fam claim fail closed on single-session revoke
+                            if family_id is None or (revoked_fam and revoked_fam == family_id):
+                                await ws.send_json({"type": "account.revoked", "family_id": revoked_fam})
+                                await ws.close(code=4401, reason="session_revoked")
+                                return
+                            continue
+                        # Verify account/session is still valid in SQLite before forwarding any event
+                        if not _is_ws_authorized():
+                            await ws.send_json({"type": "account.revoked"})
                             await ws.close(code=4401, reason="session_revoked")
                             return
                         await ws.send_json(event)

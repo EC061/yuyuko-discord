@@ -169,12 +169,29 @@ class QueryService:
         nickname: str,
         *,
         days: int = 7,
+        since_date: str | None = None,
         lang: Language = "zh",
         priority: int = PRIORITY_DISCORD,
     ) -> dict[str, Any] | None:
-        clamped_days = max(1, min(90, days))
-        since_date = (datetime.now(tz=UTC) - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
-        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, since_date)
+        today_utc = datetime.now(tz=UTC).date()
+        if since_date:
+            try:
+                parsed = datetime.strptime(since_date.strip(), "%Y-%m-%d").date()
+            except ValueError as exc:
+                raise ValueError("invalid_since_date") from exc
+            # Allow +1 UTC day so users east of UTC (e.g., UTC+8 between 00:00-08:00 local) can pick "today"
+            if parsed > today_utc + timedelta(days=1):
+                raise ValueError("since_date_in_future")
+            effective_date = min(parsed, today_utc)
+            age_days = (today_utc - effective_date).days
+            if age_days > 365:
+                raise ValueError("since_date_too_old")
+            target_date = effective_date.strftime("%Y-%m-%d")
+            clamped_days = max(1, age_days)
+        else:
+            clamped_days = max(1, min(365, days))
+            target_date = (today_utc - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
+        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, target_date)
         if baseline is None:
             return None
 

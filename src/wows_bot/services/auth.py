@@ -158,7 +158,7 @@ class AuthService:
         self._hash_sem = asyncio.Semaphore(2)
         self._oauth_states: dict[str, _OAuthPendingState] = {}
         self._exchange_index: dict[str, str] = {}
-        self._ws_tickets: dict[str, tuple[str, float]] = {}
+        self._ws_tickets: dict[str, tuple[str, str | None, float]] = {}
         self._mail_tasks: set[asyncio.Task[Any]] = set()
         self.rate_limiter = SlidingWindowRateLimiter()
         self._runtime_secret = _validate_jwt_secret(settings)
@@ -198,15 +198,17 @@ class AuthService:
     # ------------------------------------------------------------------
     # JWT Access Tokens & WebSocket Tickets
     # ------------------------------------------------------------------
-    def issue_access_token(self, account: AppAccount) -> str:
+    def issue_access_token(self, account: AppAccount, *, family_id: str | None = None) -> str:
         now = int(time.time())
-        payload = {
+        payload: dict[str, Any] = {
             "sub": account.id,
             "tv": account.token_version,
             "iat": now,
             "exp": now + self.settings.access_token_ttl_seconds,
             "typ": "access",
         }
+        if family_id:
+            payload["fam"] = family_id
         return jwt.encode(
             payload,
             self._runtime_secret,
@@ -214,7 +216,7 @@ class AuthService:
             headers={"kid": self.settings.jwt_kid},
         )
 
-    def verify_access_token(self, token: str) -> AppAccount:
+    def verify_access_token_with_session(self, token: str) -> tuple[AppAccount, str | None]:
         try:
             header = jwt.get_unverified_header(token)
             if header.get("kid") != self.settings.jwt_kid:
@@ -238,39 +240,51 @@ class AuthService:
             raise AccountAuthError("account_not_active")
         if int(payload["tv"]) != account.token_version:
             raise AccountAuthError("token_revoked")
+        fam = payload.get("fam")
+        fam_str = str(fam) if fam else None
+        if fam_str is not None and not self.accounts.is_session_family_active(account.id, fam_str):
+            raise AccountAuthError("session_revoked")
+        return account, fam_str
+
+    def verify_access_token(self, token: str) -> AppAccount:
+        account, _ = self.verify_access_token_with_session(token)
         return account
 
-    def issue_ws_ticket(self, account_id: str, *, ttl_seconds: float = 45.0) -> str:
+    def issue_ws_ticket(
+        self, account_id: str, *, family_id: str | None = None, ttl_seconds: float = 45.0
+    ) -> str:
         now = time.monotonic()
         self._prune_ephemeral(now)
         if len(self._ws_tickets) >= MAX_EPHEMERAL_ENTRIES:
             self._ws_tickets.pop(next(iter(self._ws_tickets)), None)
         ticket = secrets.token_urlsafe(32)
-        self._ws_tickets[ticket] = (account_id, now + ttl_seconds)
+        self._ws_tickets[ticket] = (account_id, family_id, now + ttl_seconds)
         return ticket
 
-    def consume_ws_ticket(self, ticket: str) -> AppAccount:
+    def consume_ws_ticket(self, ticket: str) -> tuple[AppAccount, str | None]:
         now = time.monotonic()
         entry = self._ws_tickets.pop(ticket, None)
         if entry is None:
             raise AccountAuthError("invalid_ws_ticket")
-        acc_id, exp = entry
+        acc_id, family_id, exp = entry
         if now > exp:
             raise AccountAuthError("expired_ws_ticket")
         account = self.accounts.get_account_by_id(acc_id)
         if account is None or not account.is_active or not account.is_approved:
             raise AccountAuthError("account_not_authorized")
-        return account
+        if family_id is not None and not self.accounts.is_session_family_active(account.id, family_id):
+            raise AccountAuthError("session_revoked")
+        return account, family_id
 
     def issue_token_pair(self, account: AppAccount, *, device_name: str = "") -> dict[str, Any]:
-        _, refresh_token = self.accounts.create_session(
+        _, family_id, refresh_token = self.accounts.create_session(
             account.id,
             device_name=device_name,
             ttl_days=self.settings.refresh_token_ttl_days,
         )
         self.accounts.touch_login(account.id)
         return {
-            "access_token": self.issue_access_token(account),
+            "access_token": self.issue_access_token(account, family_id=family_id),
             "refresh_token": refresh_token,
             "token_type": "bearer",
             "expires_in": self.settings.access_token_ttl_seconds,
@@ -407,19 +421,21 @@ class AuthService:
             self._spawn_mail(self.mailer.send_password_reset_email(account.email, tok))
         return True
 
-    async def confirm_password_reset(self, *, raw_token: str, new_password: str) -> bool:
+    async def confirm_password_reset(self, *, raw_token: str, new_password: str) -> str | None:
         _validate_password_strength(new_password)
         acc_id = self.accounts.consume_email_action_token(raw_token, "reset_password")
         if acc_id is None:
-            return False
+            return None
         pw_hash = await self.hash_password(new_password)
         self.accounts.update_password_and_revoke_sessions(acc_id, pw_hash)
-        return True
+        return acc_id
 
     def refresh_tokens(self, refresh_token: str, *, device_name: str = "") -> dict[str, Any]:
-        account, new_refresh = self.accounts.rotate_refresh_session(refresh_token, device_name=device_name)
+        account, family_id, new_refresh = self.accounts.rotate_refresh_session(
+            refresh_token, device_name=device_name
+        )
         return {
-            "access_token": self.issue_access_token(account),
+            "access_token": self.issue_access_token(account, family_id=family_id),
             "refresh_token": new_refresh,
             "token_type": "bearer",
             "expires_in": self.settings.access_token_ttl_seconds,
@@ -625,6 +641,6 @@ class AuthService:
             st = self._oauth_states.pop(s, None)
             if st and st.exchange_code:
                 self._exchange_index.pop(st.exchange_code, None)
-        expired_tickets = [t for t, (_, exp) in self._ws_tickets.items() if now > exp]
+        expired_tickets = [t for t, (_, _, exp) in self._ws_tickets.items() if now > exp]
         for t in expired_tickets:
             self._ws_tickets.pop(t, None)

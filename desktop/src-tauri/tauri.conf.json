@@ -17,11 +17,12 @@
         "height": 860,
         "minWidth": 1120,
         "minHeight": 720,
-        "resizable": true
+        "resizable": true,
+        "decorations": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: https://wows-gloss-icons.wgcdn.co https://cdn.discordapp.com https://*.wgcdn.co https://*.gcdn.co https://*.worldofwarships.com https://*.worldofwarships.eu https://*.worldofwarships.asia; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss://* http://127.0.0.1:* http://localhost:* https://*"
+      "csp": "default-src 'self'; font-src 'self' data:; img-src 'self' data: blob: https://wows-gloss-icons.wgcdn.co https://cdn.discordapp.com https://*.wgcdn.co https://*.gcdn.co https://*.worldofwarships.com https://*.worldofwarships.eu https://*.worldofwarships.asia; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss://* http://127.0.0.1:* http://localhost:* https://*"
     }
   },
   "bundle": {
