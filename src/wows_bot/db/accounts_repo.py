@@ -1439,16 +1439,19 @@ class AccountsRepository:
                 )
 
     def get_verified_guildmate_account_ids(self, realm: Realm) -> set[int]:
-        """Return WoWS account_ids belonging to approved, Discord-linked app accounts."""
+        """Return WoWS account_ids belonging to approved app accounts or Discord-bot-bound guild members."""
         rows = self.db.query(
             """
             SELECT DISTINCT ub.account_id
-            FROM app_accounts aa
-            JOIN user_bindings ub ON ub.discord_user_id = aa.discord_user_id
-            WHERE aa.is_approved = 1
-              AND aa.is_active = 1
-              AND aa.discord_user_id IS NOT NULL
-              AND ub.realm = ?
+            FROM user_bindings ub
+            LEFT JOIN app_accounts aa
+              ON ub.discord_user_id = aa.discord_user_id
+              OR ub.discord_user_id = ('app:' || aa.id)
+            WHERE ub.realm = ?
+              AND (
+                (aa.id IS NOT NULL AND aa.is_approved = 1 AND aa.is_active = 1)
+                OR (aa.id IS NULL AND ub.discord_user_id NOT LIKE 'app:%')
+              )
             """,
             [realm],
         )

@@ -166,13 +166,16 @@ export const PostGameView: React.FC<Props> = ({
             <tbody className="divide-y divide-[var(--border-color)]">
               {rows.map((p, idx) => {
                 const isMvp = p.highlight_tags.includes("mvp");
+                const isClanmate = p.highlight_tags.includes("clanmate");
                 const rowStyle: React.CSSProperties = p.is_self
                   ? { boxShadow: "inset 3px 0 0 var(--accent)", background: "var(--accent-soft)" }
                   : isMvp
                     ? { boxShadow: "inset 3px 0 0 var(--warning)", background: "color-mix(in srgb, var(--warning) 7%, transparent)" }
                     : p.is_guildmate
                       ? { boxShadow: "inset 3px 0 0 #7c3aed", background: "rgba(124, 58, 237, 0.05)" }
-                      : {};
+                      : isClanmate
+                        ? { boxShadow: "inset 3px 0 0 #0ea5e9", background: "rgba(14, 165, 233, 0.05)" }
+                        : {};
 
                 return (
                   <tr key={`${p.team}-${p.nickname}-${idx}`} style={rowStyle} className="row-hover">
@@ -189,6 +192,11 @@ export const PostGameView: React.FC<Props> = ({
                         {p.is_guildmate && (
                           <span className="chip" style={{ color: "#7c3aed", background: "rgba(124, 58, 237, 0.12)" }}>
                             {zh ? "工会" : "Guild"}
+                          </span>
+                        )}
+                        {isClanmate && (
+                          <span className="chip" style={{ color: "#0284c7", background: "rgba(14, 165, 233, 0.12)" }}>
+                            {zh ? "军团" : "Clan"}
                           </span>
                         )}
                         {p.post_status === "diluted" && (
@@ -256,7 +264,11 @@ export const PostGameView: React.FC<Props> = ({
         ? { label: zh ? "失败" : "DEFEAT", short: zh ? "失败" : "LOSS", color: "var(--danger)" }
         : outcome === "draw"
           ? { label: zh ? "平局" : "DRAW", short: zh ? "平局" : "DRAW", color: "var(--text-secondary)" }
-          : { label: status, short: status, color: "var(--accent-text)" };
+          : status === "post_pending" || status === "live"
+            ? { label: zh ? "等待结算" : "Awaiting Results", short: zh ? "进行中" : "Live", color: "var(--accent-text)" }
+            : status === "partial"
+              ? { label: zh ? "部分结算" : "Partial", short: zh ? "部分" : "Partial", color: "var(--warning)" }
+              : { label: status, short: status, color: "var(--accent-text)" };
 
   return (
     <div className="flex h-full overflow-hidden">

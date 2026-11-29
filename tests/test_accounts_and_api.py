@@ -654,6 +654,19 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
         # Real Discord bot binding MUST still exist!
         kept = container.repo.get_default_binding(disc_uid)
         assert kept is not None and kept.nickname == "KeepDiscordBotData"
+        # Discord-bot-bound member (even without desktop app_accounts row) counts as a verified guildmate!
+        assert 4401 in container.accounts.get_verified_guildmate_account_ids("eu")
+        # But a banned/unapproved desktop account linked to a Discord ID is excluded
+        container.repo.bind_account(discord_user_id="888999000", realm="eu", account_id=4403, nickname="UnapprovedDisc")
+        container.accounts.upsert_discord_account(
+            discord_user_id="888999000",
+            discord_username="unapproved_disc",
+            display_name="UnapprovedDisc",
+            avatar_url="",
+            is_approved=False,
+            is_admin=False,
+        )
+        assert 4403 not in container.accounts.get_verified_guildmate_account_ids("eu")
 
         # Delete synthetic app:<user_id> user -> synthetic bindings cleaned too!
         assert client.delete(f"/api/v1/admin/accounts/{user_id}", headers=admin_headers).status_code == 200
