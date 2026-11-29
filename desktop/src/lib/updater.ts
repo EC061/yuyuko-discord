@@ -30,10 +30,10 @@ export function formatBytes(n: number): string {
 }
 
 /**
- * Owns the whole update lifecycle so the top banner and the Settings card share one state.
- * The startup check is silent and deferred so it never competes with boot / session restore.
+ * Owns the whole update lifecycle so the top banner, sidebar button, and Settings card share one state.
+ * Checks silently after startup and periodically (every 30 minutes by default) in the background.
  */
-export function useAppUpdater(startupDelayMs = 3000): AppUpdaterState {
+export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 30 * 60 * 1000): AppUpdaterState {
   const [currentVersion, setCurrentVersion] = useState<string | null>(null);
   const [phase, setPhase] = useState<UpdatePhase>("idle");
   const [update, setUpdate] = useState<AvailableUpdateInfo | null>(null);
@@ -43,6 +43,7 @@ export function useAppUpdater(startupDelayMs = 3000): AppUpdaterState {
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const busyRef = useRef(false);
+  const seenVersionRef = useRef<string | null>(null);
 
   const runCheck = useCallback(async (silent: boolean) => {
     if (busyRef.current) return;
@@ -54,9 +55,14 @@ export function useAppUpdater(startupDelayMs = 3000): AppUpdaterState {
       setLastCheckedAt(Date.now());
       setUpdate(found);
       if (found) {
+        const isNewerDiscovery = seenVersionRef.current !== found.version;
+        seenVersionRef.current = found.version;
         setPhase("available");
-        setBannerDismissed(false);
+        if (!silent || isNewerDiscovery) {
+          setBannerDismissed(false);
+        }
       } else {
+        seenVersionRef.current = null;
         setPhase(silent ? "idle" : "up_to_date");
       }
     } catch (e) {
@@ -74,8 +80,15 @@ export function useAppUpdater(startupDelayMs = 3000): AppUpdaterState {
       .then(setCurrentVersion)
       .catch(() => setCurrentVersion(null));
     const t = window.setTimeout(() => void runCheck(true), startupDelayMs);
-    return () => window.clearTimeout(t);
-  }, [runCheck, startupDelayMs]);
+    const interval =
+      periodicIntervalMs > 0
+        ? window.setInterval(() => void runCheck(true), periodicIntervalMs)
+        : null;
+    return () => {
+      window.clearTimeout(t);
+      if (interval !== null) window.clearInterval(interval);
+    };
+  }, [runCheck, startupDelayMs, periodicIntervalMs]);
 
   const install = useCallback(async () => {
     if (!update || busyRef.current) return;

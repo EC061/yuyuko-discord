@@ -446,3 +446,161 @@ def test_upsert_ships_preserve_existing_zh_protects_uncensored_names(tmp_path: P
         assert meta.name_zh == "萨摩"
     finally:
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_yuyuko_v3_global_ship_rank_parser() -> None:
+    from wows_bot.clients.yuyuko_rank import YuyukoRankClient
+
+    client = YuyukoRankClient("https://v3-api.wows.shinoaki.com", enabled=True)
+    try:
+        with respx.mock:
+            respx.get("https://v3-api.wows.shinoaki.com/public/rank/yuyuko_ship/na").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "code": 200,
+                        "message": "success",
+                        "data": {
+                            "value": [
+                                {
+                                    "userInfo": {
+                                        "server": "na",
+                                        "clanInfo": {"tag": "KTR"},
+                                        "accountId": 1032214485,
+                                        "userName": "Apex_captainCaesar",
+                                    },
+                                    "accountId": 1032214485,
+                                    "battle": 150,
+                                    "damage": 210473,
+                                    "frags": 1.89,
+                                    "wins": 78.0,
+                                    "xp": 1859,
+                                    "pr": {"code": 8, "value": 2902, "name": "神佬水平"},
+                                    "shipId": 4178523856,
+                                }
+                            ]
+                        },
+                    },
+                )
+            )
+            entries = await client.fetch_ship_rank("na", 4178523856)
+            assert entries is not None
+            assert len(entries) == 1
+            assert entries[0] == {
+                "account_id": 1032214485,
+                "nickname": "Apex_captainCaesar",
+                "clan_tag": "KTR",
+                "battles": 150,
+                "win_rate": 78.0,
+                "avg_damage": 210473.0,
+                "avg_frags": 1.89,
+                "avg_xp": 1859.0,
+                "pr": 2902,
+            }
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_radar_postgame_survives_client_timezone_skew(tmp_path: Path) -> None:
+    """A 5-hour-skewed client started_at (e.g. UTC-5 local time sent as UTC) must NOT expire deadline_at early."""
+    dbm = DatabaseManager(tmp_path / "skew.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    wg = WGApiClient("test_key", rate_per_sec=500.0)
+    events = EventBus()
+    radar = RadarService(repo, accounts, wg, events)
+    try:
+        repo.upsert_ships(
+            [ShipMeta(4178523856, "Satsuma", "萨摩", 11, "Battleship", "japan", False, True, "", "", "")]
+        )
+        owner = accounts.create_email_account(
+            email="skew@example.com", password_hash="h", display_name="Skew", is_approved=True, email_verified=True
+        )
+        now = int(time.time())
+        skewed_started_at = now - 5 * 3600  # 5 hours in the past (EST parsed as UTC)
+        with respx.mock:
+            respx.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"status": "ok", "data": [{"account_id": 1001, "nickname": "SkewPlayer"}]},
+                )
+            )
+            respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "1001": {
+                                "account_id": 1001,
+                                "nickname": "SkewPlayer",
+                                "hidden_profile": False,
+                                "last_battle_time": now - 600,
+                                "statistics": {"pvp": {"battles": 100, "wins": 55}},
+                            }
+                        },
+                    },
+                )
+            )
+            respx.get("https://api.worldofwarships.com/wows/clans/accountinfo/").mock(
+                return_value=httpx.Response(200, json={"status": "ok", "data": {"1001": None}})
+            )
+            respx.get("https://api.worldofwarships.com/wows/ships/stats/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "1001": [
+                                {
+                                    "ship_id": 4178523856,
+                                    "pvp": {
+                                        "battles": 10,
+                                        "wins": 6,
+                                        "survived_battles": 5,
+                                        "damage_dealt": 1200000,
+                                        "frags": 12,
+                                        "xp": 18000,
+                                        "damage_scouting": 100000,
+                                        "art_agro": 5000000,
+                                        "torpedo_agro": 500000,
+                                        "planes_killed": 10,
+                                        "main_battery": {"hits": 300, "shots": 1000},
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                )
+            )
+            match = await radar.ingest_live_match(
+                owner_account_id=owner.id,
+                realm="na",
+                map_name="spaces/58_RidgeNew",
+                map_display_name="58_RidgeNew",
+                match_group="pvp",
+                game_logic="Domination",
+                started_at=skewed_started_at,
+                vehicles=[{"name": "SkewPlayer", "ship_id": 4178523856, "relation": 0}],
+            )
+            if radar._bg_tasks:
+                await asyncio.gather(*list(radar._bg_tasks))
+
+            stored = accounts.get_live_match_internal(match["id"])
+            assert stored is not None
+            assert stored["deadline_at"] is not None
+            assert stored["deadline_at"] > now + 1500
+            assert abs(stored["started_at"] - now) < 60
+
+            # First poll while match is still running must stay post_pending (NOT immediately partial/unresolved!)
+            done = await radar.process_postgame_poll(match["id"], attempt=0)
+            assert done is False
+            still_pending = accounts.get_live_match_internal(match["id"])
+            assert still_pending is not None
+            assert still_pending["status"] == "post_pending"
+            assert still_pending["players"][0]["post_status"] == "pending"
+    finally:
+        await wg.aclose()
+        dbm.close()

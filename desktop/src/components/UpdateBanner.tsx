@@ -1,5 +1,5 @@
 import React from "react";
-import { Download, RotateCw, Sparkles, X, AlertTriangle } from "lucide-react";
+import { Download, RotateCw, Sparkles, X, AlertTriangle, RefreshCw, CheckCircle2 } from "lucide-react";
 import { formatBytes, updateProgressPct, type AppUpdaterState } from "../lib/updater";
 import type { Lang } from "../types";
 
@@ -85,5 +85,108 @@ export const UpdateBanner: React.FC<{ lang: Lang; updater: AppUpdaterState }> = 
         </button>
       )}
     </div>
+  );
+};
+
+/** Compact update & check-for-updates control rendered in the left sidebar right above the theme picker. */
+export const SidebarUpdateControl: React.FC<{
+  lang: Lang;
+  updater: AppUpdaterState;
+  onOpenSettings: () => void;
+}> = ({ lang, updater, onOpenSettings }) => {
+  const zh = lang === "zh";
+  const { update, phase, downloaded, total, currentVersion } = updater;
+  const checking = phase === "checking";
+  const installing = phase === "installing";
+  const pct = updateProgressPct(downloaded, total);
+
+  if (update) {
+    return (
+      <div className="rounded-lg border border-[var(--border-color)] bg-[var(--accent-soft)] p-2 space-y-1.5">
+        <div className="flex items-center justify-between gap-1.5 text-[11px]">
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="inline-flex items-center gap-1 font-semibold text-[var(--accent-text)] hover:underline cursor-pointer truncate"
+            title={zh ? "查看更新日志" : "View release notes"}
+          >
+            <Sparkles className="w-3 h-3 shrink-0" />
+            <span className="font-mono truncate">v{update.version}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void updater.check()}
+            disabled={checking || installing}
+            className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+            title={zh ? "重新检查更新" : "Re-check updates"}
+          >
+            <RefreshCw className={`w-3 h-3 ${checking ? "animate-spin" : ""}`} />
+          </button>
+        </div>
+        {installing && (
+          <div className="space-y-1">
+            <UpdateProgressBar downloaded={downloaded} total={total} />
+            <div className="text-[10px] tnum text-[var(--text-muted)] text-right">
+              {pct !== null ? `${pct}%` : formatBytes(downloaded)}
+            </div>
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => void updater.install()}
+          disabled={installing}
+          className="btn btn-primary w-full justify-center !py-1 !text-[11px]"
+        >
+          {installing ? <RotateCw className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
+          {installing ? (zh ? "正在更新..." : "Updating...") : zh ? "立即更新" : "Update Now"}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void updater.check()}
+      disabled={checking}
+      className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-surface)] text-[11px] flex items-center justify-between gap-1.5 cursor-pointer transition-colors disabled:opacity-60"
+      title={
+        updater.error
+          ? updater.error
+          : zh
+            ? "点击检查新版本（每 30 分钟自动检查）"
+            : "Click to check for updates (auto-checks every 30 min)"
+      }
+    >
+      <span className="inline-flex items-center gap-1.5 min-w-0">
+        {phase === "up_to_date" ? (
+          <CheckCircle2 className="w-3 h-3 text-[var(--success)] shrink-0" />
+        ) : phase === "error" ? (
+          <AlertTriangle className="w-3 h-3 text-[var(--danger)] shrink-0" />
+        ) : (
+          <RefreshCw className={`w-3 h-3 text-[var(--text-muted)] shrink-0 ${checking ? "animate-spin" : ""}`} />
+        )}
+        <span className="truncate font-medium text-[var(--text-secondary)]">
+          {checking
+            ? zh
+              ? "检查中..."
+              : "Checking..."
+            : phase === "up_to_date"
+              ? zh
+                ? "已是最新"
+                : "Up to date"
+              : phase === "error"
+                ? zh
+                  ? "检查失败"
+                  : "Check failed"
+                : zh
+                  ? "检查更新"
+                  : "Check Update"}
+        </span>
+      </span>
+      {currentVersion && (
+        <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">v{currentVersion}</span>
+      )}
+    </button>
   );
 };
