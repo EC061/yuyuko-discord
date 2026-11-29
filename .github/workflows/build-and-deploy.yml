@@ -1,15 +1,6 @@
-name: Test, Multi-Arch GHCR Build & SSH Deploy
+name: Multi-Arch GHCR Build & SSH Deploy
 
 on:
-  pull_request:
-    branches: ["main", "dev"]
-    paths-ignore:
-      - "desktop/**"
-      - ".github/dependabot.yml"
-      - ".github/workflows/build-windows-client.yml"
-      - ".github/workflows/upstream-watch.yml"
-      - "**/*.md"
-      - ".env.example"
   push:
     branches: ["main"]
     tags: ["v*"]
@@ -17,6 +8,7 @@ on:
       - "desktop/**"
       - "tests/**"
       - ".github/dependabot.yml"
+      - ".github/workflows/ci-*.yml"
       - ".github/workflows/build-windows-client.yml"
       - ".github/workflows/upstream-watch.yml"
       - "**/*.md"
@@ -27,52 +19,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: backend-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # PRs run CI checks only (fast lint, Dockerfile sync check & unit tests);
-  # pushes to main/tags build & deploy directly without re-running duplicate CI.
-  test:
-    name: Lint & Unit Tests
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-      - name: Verify Dockerfile PLAYWRIGHT_VERSION matches uv.lock
-        run: |
-          python3 - <<'PY'
-          import re, tomllib
-          with open("uv.lock", "rb") as f:
-              lock = tomllib.load(f)
-          locked = next(p["version"] for p in lock["package"] if p["name"] == "playwright")
-          df = open("Dockerfile", encoding="utf-8").read()
-          m = re.search(r'^ARG\s+PLAYWRIGHT_VERSION=([^\s]+)', df, re.MULTILINE)
-          assert m, "Missing ARG PLAYWRIGHT_VERSION in Dockerfile"
-          assert m.group(1) == locked, f"Dockerfile PLAYWRIGHT_VERSION={m.group(1)} != uv.lock playwright={locked}"
-          print(f"Dockerfile PLAYWRIGHT_VERSION={locked} matches uv.lock")
-          PY
-      - name: Install dependencies
-        run: uv sync --frozen
-      - name: Lint with ruff
-        run: uv run --no-sync ruff check src tests
-      - name: Run pytest
-        run: uv run --no-sync pytest -v
-
   prepare:
     name: Prepare Build Metadata
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -251,7 +208,7 @@ jobs:
   deploy:
     name: Deploy to Oracle ARM VPS via SSH
     needs: merge
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
