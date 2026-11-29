@@ -158,6 +158,33 @@ jobs:
           Write-Host "Resolved side-by-side Dev version: $devVer"
           "version=$devVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+          # Build real changelog from git commits since previous desktop-dev tag (fallback: last 10 commits)
+          $shortSha = git rev-parse --short HEAD
+          $commits = @()
+          $prevSha = git rev-parse --verify --quiet "refs/tags/desktop-dev^{commit}" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $prevSha -and $prevSha -ne $env:GITHUB_SHA) {
+            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" "$prevSha..HEAD" -n 25 2>$null)
+          }
+          if (-not $commits -or $commits.Count -eq 0) {
+            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" -n 10 2>$null)
+          }
+          $changelogLines = ($commits | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
+          if ([string]::IsNullOrWhiteSpace($changelogLines)) {
+            $changelogLines = "- Maintenance build ($shortSha)"
+          }
+          $notesBody = @(
+            ('## 水表警察 Dev (`{0}`)' -f $devVer),
+            '',
+            '### 更新内容 / What''s Changed',
+            $changelogLines,
+            '',
+            ('> Dev testing channel (`dev` branch · side-by-side install · commit `{0}`).' -f $shortSha)
+          ) -join "`n"
+          $eof = "EOF_NOTES_$($env:GITHUB_RUN_NUMBER)"
+          "notes<<$eof" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          $notesBody | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          $eof | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
           $pkg.version = $devVer
           $pkg | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding UTF8
 
@@ -188,25 +215,6 @@ jobs:
           WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         run: cargo test
 
-      - name: Clean stale assets on rolling desktop-dev pre-release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $assetsJson = gh release view desktop-dev --repo ${{ github.repository }} --json assets 2>$null
-          if ($LASTEXITCODE -eq 0 -and $assetsJson) {
-            $ErrorActionPreference = 'Stop'
-            $assets = ($assetsJson | ConvertFrom-Json).assets
-            foreach ($a in $assets) {
-              gh release delete-asset desktop-dev $a.name --repo ${{ github.repository }} -y
-            }
-            gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/desktop-dev" -f "sha=${{ github.sha }}" -F force=true | Out-Null
-          } else {
-            Write-Host "No existing desktop-dev pre-release yet; will create fresh."
-          }
-          exit 0
-
       - name: Build & Publish Side-by-Side Dev Pre-Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -219,16 +227,34 @@ jobs:
           projectPath: desktop
           tagName: desktop-dev
           releaseName: "WoWS Stats Police Dev (Side-by-Side Test Build)"
-          releaseBody: |
-            ## 水表警察 Dev · Side-by-Side Pre-Release (`${{ steps.ver.outputs.version }}`)
-
-            > **Testing Channel (`dev` branch):** Installs separately from the stable **WoWS Stats Police** app (`%LOCALAPPDATA%\WoWS Stats Police Dev`, separate WebView2 profile, separate DPAPI credential vault, separate `dev` auto-updater channel).
-            > Does **not** affect production `vX.Y.Z` releases or stable users.
-
-            - Commit: `${{ github.sha }}`
+          releaseBody: ${{ steps.ver.outputs.notes }}
           releaseDraft: false
           prerelease: true
           args: --bundles nsis
+
+      - name: Update desktop-dev tag, release notes, and prune old assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEV_VER: ${{ steps.ver.outputs.version }}
+          DEV_SHA: ${{ github.sha }}
+          RELEASE_NOTES: ${{ steps.ver.outputs.notes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Point rolling desktop-dev tag at the newly published commit
+          gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/desktop-dev" -f "sha=$env:DEV_SHA" -F force=true | Out-Null
+
+          # Refresh release notes (tauri-action only sets releaseBody on initial creation)
+          gh release edit desktop-dev --repo ${{ github.repository }} --prerelease --notes $env:RELEASE_NOTES
+
+          # Prune ONLY superseded build assets after the new build is live (zero-downtime rolling release)
+          $assets = (gh release view desktop-dev --repo ${{ github.repository }} --json assets | ConvertFrom-Json).assets
+          foreach ($a in $assets) {
+            if ($a.name -ne "latest.json" -and $a.name -notlike "*$env:DEV_VER*") {
+              Write-Host "Pruning stale dev asset: $($a.name)"
+              gh release delete-asset desktop-dev $a.name --repo ${{ github.repository }} -y
+            }
+          }
 
       - name: Upload Dev NSIS Installer Artifact
         uses: actions/upload-artifact@v7
@@ -313,6 +339,32 @@ jobs:
           "version=$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=v$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+          # Generate real changelog from git commits since previous vX.Y.Z tag
+          $shortSha = git rev-parse --short HEAD
+          $commits = @()
+          if ($latestTag) {
+            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" "$latestTag..HEAD" -n 40 2>$null)
+          }
+          if (-not $commits -or $commits.Count -eq 0) {
+            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" -n 20 2>$null)
+          }
+          $changelogLines = ($commits | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
+          if ([string]::IsNullOrWhiteSpace($changelogLines)) {
+            $changelogLines = "- Release v$nextVer ($shortSha)"
+          }
+          $releaseNotes = @(
+            ('## 水表警察 · WoWS Stats Police Desktop `v{0}`' -f $nextVer),
+            '',
+            '### 更新内容 / What''s Changed',
+            $changelogLines,
+            '',
+            '> Default backend is for internal Discord guild use; self-hosters can configure their Server URL on the login screen.'
+          ) -join "`n"
+          $eof = "EOF_REL_$($env:GITHUB_RUN_NUMBER)"
+          "notes<<$eof" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          $releaseNotes | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          $eof | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
           # Sync version across package.json, tauri.conf.json, Cargo.toml
           $pkg.version = $nextVer
           $pkg | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding UTF8
@@ -349,17 +401,7 @@ jobs:
           projectPath: desktop
           tagName: ${{ steps.ver.outputs.tag }}
           releaseName: "WoWS Stats Police Desktop ${{ steps.ver.outputs.tag }}"
-          releaseBody: |
-            ## 水表警察 · WoWS Stats Police Desktop ${{ steps.ver.outputs.tag }}
-
-            > **Internal Use Notice:** The default backend server is for **internal Discord guild use only**.
-            > External users should self-host their own backend using `docker-compose.yml` from this repository and configure their **Server URL** on the client login screen.
-
-            ### Highlights
-            - Live In-Game Match Radar (`tempArenaInfo.json` & `.wowsreplay` watcher) with 0–10 Predicted Performance ratings & team analytics
-            - Post-Game Summary with 0–10 Actual Performance ratings, coverage honesty & `Δ` comparison
-            - Unified Email + Password (SMTP) & Discord OAuth2 login synced with Discord bot data
-            - Full Discord bot feature parity, Light & Dark modes with 4 curated themes, and in-app auto-updates
+          releaseBody: ${{ steps.ver.outputs.notes }}
           releaseDraft: false
           prerelease: false
           args: --bundles nsis

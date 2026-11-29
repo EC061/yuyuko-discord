@@ -87,11 +87,27 @@ function fmtRelative(ts: number | null | undefined, zh: boolean): string {
   return zh ? "刚刚" : "just now";
 }
 
-function errorDetail(body: any, status: number): string {
+function errorDetail(body: any, status: number, zh: boolean): string {
   const d = body?.detail;
+  if (status === 404 && d === "Not Found") {
+    return zh
+      ? "当前连接的后端版本过旧，不支持此管理接口（请升级并部署最新后端）。"
+      : "The connected backend does not support this Admin Console endpoint yet. Deploy the latest backend.";
+  }
   if (typeof d === "string" && d) return d;
   if (Array.isArray(d) && typeof d[0]?.msg === "string") return d[0].msg;
   return `HTTP ${status}`;
+}
+
+function resolveInviteStatus(inv: AdminInviteItem): AdminInviteItem["status"] {
+  if (inv.status === "active" || inv.status === "revoked" || inv.status === "expired" || inv.status === "exhausted") {
+    return inv.status;
+  }
+  if (inv.revoked_at) return "revoked";
+  const expMs = toMs(inv.expires_at);
+  if (expMs !== null && expMs <= Date.now()) return "expired";
+  if (typeof inv.max_uses === "number" && inv.max_uses > 0 && inv.uses_count >= inv.max_uses) return "exhausted";
+  return "active";
 }
 
 const GUARD_TEXT: Record<string, { zh: string; en: string }> = {
@@ -227,7 +243,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         if (res.body?.stats) setStats(res.body.stats);
         setUsersLoaded(true);
       } else {
-        setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
+        setNotice({ kind: "error", text: errorDetail(res.body, res.status, zh) });
       }
     } finally {
       if (id === usersReqRef.current && mountedRef.current) setUsersLoading(false);
@@ -260,7 +276,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
       const res = await call<any>(method, path, body);
       if (!res || !mountedRef.current) return false;
       if (!res.ok) {
-        setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
+        setNotice({ kind: "error", text: errorDetail(res.body, res.status, zh) });
         return false;
       }
       setNotice({ kind: "success", text: success });
@@ -465,7 +481,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
       const res = await call<{ invites: AdminInviteItem[] }>("GET", "/api/v1/admin/invites?limit=200");
       if (id !== invitesReqRef.current || !res || !mountedRef.current) return;
       if (res.ok) setInvites(Array.isArray(res.body?.invites) ? res.body.invites : []);
-      else setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
+      else setNotice({ kind: "error", text: errorDetail(res.body, res.status, zh) });
     } finally {
       if (id === invitesReqRef.current && mountedRef.current) setInvitesLoading(false);
     }
@@ -484,7 +500,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
       });
       if (!res || !mountedRef.current) return;
       if (!res.ok) {
-        setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
+        setNotice({ kind: "error", text: errorDetail(res.body, res.status, zh) });
         return;
       }
       const code = res.body?.invite?.code;
@@ -521,7 +537,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
     );
     if (!res || !mountedRef.current) return;
     if (!res.ok) {
-      setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
+      setNotice({ kind: "error", text: errorDetail(res.body, res.status, zh) });
       return;
     }
     const prefix = `${code.slice(0, 4)}…`;
@@ -545,7 +561,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
       const res = await call<{ logs: AdminAuditLogItem[] }>("GET", "/api/v1/admin/audit?limit=100");
       if (id !== auditReqRef.current || !res || !mountedRef.current) return;
       if (res.ok) setAudit(Array.isArray(res.body?.logs) ? res.body.logs : []);
-      else setNotice({ kind: "error", text: errorDetail(res.body, res.status) });
+      else setNotice({ kind: "error", text: errorDetail(res.body, res.status, zh) });
     } finally {
       if (id === auditReqRef.current && mountedRef.current) setAuditLoading(false);
     }
@@ -1040,7 +1056,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
                   </thead>
                   <tbody className="divide-y divide-[var(--border-color)]">
                     {invites.map((inv) => {
-                      const st = inv.status;
+                      const st = resolveInviteStatus(inv);
                       const stMeta =
                         st === "active"
                           ? { tone: "success" as const, label: zh ? "有效" : "Active" }

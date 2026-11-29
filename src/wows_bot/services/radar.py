@@ -402,6 +402,12 @@ class RadarService:
         _apply_highlights(players, self_clan)
 
         match_id = existing_match_id or uuid.uuid4().hex
+        # Anchor live-match post-game tracking to server UTC time so client timezone skew
+        # (e.g. WoWS local dateTime parsed as UTC) can never expire deadline_at prematurely.
+        effective_started_at = (
+            now if (not skip_postgame and abs(started_at - now) > 900) else started_at
+        )
+        deadline_at = None if unsupported_mode else (now + POSTGAME_HORIZON_SECONDS)
         match_doc: dict[str, Any] = {
             "id": match_id,
             "owner_account_id": owner_account_id,
@@ -412,9 +418,9 @@ class RadarService:
             "map_display_name": map_display_name or map_name,
             "match_group": match_group,
             "game_logic": game_logic,
-            "started_at": started_at,
+            "started_at": effective_started_at,
             "ended_at": None,
-            "deadline_at": None if unsupported_mode else (started_at + POSTGAME_HORIZON_SECONDS),
+            "deadline_at": deadline_at,
             "status": "unsupported_mode" if unsupported_mode else "live",
             "outcome": "unknown",
             "rating_model_version": RATING_MODEL_VERSION,
@@ -667,12 +673,12 @@ class RadarService:
     def trigger_postgame_check(self, match_id: str, owner_account_id: str, *, lang: str = "zh") -> bool:
         """Enqueue a single-shot immediate post-game check (never multiplies recurring retry chains)."""
         match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id)
-        if match_doc is None or match_doc.get("status") != "post_pending":
+        if match_doc is None or match_doc.get("status") not in ("live", "post_pending"):
             return False
         if self.repo.dbm.postgame_queue is not None:
             self.repo.dbm.postgame_queue.enqueue(
                 {"type": "poll_postgame", "match_id": match_id, "attempt": 0, "lang": lang, "single_shot": True},
-                delay=5.0,
+                delay=2.0,
             )
             return True
         return False
