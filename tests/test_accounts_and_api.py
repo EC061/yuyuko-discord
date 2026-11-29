@@ -708,9 +708,10 @@ async def test_event_bus_revocation_never_evicted_under_queue_saturation() -> No
     async with bus.subscribe("acc_sat") as q:
         for i in range(10):
             bus.publish_to_account("acc_sat", {"type": "feed.battle_finalized", "seq": i})
-        # Publish two distinct control frames while queue is completely full
-        bus.publish_to_account("acc_sat", {"type": "session.revoked", "family_id": "fam_a"})
-        bus.publish_to_account("acc_sat", {"type": "session.revoked", "family_id": "fam_b"})
+        # Publish MORE distinct control frames than max_queue_size (6 > 4) while data queue is full
+        for idx in range(6):
+            bus.publish_to_account("acc_sat", {"type": "session.revoked", "family_id": f"fam_{idx}"})
+        bus.publish_to_account("acc_sat", {"type": "account.revoked"})
         # Flood more normal events afterward
         for i in range(10, 20):
             bus.publish_to_account("acc_sat", {"type": "feed.battle_finalized", "seq": i})
@@ -718,6 +719,7 @@ async def test_event_bus_revocation_never_evicted_under_queue_saturation() -> No
         drained = []
         while not q.empty():
             drained.append(q.get_nowait())
-        assert drained[0] == {"type": "session.revoked", "family_id": "fam_a"}
-        assert drained[1] == {"type": "session.revoked", "family_id": "fam_b"}
-        assert len(drained) == 4
+        # ALL 7 distinct control frames survive in order ahead of the 4 newest data events
+        assert drained[:6] == [{"type": "session.revoked", "family_id": f"fam_{idx}"} for idx in range(6)]
+        assert drained[6] == {"type": "account.revoked"}
+        assert drained[7:] == [{"type": "feed.battle_finalized", "seq": i} for i in range(16, 20)]

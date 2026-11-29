@@ -183,17 +183,26 @@ def create_api_app(container: ApiContainer) -> FastAPI:
                 await ws.send_json({"type": "auth.ok", "account_id": account.id})
 
                 async def _ping_reader() -> str:
+                    last_check = asyncio.get_running_loop().time()
+                    recheck_interval = 30.0
                     while True:
+                        now = asyncio.get_running_loop().time()
+                        remaining = max(0.0, recheck_interval - (now - last_check))
                         try:
-                            msg = await asyncio.wait_for(ws.receive_json(), timeout=30.0)
+                            msg = await asyncio.wait_for(ws.receive_json(), timeout=remaining)
                         except TimeoutError:
-                            # Server-driven periodic DB revalidation even for silent clients
+                            # Wall-clock periodic DB revalidation even for silent or non-ping clients
+                            last_check = asyncio.get_running_loop().time()
                             if not _is_ws_authorized():
                                 return "revoked"
                             continue
-                        if isinstance(msg, dict) and msg.get("type") == "ping":
+                        now = asyncio.get_running_loop().time()
+                        is_ping = isinstance(msg, dict) and msg.get("type") == "ping"
+                        if is_ping or (now - last_check) >= recheck_interval:
+                            last_check = now
                             if not _is_ws_authorized():
                                 return "revoked"
+                        if is_ping:
                             await ws.send_json({"type": "pong"})
 
                 reader_task = asyncio.create_task(_ping_reader())

@@ -678,15 +678,12 @@ impl ReplayWatcherState {
         }
 
         // Also check for an existing tempArenaInfo.json at startup (in case user launched mid-match)
-        if let Some(existing) = find_existing_arena_info(&replays_dir) {
-            if let Ok(parsed) = read_arena_file_with_retry(&existing) {
-                let guard = self.inner.lock().unwrap();
-                if guard.generation == my_gen {
-                    return Ok(Some(parsed));
-                }
-            }
+        let existing_arena = find_existing_arena_info(&replays_dir)
+            .and_then(|existing| read_arena_file_with_retry(&existing).ok());
+        if self.inner.lock().unwrap().generation != my_gen {
+            return Err("superseded".to_string());
         }
-        Ok(None)
+        Ok(existing_arena)
     }
 }
 
