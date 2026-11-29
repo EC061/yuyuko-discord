@@ -149,7 +149,7 @@ export const SidebarUpdateControl: React.FC<{
       type="button"
       onClick={() => void updater.check()}
       disabled={checking}
-      className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-surface)] text-[11px] flex items-center justify-between gap-1.5 cursor-pointer transition-colors disabled:opacity-60"
+      className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-surface)] text-left flex flex-col gap-0.5 cursor-pointer transition-colors disabled:opacity-60"
       title={
         updater.error
           ? updater.error
@@ -158,34 +158,34 @@ export const SidebarUpdateControl: React.FC<{
             : "Click to check for updates (auto-checks every 30 min)"
       }
     >
-      <span className="inline-flex items-center gap-1.5 min-w-0">
+      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
         {phase === "up_to_date" ? (
-          <CheckCircle2 className="w-3 h-3 text-[var(--success)] shrink-0" />
+          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />
         ) : phase === "error" ? (
-          <AlertTriangle className="w-3 h-3 text-[var(--danger)] shrink-0" />
+          <AlertTriangle className="w-3.5 h-3.5 text-[var(--danger)] shrink-0" />
         ) : (
-          <RefreshCw className={`w-3 h-3 text-[var(--text-muted)] shrink-0 ${checking ? "animate-spin" : ""}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 ${checking ? "animate-spin" : ""}`} />
         )}
-        <span className="truncate font-medium text-[var(--text-secondary)]">
+        <span>
           {checking
             ? zh
-              ? "检查中..."
+              ? "检查更新中..."
               : "Checking..."
             : phase === "up_to_date"
               ? zh
-                ? "已是最新"
+                ? "已是最新版本"
                 : "Up to date"
               : phase === "error"
                 ? zh
-                  ? "检查失败"
+                  ? "检查更新失败"
                   : "Check failed"
                 : zh
                   ? "检查更新"
-                  : "Check Update"}
+                  : "Check for Updates"}
         </span>
       </span>
       {currentVersion && (
-        <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">v{currentVersion}</span>
+        <span className="pl-5 font-mono text-[10px] text-[var(--text-muted)] truncate">v{currentVersion}</span>
       )}
     </button>
   );
