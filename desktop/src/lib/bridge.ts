@@ -202,15 +202,17 @@ export async function pickReplayFileDialog(): Promise<string | null> {
 
 export async function listenWowsEvents(
   onArena: (arena: ParsedArenaInfo) => void,
-  onReplayCreated: (path: string) => void
+  onBattleEnded: (source: string) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const un1 = await listen<ParsedArenaInfo>("wows://arena-detected", (ev) => onArena(ev.payload));
-  const un2 = await listen<string>("wows://replay-created", (ev) => onReplayCreated(ev.payload));
+  const un2 = await listen<string>("wows://battle-ended", (ev) => onBattleEnded(ev.payload));
+  const un3 = await listen<string>("wows://replay-created", (ev) => onBattleEnded(ev.payload));
   return () => {
     un1();
     un2();
+    un3();
   };
 }
 

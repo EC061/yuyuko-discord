@@ -23,7 +23,7 @@ import { SettingsView } from "./components/SettingsView";
 import { AdminView } from "./components/AdminView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TopDragStrip, WindowControls, useFramelessChrome } from "./components/WindowControls";
-import { UpdateBanner } from "./components/UpdateBanner";
+import { UpdateBanner, SidebarUpdateControl } from "./components/UpdateBanner";
 import { ModeToggle, ThemeDots } from "./components/ThemeSwitcher";
 import {
   ThemeContext,
@@ -256,6 +256,8 @@ export const App: React.FC = () => {
     setLogs([]);
     setWatcherActive(false);
     setWsConnected(false);
+    autoSwitchedPostgameMatchIdRef.current = null;
+    lastFinalizeRef.current = null;
   }, []);
 
   const latestIngestRef = useRef(ingestArena);
@@ -266,6 +268,12 @@ export const App: React.FC = () => {
   latestLogoutRef.current = handleLogout;
   const latestReloadRef = useRef(loadAccountAndHistory);
   latestReloadRef.current = loadAccountAndHistory;
+  const activeTabRef = useRef(tab);
+  activeTabRef.current = tab;
+  const activeMatchRef = useRef(activeMatch);
+  activeMatchRef.current = activeMatch;
+  const autoSwitchedPostgameMatchIdRef = useRef<string | null>(null);
+  const lastFinalizeRef = useRef<{ matchId: string; at: number } | null>(null);
 
   // WebSocket stream lifecycle (independent of WoWS folder changes so picking a folder never drops WS)
   useEffect(() => {
@@ -296,6 +304,21 @@ export const App: React.FC = () => {
                 ? `战后总结更新：${cov.exact_count}/${cov.total_humans} 精确归因 (${ev.match.status})`
                 : `Post-game updated: ${cov.exact_count}/${cov.total_humans} exact (${ev.match.status})`
             );
+            // Auto-switch from Live Radar to Post-Game once per match when post-game results arrive
+            const curMatch = activeMatchRef.current;
+            const hasResults =
+              (cov?.exact_count ?? 0) > 0 ||
+              ev.match.status === "completed" ||
+              ev.match.status === "partial";
+            if (
+              hasResults &&
+              (!curMatch || curMatch.id === ev.match.id) &&
+              activeTabRef.current === "radar" &&
+              autoSwitchedPostgameMatchIdRef.current !== ev.match.id
+            ) {
+              autoSwitchedPostgameMatchIdRef.current = ev.match.id;
+              setTab("postgame");
+            }
           }
           void apiRequest<{ matches: MatchSummaryItem[] }>("GET", "/api/v1/radar/matches?limit=25").then((r) => {
             if (r.ok) setMatchHistory(r.body.matches || []);
@@ -333,16 +356,38 @@ export const App: React.FC = () => {
 
     (async () => {
       const evCleanup = await listenWowsEvents(
-        (arena) => void latestIngestRef.current(arena, false, false),
-        (_replayPath) => {
+        (arena) => {
+          // New live match detected: automatically switch back to Live Radar main page
+          autoSwitchedPostgameMatchIdRef.current = null;
+          setTab("radar");
+          void latestIngestRef.current(arena, false, false);
+        },
+        (_source) => {
+          const cur = activeMatchRef.current;
+          if (!cur) return;
+          if (cur.status === "completed" || cur.status === "partial" || cur.status === "unsupported_mode") {
+            return;
+          }
+          const nowMs = Date.now();
+          if (
+            lastFinalizeRef.current &&
+            lastFinalizeRef.current.matchId === cur.id &&
+            nowMs - lastFinalizeRef.current.at < 20_000
+          ) {
+            return;
+          }
+          lastFinalizeRef.current = { matchId: cur.id, at: nowMs };
           const curLang = latestLangRef.current;
-          pushLog(curLang === "zh" ? "检测到新 Replay 文件生成，触发战后检查..." : "New .wowsreplay detected; checking post-game...");
-          setActiveMatch((cur) => {
-            if (cur) {
-              void apiRequest("POST", `/api/v1/radar/matches/${cur.id}/finalize`);
-            }
-            return cur;
-          });
+          pushLog(
+            curLang === "zh"
+              ? "检测到对局结束，已切换至战后总结并检查战后数据..."
+              : "Battle ended; switched to Post-Game and checking stats..."
+          );
+          if (autoSwitchedPostgameMatchIdRef.current !== cur.id) {
+            autoSwitchedPostgameMatchIdRef.current = cur.id;
+            setTab("postgame");
+          }
+          void apiRequest("POST", `/api/v1/radar/matches/${cur.id}/finalize`);
         }
       );
       if (cancelled) {
@@ -595,6 +640,7 @@ export const App: React.FC = () => {
             })}
           </nav>
           <div className="p-3 border-t border-[var(--border-color)] space-y-2.5">
+            <SidebarUpdateControl lang={lang} updater={updater} onOpenSettings={() => setTab("settings")} />
             <div className="flex items-center justify-between gap-2">
               <ThemeDots lang={lang} />
               <ModeToggle lang={lang} compact />

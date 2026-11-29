@@ -1,6 +1,7 @@
-use chrono::{NaiveDateTime, Utc};
+use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -438,9 +439,12 @@ pub fn parse_arena_json_bytes(bytes: &[u8], source_file: &str) -> Result<ParsedA
             relation: v.relation,
         })
         .collect::<Vec<_>>();
+    // WoWS writes `dateTime` in the player's local OS timezone (DD.MM.YYYY HH:MM:SS), NOT UTC.
     let started_at = NaiveDateTime::parse_from_str(raw.date_time.trim(), "%d.%m.%Y %H:%M:%S")
-        .map(|dt| dt.and_utc().timestamp())
-        .unwrap_or_else(|_| Utc::now().timestamp());
+        .ok()
+        .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| Utc::now().timestamp());
 
     Ok(ParsedArenaInfo {
         map_name: raw.map_name,
@@ -456,6 +460,23 @@ pub fn parse_arena_json_bytes(bytes: &[u8], source_file: &str) -> Result<ParsedA
         vehicles,
         source_file: source_file.to_string(),
     })
+}
+
+/// Returns true only when a `.wowsreplay` file's 12-byte header has `block_count >= 2`,
+/// indicating WoWS has flushed the end-of-battle results metadata block (not mid-match streaming writes).
+pub fn replay_has_postbattle_block(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    if header[0..4] != REPLAY_MAGIC {
+        return false;
+    }
+    let block_count = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    block_count >= 2
 }
 
 /// Read ONLY the 12-byte header + bounded metadata JSON block from a `.wowsreplay` file
@@ -616,21 +637,32 @@ impl ReplayWatcherState {
         let watch_mode = RecursiveMode::Recursive;
 
         let app_clone = app.clone();
-        let last_sig: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let last_sig_cb = Arc::clone(&last_sig);
+        let active_sig: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let active_sig_cb = Arc::clone(&active_sig);
+        let notified_replays: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        let notified_replays_cb = Arc::clone(&notified_replays);
 
         let mut watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
                 let Ok(event) = res else { return };
-                match event.kind {
-                    EventKind::Create(_) | EventKind::Modify(_) => {}
-                    _ => return,
+                let is_remove = matches!(event.kind, EventKind::Remove(_));
+                let is_write = matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_));
+                if !is_remove && !is_write {
+                    return;
                 }
                 for path in event.paths {
                     let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                         continue;
                     };
                     if fname.eq_ignore_ascii_case("tempArenaInfo.json") {
+                        if is_remove {
+                            // WoWS deletes tempArenaInfo.json when leaving the battle / returning to port.
+                            let had_active = active_sig_cb.lock().unwrap().take().is_some();
+                            if had_active {
+                                let _ = app_clone.emit("wows://battle-ended", "temp_arena_removed");
+                            }
+                            continue;
+                        }
                         if let Ok(parsed) = read_arena_file_with_retry(&path) {
                             let mut roster = parsed
                                 .vehicles
@@ -645,17 +677,27 @@ impl ReplayWatcherState {
                                 parsed.started_at,
                                 roster.join("|")
                             );
-                            let mut guard = last_sig_cb.lock().unwrap();
-                            if *guard != sig {
-                                *guard = sig;
+                            let mut guard = active_sig_cb.lock().unwrap();
+                            if guard.as_deref() != Some(sig.as_str()) {
+                                *guard = Some(sig);
                                 let _ = app_clone.emit("wows://arena-detected", &parsed);
                             }
                         }
-                    } else if fname.to_ascii_lowercase().ends_with(".wowsreplay") {
-                        let _ = app_clone.emit(
-                            "wows://replay-created",
-                            path.to_string_lossy().to_string(),
-                        );
+                    } else if is_write && fname.to_ascii_lowercase().ends_with(".wowsreplay") {
+                        // WoWS streams packets continuously during a match (block_count == 1).
+                        // Emit at most once per replay file, only after WoWS writes the final post-battle block (block_count >= 2).
+                        if replay_has_postbattle_block(&path) {
+                            let mut seen = notified_replays_cb.lock().unwrap();
+                            if seen.len() > 256 {
+                                seen.clear();
+                            }
+                            if seen.insert(path.clone()) {
+                                let _ = app_clone.emit(
+                                    "wows://replay-created",
+                                    path.to_string_lossy().to_string(),
+                                );
+                            }
+                        }
                     }
                 }
             },
@@ -768,5 +810,27 @@ mod tests {
             assert!(!unc.valid, "expected invalid for {raw}");
             assert_eq!(unc.error.as_deref(), Some("unc_not_allowed"));
         }
+    }
+
+    #[test]
+    fn detects_postbattle_replay_block_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_progress = dir.path().join("live.wowsreplay");
+        let mut raw_live = Vec::new();
+        raw_live.extend_from_slice(&REPLAY_MAGIC);
+        raw_live.extend_from_slice(&1u32.to_le_bytes()); // block_count=1 while match is still running
+        raw_live.extend_from_slice(&2u32.to_le_bytes());
+        raw_live.extend_from_slice(b"{}");
+        fs::write(&in_progress, raw_live).unwrap();
+        assert!(!replay_has_postbattle_block(&in_progress));
+
+        let finished = dir.path().join("done.wowsreplay");
+        let mut raw_done = Vec::new();
+        raw_done.extend_from_slice(&REPLAY_MAGIC);
+        raw_done.extend_from_slice(&2u32.to_le_bytes()); // block_count=2 once post-battle summary block is written
+        raw_done.extend_from_slice(&2u32.to_le_bytes());
+        raw_done.extend_from_slice(b"{}");
+        fs::write(&finished, raw_done).unwrap();
+        assert!(replay_has_postbattle_block(&finished));
     }
 }

@@ -17,6 +17,7 @@ import {
 import { ModeToggle, ThemePicker } from "./ThemeSwitcher";
 import { WowsPathNotice } from "./WowsPathNotice";
 import { UpdateProgressBar } from "./UpdateBanner";
+import { MarkdownNotes } from "./MarkdownNotes";
 import { formatBytes, updateProgressPct, type AppUpdaterState } from "../lib/updater";
 import {
   apiRequest,
@@ -241,15 +242,20 @@ export const SettingsView: React.FC<Props> = ({
               )}
               <div className="px-3.5 py-3">
                 <div className="section-label mb-1.5">{zh ? "更新说明" : "Release Notes"}</div>
-                <pre className="whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-[var(--text-secondary)] max-h-48 overflow-y-auto">
-                  {upd.update.body.trim() || (zh ? "（无更新说明）" : "(No release notes provided)")}
-                </pre>
+                <div className="max-h-56 overflow-y-auto pr-1">
+                  <MarkdownNotes
+                    content={upd.update.body}
+                    emptyLabel={zh ? "（无更新说明）" : "(No release notes provided)"}
+                  />
+                </div>
               </div>
             </div>
           )}
           {!upd.update && upd.phase !== "error" && upd.phase !== "up_to_date" && (
             <p className="text-[var(--text-muted)]">
-              {zh ? "启动时会在后台静默检查更新。" : "Updates are checked silently in the background at startup."}
+              {zh
+                ? "启动时及每 30 分钟会自动在后台静默检查更新。"
+                : "Updates are checked silently at startup and every 30 minutes."}
             </p>
           )}
         </section>
