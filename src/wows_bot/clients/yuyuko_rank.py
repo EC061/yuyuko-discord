@@ -19,10 +19,24 @@ class YuyukoRankClient:
     def __init__(self, base_url: str, enabled: bool = True, timeout: float = 12.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.enabled = enabled
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = httpx.AsyncClient(
+            timeout=timeout,
+            headers={"User-Agent": "wows-stats-police/1.0"},
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    @staticmethod
+    def _num(val: Any, default: float = 0.0) -> float:
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, str):
+            try:
+                return float(val)
+            except ValueError:
+                return default
+        return default
 
     async def fetch_ship_rank(
         self,
@@ -46,23 +60,64 @@ class YuyukoRankClient:
                 return None
             parsed: list[dict[str, Any]] = []
             for item in items[:limit]:
-                user_info = item.get("userInfo") or {}
-                clan_info = user_info.get("clanInfo") or {}
-                battle_info = item.get("battleInfo") or {}
-                avg_info = battle_info.get("avgInfo") or {}
-                pr_info = item.get("prInfo") or {}
-                b_count = (battle_info.get("battleInfo") or {}).get("battle") or item.get("battles") or 0
+                if not isinstance(item, dict):
+                    continue
+                user_info = item.get("userInfo") if isinstance(item.get("userInfo"), dict) else {}
+                clan_info = user_info.get("clanInfo") if isinstance(user_info.get("clanInfo"), dict) else {}
+                # Yuyuko v3 returns flat metrics (battle, wins, damage, frags, xp) and pr={"value": ...};
+                # keep legacy nested battleInfo/prInfo fallbacks for backwards compatibility.
+                battle_info = item.get("battleInfo") if isinstance(item.get("battleInfo"), dict) else {}
+                avg_info = battle_info.get("avgInfo") if isinstance(battle_info.get("avgInfo"), dict) else {}
+                nested_battle = (
+                    battle_info.get("battleInfo")
+                    if isinstance(battle_info.get("battleInfo"), dict)
+                    else {}
+                )
+                pr_raw = item.get("pr")
+                pr_info = item.get("prInfo") if isinstance(item.get("prInfo"), dict) else {}
+                if isinstance(pr_raw, dict):
+                    pr_val = self._num(pr_raw.get("value"), 0.0)
+                elif pr_raw is not None:
+                    pr_val = self._num(pr_raw, 0.0)
+                else:
+                    pr_val = self._num(pr_info.get("value"), 0.0)
+
+                b_count = (
+                    item.get("battle")
+                    if item.get("battle") is not None
+                    else nested_battle.get("battle") or item.get("battles") or 0
+                )
+                wins_raw = (
+                    item.get("wins")
+                    if item.get("wins") is not None
+                    else avg_info.get("win") or item.get("winRate") or 0.0
+                )
+                dmg_raw = (
+                    item.get("damage")
+                    if item.get("damage") is not None
+                    else avg_info.get("damage") or item.get("avgDamage") or 0.0
+                )
+                frags_raw = (
+                    item.get("frags")
+                    if item.get("frags") is not None
+                    else avg_info.get("frags") or item.get("avgFrags") or 0.0
+                )
+                xp_raw = (
+                    item.get("xp")
+                    if item.get("xp") is not None
+                    else avg_info.get("xp") or item.get("avgXp") or 0.0
+                )
                 parsed.append(
                     {
-                        "account_id": int(user_info.get("accountId") or 0),
+                        "account_id": int(self._num(user_info.get("accountId") or item.get("accountId"), 0)),
                         "nickname": str(user_info.get("userName") or item.get("userName") or "Unknown"),
                         "clan_tag": str(clan_info.get("tag") or ""),
-                        "battles": int(b_count),
-                        "win_rate": round(float(avg_info.get("win") or item.get("winRate") or 0.0), 2),
-                        "avg_damage": round(float(avg_info.get("damage") or item.get("avgDamage") or 0.0), 1),
-                        "avg_frags": round(float(avg_info.get("frags") or item.get("avgFrags") or 0.0), 2),
-                        "avg_xp": round(float(avg_info.get("xp") or item.get("avgXp") or 0.0), 1),
-                        "pr": int(pr_info.get("value") or item.get("pr") or 0),
+                        "battles": int(self._num(b_count, 0)),
+                        "win_rate": round(self._num(wins_raw, 0.0), 2),
+                        "avg_damage": round(self._num(dmg_raw, 0.0), 1),
+                        "avg_frags": round(self._num(frags_raw, 0.0), 2),
+                        "avg_xp": round(self._num(xp_raw, 0.0), 1),
+                        "pr": int(round(pr_val)),
                     }
                 )
             return parsed
