@@ -36,8 +36,8 @@ concurrency:
 
 jobs:
   build-pr:
-    name: Windows x64 Dev / PR Unsigned Check
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
+    name: Windows x64 PR Unsigned Check
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
     runs-on: windows-latest
     permissions:
       contents: read
@@ -59,12 +59,16 @@ jobs:
         with:
           workspaces: "desktop/src-tauri -> target"
 
-      - name: Configure unsigned PR build
+      - name: Configure side-by-side unsigned Dev/PR build
         shell: pwsh
         run: |
           $tauriConfPath = "desktop/src-tauri/tauri.conf.json"
           $tconf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+          $tconf.productName = "WoWS Stats Police Dev"
+          $tconf.identifier = "com.ec061.wowsstatspolice.dev"
+          $tconf.app.windows[0].title = "水表警察 Dev · WoWS Stats Police (Dev)"
           $tconf.bundle.createUpdaterArtifacts = $false
+          $tconf.plugins.updater.endpoints = @()
           $tconf | ConvertTo-Json -Depth 10 | Set-Content $tauriConfPath -Encoding UTF8
 
       - name: Install frontend dependencies & run tests
@@ -76,24 +80,166 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: desktop/src-tauri
+        env:
+          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         run: cargo test
 
-      - name: Build Tauri NSIS installer (unsigned verification)
+      - name: Build Tauri NSIS installer (unsigned side-by-side Dev verification)
         working-directory: desktop
         env:
           WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         run: npx tauri build --bundles nsis
 
       - name: Upload Unsigned NSIS Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wows-stats-police-windows-pr-${{ github.run_number }}
+          name: wows-stats-police-dev-pr-${{ github.run_number }}
+          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          retention-days: 7
+
+  release-dev:
+    name: Windows x64 Dev Side-by-Side Pre-Release
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.publish_release != false)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "desktop/package-lock.json"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+
+      - name: Configure side-by-side Dev identity & prerelease version
+        id: ver
+        shell: pwsh
+        env:
+          UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY || secrets.TAURI_UPDATER_PUBKEY }}
+          SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_PRIVATE_KEY)) {
+            Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is required."
+            exit 1
+          }
+          if ([string]::IsNullOrWhiteSpace($env:UPDATER_PUBKEY)) {
+            Write-Error "TAURI_UPDATER_PUBKEY variable/secret is required."
+            exit 1
+          }
+
+          $pkgPath = "desktop/package.json"
+          $tauriConfPath = "desktop/src-tauri/tauri.conf.json"
+          $cargoPath = "desktop/src-tauri/Cargo.toml"
+
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $baseVer = [string]$pkg.version
+          $latestTag = git tag --list "v*" --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1
+          if ($latestTag -and $latestTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
+            $tagVer = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+            if ([version]$tagVer -ge [version]$baseVer) {
+              $baseVer = $tagVer
+            }
+          }
+          $parts = $baseVer.Split('.')
+          $nextPatch = [int]$parts[2] + 1
+          $devVer = "$($parts[0]).$($parts[1]).$nextPatch-dev.$($env:GITHUB_RUN_NUMBER)"
+
+          Write-Host "Resolved side-by-side Dev version: $devVer"
+          "version=$devVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          $pkg.version = $devVer
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding UTF8
+
+          $tconf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+          $tconf.productName = "WoWS Stats Police Dev"
+          $tconf.identifier = "com.ec061.wowsstatspolice.dev"
+          $tconf.version = $devVer
+          $tconf.app.windows[0].title = "水表警察 Dev · WoWS Stats Police (Dev)"
+          $tconf.bundle.createUpdaterArtifacts = $true
+          $tconf.plugins.updater.pubkey = $env:UPDATER_PUBKEY
+          $tconf.plugins.updater.endpoints = @("https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/desktop-dev/latest.json")
+          $tconf | ConvertTo-Json -Depth 10 | Set-Content $tauriConfPath -Encoding UTF8
+
+          $cargoRaw = Get-Content $cargoPath -Raw
+          $cargoUpdated = $cargoRaw -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$devVer`""
+          Set-Content $cargoPath $cargoUpdated -Encoding UTF8
+
+      - name: Install frontend dependencies & run tests
+        working-directory: desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        env:
+          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
+        run: cargo test
+
+      - name: Clean stale assets on rolling desktop-dev pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $assetsJson = gh release view desktop-dev --repo ${{ github.repository }} --json assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and $assetsJson) {
+            $ErrorActionPreference = 'Stop'
+            $assets = ($assetsJson | ConvertFrom-Json).assets
+            foreach ($a in $assets) {
+              gh release delete-asset desktop-dev $a.name --repo ${{ github.repository }} -y
+            }
+            gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/desktop-dev" -f "sha=${{ github.sha }}" -F force=true | Out-Null
+          } else {
+            Write-Host "No existing desktop-dev pre-release yet; will create fresh."
+          }
+          exit 0
+
+      - name: Build & Publish Side-by-Side Dev Pre-Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
+        with:
+          projectPath: desktop
+          tagName: desktop-dev
+          releaseName: "WoWS Stats Police Dev (Side-by-Side Test Build)"
+          releaseBody: |
+            ## 水表警察 Dev · Side-by-Side Pre-Release (`${{ steps.ver.outputs.version }}`)
+
+            > **Testing Channel (`dev` branch):** Installs separately from the stable **WoWS Stats Police** app (`%LOCALAPPDATA%\WoWS Stats Police Dev`, separate WebView2 profile, separate DPAPI credential vault, separate `dev` auto-updater channel).
+            > Does **not** affect production `vX.Y.Z` releases or stable users.
+
+            - Commit: `${{ github.sha }}`
+          releaseDraft: false
+          prerelease: true
+          args: --bundles nsis
+
+      - name: Upload Dev NSIS Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wows-stats-police-dev-${{ steps.ver.outputs.version }}
           path: desktop/src-tauri/target/release/bundle/nsis/*.exe
           retention-days: 7
 
   release-windows:
     name: Windows x64 Signed Release & Auto-Updater
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release != false)
     runs-on: windows-latest
     permissions:
       contents: write

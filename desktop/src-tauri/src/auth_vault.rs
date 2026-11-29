@@ -10,7 +10,11 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use url::Url;
 
-const KEYRING_SERVICE: &str = "com.ec061.wowsstatspolice";
+/// OS Credential Manager / DPAPI service name (overridden via WOWS_KEYRING_SERVICE for side-by-side Dev installs).
+const KEYRING_SERVICE: &str = match option_env!("WOWS_KEYRING_SERVICE") {
+    Some(v) => v,
+    None => "com.ec061.wowsstatspolice",
+};
 const KEYRING_REFRESH_USER: &str = "refresh_token";
 const KEYRING_SERVER_USER: &str = "server_url";
 

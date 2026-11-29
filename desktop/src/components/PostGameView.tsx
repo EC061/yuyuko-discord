@@ -313,7 +313,7 @@ export const PostGameView: React.FC<Props> = ({
       </div>
 
       {/* Main Post-Game Dashboard */}
-      <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3.5">
+      <div className="chrome-safe-t flex-1 min-w-0 overflow-y-auto p-4 space-y-3.5">
         {!match ? (
           <div className="empty-state h-full">
             <div className="empty-state-icon">
