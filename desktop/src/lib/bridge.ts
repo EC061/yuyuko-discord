@@ -221,7 +221,7 @@ export async function getAppVersion(): Promise<string> {
     const { getVersion } = await import("@tauri-apps/api/app");
     return getVersion();
   }
-  return "0.0.1-dev";
+  return "0.0.3-dev";
 }
 
 export interface AvailableUpdateInfo {

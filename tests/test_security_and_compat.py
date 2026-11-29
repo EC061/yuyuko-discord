@@ -128,15 +128,27 @@ async def test_poller_retries_when_wg_ships_stats_lags(repo: Repository, tmp_pat
                 json={"status": "ok", "data": {"1001": [{"ship_id": 4276041424, "pvp_solo": {"battles": 10, "wins": 5, "damage_dealt": 1000000, "frags": 10, "xp": 18000}}]}},
             )
         )
-        # Seed baseline at now - 300
-        await poller.process_player_diff("na", 1001, nickname="Edward", last_battle_time=now - 300)
-        # Fresh last_battle_time (now - 10s) arrives before ships/stats increments -> must raise ShipsStatsLagError
+        # Seed baseline at now - 1800
+        await poller.process_player_diff("na", 1001, nickname="Edward", last_battle_time=now - 1800)
+        # Fresh last_battle_time (now - 10s, direct call without first_seen_at) -> must raise ShipsStatsLagError
         with pytest.raises(ShipsStatsLagError):
             await poller.process_player_diff("na", 1001, nickname="Edward", last_battle_time=now - 10)
+        # Realistic 15-minute battle (last_battle_time=now-900 is battle START time, first_seen_at=now-5) -> MUST retry!
+        with pytest.raises(ShipsStatsLagError):
+            await poller.process_player_diff(
+                "na", 1001, nickname="Edward", last_battle_time=now - 900, first_seen_at=now - 5
+            )
         # Watermark must NOT have advanced!
         tracked = repo.get_tracked_account("na", 1001)
         assert tracked is not None
-        assert tracked.last_battle_time == now - 300
+        assert tracked.last_battle_time == now - 1800
+        # After retry window expires (first_seen_at=now-60), untracked mode cleanly advances watermark
+        await poller.process_player_diff(
+            "na", 1001, nickname="Edward", last_battle_time=now - 900, first_seen_at=now - 60
+        )
+        tracked_after = repo.get_tracked_account("na", 1001)
+        assert tracked_after is not None
+        assert tracked_after.last_battle_time == now - 900
 
     await wg.aclose()
     await pr_client.aclose()

@@ -130,8 +130,13 @@ async def trigger_postgame(
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    existing = container.accounts.get_live_match_for_owner(match_id, account.id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="match_not_found")
     if not container.auth.rate_limiter.allow(
         f"finalize:{account.id}:{match_id}", limit=1, window_seconds=15.0
+    ) or not container.auth.rate_limiter.allow(
+        f"finalize_owner:{account.id}", limit=6, window_seconds=60.0
     ):
         raise HTTPException(status_code=429, detail="finalize_cooldown_active")
     lang = container.repo.resolve_language(
