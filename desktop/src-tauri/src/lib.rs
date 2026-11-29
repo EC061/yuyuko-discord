@@ -64,9 +64,13 @@ fn detect_wows_path() -> WowsPathStatus {
 }
 
 #[tauri::command]
-fn validate_wows_path(path: String) -> Result<WowsPathStatus, String> {
-    reject_unc_or_device_path(&path)?;
-    Ok(inspect_wows_dir(&PathBuf::from(path), "manual"))
+fn validate_wows_path(path: String) -> WowsPathStatus {
+    inspect_wows_dir(&PathBuf::from(path), "manual")
+}
+
+#[tauri::command]
+fn stop_wows_watcher(watcher: State<'_, ReplayWatcherState>) {
+    watcher.stop_watching();
 }
 
 #[tauri::command]
@@ -120,6 +124,7 @@ pub fn run() {
             detect_wows_path,
             validate_wows_path,
             start_wows_watcher,
+            stop_wows_watcher,
             read_current_arena,
             parse_replay_file,
         ])

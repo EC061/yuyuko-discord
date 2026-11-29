@@ -485,3 +485,155 @@ def test_personal_follows_and_cursor_battle_feed_and_ws_ticket(tmp_path: Path) -
             assert ws.receive_json()["type"] == "pong"
     finally:
         dbm.close()
+
+
+def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path, registration_mode="open", with_smtp=False)
+    try:
+        # 0. /api/v1/meta uses dynamic backend version + api_version=1
+        meta = client.get("/api/v1/meta").json()
+        assert meta["api_version"] == 1
+        assert meta["version"] != "0.4.0"
+
+        # Seed two admins (777000111 and 777000222)
+        container.settings.admin_user_ids = "777000111,777000222"
+        admin1 = container.accounts.upsert_discord_account(
+            discord_user_id="777000111",
+            discord_username="admin1",
+            display_name="AdminOne",
+            avatar_url="",
+            is_approved=True,
+            is_admin=True,
+        )
+        admin2 = container.accounts.upsert_discord_account(
+            discord_user_id="777000222",
+            discord_username="admin2",
+            display_name="AdminTwo",
+            avatar_url="",
+            is_approved=True,
+            is_admin=True,
+        )
+        admin_headers = {"Authorization": f"Bearer {container.auth.issue_access_token(admin1)}"}
+
+        # Admin cannot ban/unapprove/delete self OR another effective admin
+        assert (
+            client.post(f"/api/v1/admin/accounts/{admin1.id}/active", headers=admin_headers, json={"active": False}).status_code
+            == 403
+        )
+        assert (
+            client.post(f"/api/v1/admin/accounts/{admin2.id}/active", headers=admin_headers, json={"active": False}).status_code
+            == 403
+        )
+        assert (
+            client.post(f"/api/v1/admin/accounts/{admin2.id}/approve", headers=admin_headers, json={"approved": False}).status_code
+            == 403
+        )
+        assert client.delete(f"/api/v1/admin/accounts/{admin2.id}", headers=admin_headers).status_code == 403
+
+        # Register normal user & sign in on two separate devices (Device A & Device B)
+        client.post(
+            "/api/v1/auth/register",
+            json={"email": "dual@example.com", "password": "DualDevicePassword123!", "display_name": "DualUser"},
+        )
+        dev_a = client.post(
+            "/api/v1/auth/login",
+            json={"email": "dual@example.com", "password": "DualDevicePassword123!", "device_name": "Desktop A"},
+        ).json()
+        dev_b = client.post(
+            "/api/v1/auth/login",
+            json={"email": "dual@example.com", "password": "DualDevicePassword123!", "device_name": "Laptop B"},
+        ).json()
+        user_id = dev_a["account"]["id"]
+
+        # Seed bindings, follows, and email token on user to test admin listing & explicit child cleanup
+        container.repo.bind_account(discord_user_id=f"app:{user_id}", realm="na", account_id=8801, nickname="AppBound")
+        container.accounts.add_follow(user_id, "na", 8802, "FollowedGuy")
+        container.accounts.create_email_action_token(user_id, "verify_email", ttl_seconds=1800)
+
+        # Rotate Device A's refresh token; verify old session_id still resolves its family!
+        listing = client.get("/api/v1/admin/accounts?search=DualUser&auth_type=email", headers=admin_headers).json()
+        assert listing["total"] == 1
+        assert listing["stats"]["active_sessions"] >= 2
+        row = listing["accounts"][0]
+        assert row["auth_methods"] == ["email"]
+        assert len(row["bindings"]) == 1 and row["bindings"][0]["nickname"] == "AppBound"
+        assert row["active_sessions_count"] == 2
+        sess_a = next(s for s in row["active_sessions"] if s["device_name"] == "Desktop A")
+        old_sid_a = sess_a["session_id"]
+
+        ref_a = client.post("/api/v1/auth/refresh", json={"refresh_token": dev_a["refresh_token"]}).json()
+        access_a_new = ref_a["access_token"]
+        access_b = dev_b["access_token"]
+
+        # Revoke ONLY Device A using its pre-rotation session_id
+        rev_res = client.delete(
+            f"/api/v1/admin/accounts/{user_id}/sessions/{old_sid_a}",
+            headers=admin_headers,
+        )
+        assert rev_res.status_code == 200
+        # Device A is immediately locked out (401), while Device B stays authenticated (200)!
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_a_new}"}).status_code == 401
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_b}"}).status_code == 200
+
+        # Also test future since_date rejected (400) on /stats/recent
+        assert (
+            client.get("/api/v1/stats/recent?since_date=2099-01-01", headers={"Authorization": f"Bearer {access_b}"}).status_code
+            == 400
+        )
+
+        # Create a Discord-linked user with real Discord bindings, then delete account:
+        # verify ALL child rows are deleted while real Discord user_bindings survive!
+        disc_uid = "555666777"
+        container.repo.bind_account(discord_user_id=disc_uid, realm="eu", account_id=4401, nickname="KeepDiscordBotData")
+        disc_user = container.accounts.upsert_discord_account(
+            discord_user_id=disc_uid,
+            discord_username="disc_member",
+            display_name="DiscMember",
+            avatar_url="",
+            is_approved=True,
+            is_admin=False,
+        )
+        container.accounts.add_follow(disc_user.id, "eu", 4402, "FollowEU")
+        container.accounts.create_session(disc_user.id, device_name="PC")
+
+        del_res = client.delete(f"/api/v1/admin/accounts/{disc_user.id}", headers=admin_headers)
+        assert del_res.status_code == 200
+        assert container.accounts.get_account_by_id(disc_user.id) is None
+        assert dbm.db.query("SELECT COUNT(*) AS c FROM app_sessions WHERE account_id = ?", [disc_user.id])[0]["c"] == 0
+        assert dbm.db.query("SELECT COUNT(*) AS c FROM app_follows WHERE app_account_id = ?", [disc_user.id])[0]["c"] == 0
+        # Real Discord bot binding MUST still exist!
+        kept = container.repo.get_default_binding(disc_uid)
+        assert kept is not None and kept.nickname == "KeepDiscordBotData"
+
+        # Delete synthetic app:<user_id> user -> synthetic bindings cleaned too!
+        assert client.delete(f"/api/v1/admin/accounts/{user_id}", headers=admin_headers).status_code == 200
+        assert container.repo.list_bindings(f"app:{user_id}") == []
+        assert dbm.db.query("SELECT COUNT(*) AS c FROM email_action_tokens WHERE account_id = ?", [user_id])[0]["c"] == 0
+
+        # Invite lifecycle: never-expiring (ttl_hours=None), idempotent revoke, delete, and audit prefix check
+        inv_res = client.post(
+            "/api/v1/admin/invites",
+            headers=admin_headers,
+            json={"max_uses": 10, "ttl_hours": None},
+        )
+        assert inv_res.status_code == 200
+        inv = inv_res.json()["invite"]
+        assert inv["expires_at"] is None
+        assert inv["status"] == "active"
+        code = inv["code"]
+
+        assert client.post(f"/api/v1/admin/invites/{code}/revoke", headers=admin_headers).json()["invite"]["status"] == "revoked"
+        assert client.post(f"/api/v1/admin/invites/{code}/revoke", headers=admin_headers).status_code == 200
+        assert client.delete(f"/api/v1/admin/invites/{code}", headers=admin_headers).status_code == 200
+        assert client.delete(f"/api/v1/admin/invites/{code}", headers=admin_headers).status_code == 404
+
+        audit = client.get("/api/v1/admin/audit?limit=50", headers=admin_headers).json()["logs"]
+        actions = [entry["action"] for entry in audit]
+        assert "admin_delete_account" in actions
+        assert "admin_create_invite" in actions
+        assert "admin_revoke_invite" in actions
+        assert "admin_delete_invite" in actions
+        # Ensure raw invite code is NEVER stored in audit details
+        assert all(code not in str(entry["detail"]) for entry in audit)
+    finally:
+        dbm.close()

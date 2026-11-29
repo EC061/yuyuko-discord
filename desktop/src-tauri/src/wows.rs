@@ -26,6 +26,10 @@ pub struct WowsPathStatus {
     pub replays_enabled: Option<bool>,
     pub detected_realm: Option<String>,
     pub source: String,
+    pub error: Option<String>,
+    pub missing_items: Vec<String>,
+    pub suggested_path: Option<String>,
+    pub has_replays_dir: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,31 +112,144 @@ pub fn detect_realm(game_dir: &Path) -> Option<String> {
     None
 }
 
+fn has_numeric_bin_subdir(dir: &Path) -> bool {
+    let bin = dir.join("bin");
+    if !bin.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&bin) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_dir()
+            && e.file_name()
+                .to_str()
+                .map(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false)
+    })
+}
+
+fn has_wows_root_markers(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_exe = dir.join("WorldOfWarships.exe").is_file();
+    let has_game_info = dir.join("game_info.xml").is_file();
+    let has_versioned_bin = has_numeric_bin_subdir(dir);
+    has_exe || has_game_info || has_versioned_bin
+}
+
 /// Validate a candidate World of Warships installation directory.
 pub fn inspect_wows_dir(dir: &Path, source: &str) -> WowsPathStatus {
-    let has_exe = dir.join("WorldOfWarships.exe").exists()
-        || dir.join("bin").exists()
-        || dir.join("replays").exists()
-        || dir.join("preferences.xml").exists();
-    if !dir.exists() || !has_exe {
+    let raw_str = dir.to_string_lossy().to_string();
+    if reject_unc_or_device_path(&raw_str).is_err() {
         return WowsPathStatus {
-            path: None,
+            path: Some(raw_str),
             valid: false,
             replays_dir: None,
             replays_enabled: None,
             detected_realm: None,
             source: source.to_string(),
+            error: Some("unc_not_allowed".to_string()),
+            missing_items: vec![],
+            suggested_path: None,
+            has_replays_dir: false,
+        };
+    }
+
+    if !dir.exists() || !dir.is_dir() {
+        return WowsPathStatus {
+            path: Some(raw_str),
+            valid: false,
+            replays_dir: None,
+            replays_enabled: None,
+            detected_realm: None,
+            source: source.to_string(),
+            error: Some("not_a_directory".to_string()),
+            missing_items: vec!["WorldOfWarships.exe / bin/<build> / game_info.xml".to_string()],
+            suggested_path: None,
+            has_replays_dir: false,
+        };
+    }
+
+    if !has_wows_root_markers(dir) {
+        // Walk up to 2 parents in case user picked replays/, replays/<ver>/, or bin/<build>/
+        let mut suggested: Option<String> = None;
+        let mut cur = dir.parent();
+        for _ in 0..2 {
+            if let Some(p) = cur {
+                if has_wows_root_markers(p) {
+                    suggested = Some(p.to_string_lossy().to_string());
+                    break;
+                }
+                cur = p.parent();
+            }
+        }
+        let err_code = if suggested.is_some() {
+            "selected_subfolder"
+        } else {
+            "missing_wows_structure"
+        };
+        let mut missing = Vec::new();
+        if !dir.join("WorldOfWarships.exe").is_file() {
+            missing.push("WorldOfWarships.exe".to_string());
+        }
+        if !has_numeric_bin_subdir(dir) {
+            missing.push("bin/<build>/".to_string());
+        }
+        if !dir.join("game_info.xml").is_file() {
+            missing.push("game_info.xml".to_string());
+        }
+        if !dir.join("replays").is_dir() {
+            missing.push("replays/".to_string());
+        }
+        return WowsPathStatus {
+            path: Some(raw_str),
+            valid: false,
+            replays_dir: None,
+            replays_enabled: None,
+            detected_realm: None,
+            source: source.to_string(),
+            error: Some(err_code.to_string()),
+            missing_items: missing,
+            suggested_path: suggested,
+            has_replays_dir: false,
         };
     }
 
     let replays_dir = dir.join("replays");
+    if replays_dir.exists() && !replays_dir.is_dir() {
+        return WowsPathStatus {
+            path: Some(raw_str),
+            valid: false,
+            replays_dir: None,
+            replays_enabled: check_replays_enabled(dir),
+            detected_realm: detect_realm(dir),
+            source: source.to_string(),
+            error: Some("replays_path_is_file".to_string()),
+            missing_items: vec!["replays/ (directory)".to_string()],
+            suggested_path: None,
+            has_replays_dir: false,
+        };
+    }
+
+    let has_replays_dir = replays_dir.is_dir();
+    let missing_items = if has_replays_dir {
+        vec![]
+    } else {
+        vec!["replays/".to_string()]
+    };
     WowsPathStatus {
-        path: Some(dir.to_string_lossy().to_string()),
+        path: Some(raw_str),
         valid: true,
         replays_dir: Some(replays_dir.to_string_lossy().to_string()),
         replays_enabled: check_replays_enabled(dir),
         detected_realm: detect_realm(dir),
         source: source.to_string(),
+        error: None,
+        missing_items,
+        suggested_path: None,
+        has_replays_dir,
     }
 }
 
@@ -202,6 +319,7 @@ pub fn auto_detect_wows_dir() -> WowsPathStatus {
     // 3. Common Wargaming standalone paths
     for drive in ["C", "D", "E", "F"] {
         for folder in [
+            "World_of_Warships",
             "Games\\World_of_Warships",
             "Games\\World_of_Warships_NA",
             "Games\\World_of_Warships_EU",
@@ -225,6 +343,10 @@ pub fn auto_detect_wows_dir() -> WowsPathStatus {
         replays_enabled: None,
         detected_realm: None,
         source: "not_found".to_string(),
+        error: Some("not_found".to_string()),
+        missing_items: vec![],
+        suggested_path: None,
+        has_replays_dir: false,
     }
 }
 
@@ -388,15 +510,27 @@ impl Default for ReplayWatcherState {
 }
 
 impl ReplayWatcherState {
+    pub fn stop_watching(&self) {
+        *self.watcher.lock().unwrap() = None;
+        *self.watched_dir.lock().unwrap() = None;
+    }
+
     pub fn start_watching(&self, app: AppHandle, game_dir: PathBuf) -> Result<Option<ParsedArenaInfo>, String> {
         reject_unc_or_device_path(&game_dir.to_string_lossy())?;
-        if !inspect_wows_dir(&game_dir, "watcher").valid {
+        let inspected = inspect_wows_dir(&game_dir, "watcher");
+        if !inspected.valid {
             return Err("Selected folder is not a valid World of Warships installation directory".to_string());
         }
         let replays_dir = game_dir.join("replays");
+        let mut watch_target = replays_dir.clone();
+        let mut watch_mode = RecursiveMode::Recursive;
         if !replays_dir.exists() {
-            fs::create_dir_all(&replays_dir)
-                .map_err(|e| format!("Cannot access replays dir {}: {e}", replays_dir.display()))?;
+            if fs::create_dir_all(&replays_dir).is_err() {
+                // Non-writable install root (e.g. Program Files before first match):
+                // watch game root non-recursively (never recurse into bin/ or res_packages/).
+                watch_target = game_dir.clone();
+                watch_mode = RecursiveMode::NonRecursive;
+            }
         }
 
         let app_clone = app.clone();
@@ -448,11 +582,11 @@ impl ReplayWatcherState {
         .map_err(|e| format!("Failed to create filesystem watcher: {e}"))?;
 
         watcher
-            .watch(&replays_dir, RecursiveMode::Recursive)
-            .map_err(|e| format!("Failed to watch {}: {e}", replays_dir.display()))?;
+            .watch(&watch_target, watch_mode)
+            .map_err(|e| format!("Failed to watch {}: {e}", watch_target.display()))?;
 
         *self.watcher.lock().unwrap() = Some(watcher);
-        *self.watched_dir.lock().unwrap() = Some(replays_dir.clone());
+        *self.watched_dir.lock().unwrap() = Some(watch_target);
 
         // Also check for an existing tempArenaInfo.json at startup (in case user launched mid-match)
         if let Some(existing) = find_existing_arena_info(&replays_dir) {
@@ -510,5 +644,38 @@ mod tests {
         .unwrap();
         assert_eq!(check_replays_enabled(dir.path()), Some(false));
         assert_eq!(detect_realm(dir.path()).as_deref(), Some("na"));
+    }
+
+    #[test]
+    fn validates_wows_directory_structure_strictly() {
+        // 1. Random empty directory or generic bin/ without numeric build fails
+        let junk = tempfile::tempdir().unwrap();
+        fs::create_dir_all(junk.path().join("bin").join("not_numeric")).unwrap();
+        let bad = inspect_wows_dir(junk.path(), "manual");
+        assert!(!bad.valid);
+        assert_eq!(bad.error.as_deref(), Some("missing_wows_structure"));
+        assert_eq!(bad.path.as_deref(), Some(junk.path().to_string_lossy().as_ref()));
+        assert!(!bad.missing_items.is_empty());
+
+        // 2. Valid WoWS root with numeric bin/<build> (Steam/WGC layout) without replays/ yet
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("bin").join("8543210")).unwrap();
+        let ok_no_replays = inspect_wows_dir(root.path(), "manual");
+        assert!(ok_no_replays.valid);
+        assert!(!ok_no_replays.has_replays_dir);
+        assert!(find_existing_arena_info(&root.path().join("replays")).is_none());
+
+        // 3. Picking replays/ or replays/13.10.0/ detects subfolder and suggests parent root
+        let nested = root.path().join("replays").join("13.10.0");
+        fs::create_dir_all(&nested).unwrap();
+        let sub = inspect_wows_dir(&nested, "manual");
+        assert!(!sub.valid);
+        assert_eq!(sub.error.as_deref(), Some("selected_subfolder"));
+        assert_eq!(sub.suggested_path.as_deref(), Some(root.path().to_string_lossy().as_ref()));
+
+        // 4. UNC path returns structured error
+        let unc = inspect_wows_dir(Path::new(r"\\server\share\wows"), "manual");
+        assert!(!unc.valid);
+        assert_eq!(unc.error.as_deref(), Some("unc_not_allowed"));
     }
 }

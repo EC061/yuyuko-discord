@@ -11,6 +11,7 @@ import {
   Dices,
   Settings,
   Shield,
+  ShieldCheck,
   Wifi,
   WifiOff,
 } from "lucide-react";
@@ -19,6 +20,9 @@ import { LiveRadarView } from "./components/LiveRadarView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
 import { PostGameView } from "./components/PostGameView";
 import { SettingsView } from "./components/SettingsView";
+import { AdminView } from "./components/AdminView";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { TopDragStrip, WindowControls, useFramelessChrome } from "./components/WindowControls";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ModeToggle, ThemeDots } from "./components/ThemeSwitcher";
 import {
@@ -38,6 +42,7 @@ import {
   listenWowsEvents,
   logoutSession,
   parseReplayFile,
+  pickDirectoryDialog,
   pickReplayFileDialog,
   readCurrentArena,
   restoreSession,
@@ -57,7 +62,40 @@ import type {
   WowsPathStatus,
 } from "./types";
 
-type ActiveTab = "radar" | "postgame" | ParityTab | "settings";
+type ActiveTab = "radar" | "postgame" | ParityTab | "settings" | "admin";
+
+const GAME_DIR_STORAGE_KEY = "wows_custom_game_dir";
+
+function loadSavedGameDir(): string | null {
+  try {
+    const v = window.localStorage.getItem(GAME_DIR_STORAGE_KEY);
+    return v && v.trim() ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveGameDir(dir: string | null): void {
+  try {
+    if (dir) window.localStorage.setItem(GAME_DIR_STORAGE_KEY, dir);
+    else window.localStorage.removeItem(GAME_DIR_STORAGE_KEY);
+  } catch {
+    /* storage unavailable (private mode / blocked) — path just won't persist */
+  }
+}
+
+const EMPTY_PATH_STATUS: WowsPathStatus = {
+  path: null,
+  valid: false,
+  replays_dir: null,
+  replays_enabled: null,
+  detected_realm: null,
+  source: "init",
+  error: null,
+  missing_items: [],
+  suggested_path: null,
+  has_replays_dir: false,
+};
 
 function nowClock(): string {
   const d = new Date();
@@ -73,14 +111,13 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<ActiveTab>("radar");
   const [realm, setRealm] = useState<Realm>("na");
 
-  const [pathStatus, setPathStatus] = useState<WowsPathStatus>({
-    path: null,
-    valid: false,
-    replays_dir: null,
-    replays_enabled: null,
-    detected_realm: null,
-    source: "init",
-  });
+  const [pathStatus, setPathStatus] = useState<WowsPathStatus>(EMPTY_PATH_STATUS);
+  /** Last rejected folder pick; shown as a banner without disturbing a working `pathStatus`. */
+  const [pathNotice, setPathNotice] = useState<WowsPathStatus | null>(null);
+  /** True only once the native watcher actually started for the current valid path. */
+  const [watcherActive, setWatcherActive] = useState(false);
+  const [pathBusy, setPathBusy] = useState(false);
+  useFramelessChrome();
 
   const [activeMatch, setActiveMatch] = useState<LiveMatch | null>(null);
   const [matchHistory, setMatchHistory] = useState<MatchSummaryItem[]>([]);
@@ -139,10 +176,28 @@ export const App: React.FC = () => {
     let mounted = true;
     (async () => {
       try {
-        const detected = await detectWowsPath();
+        let resolved: WowsPathStatus | null = null;
+        const saved = loadSavedGameDir();
+        if (saved) {
+          try {
+            const v = await validateWowsPath(saved);
+            if (v.valid && v.path) resolved = v;
+            else saveGameDir(null);
+          } catch {
+            /* fall back to auto-detect */
+          }
+        }
+        if (!resolved) {
+          try {
+            resolved = await detectWowsPath();
+          } catch {
+            resolved = null;
+          }
+        }
         if (mounted) {
-          setPathStatus(detected);
-          if (detected.detected_realm) setRealm(detected.detected_realm);
+          const next = resolved ?? { ...EMPTY_PATH_STATUS, source: "none", error: "not_found" };
+          setPathStatus(next);
+          if (next.detected_realm) setRealm(next.detected_realm);
         }
         const restored = await restoreSession();
         if (restored?.account && mounted) {
@@ -210,6 +265,7 @@ export const App: React.FC = () => {
     if (!account?.is_approved) return;
 
     let cancelled = false;
+    setWatcherActive(false);
     let stopWs: (() => void) | null = null;
     let stopEvents: (() => void) | null = null;
 
@@ -274,6 +330,7 @@ export const App: React.FC = () => {
         try {
           const existing = await startWowsWatcher(pathStatus.path);
           if (cancelled) return;
+          setWatcherActive(true);
           pushLog(
             latestLangRef.current === "zh"
               ? `正在监听录像目录: ${pathStatus.replays_dir}`
@@ -283,6 +340,8 @@ export const App: React.FC = () => {
             await latestIngestRef.current(existing, false, false);
           }
         } catch (e: any) {
+          if (cancelled) return;
+          setWatcherActive(false);
           pushLog(`⚠️ Watcher: ${String(e)}`);
         }
       }
@@ -295,13 +354,46 @@ export const App: React.FC = () => {
     };
   }, [account?.is_approved, pathStatus.valid, pathStatus.path, pathStatus.replays_dir, pushLog]);
 
+  /** Validate a candidate folder; only a valid one replaces the active path. */
   async function handleSelectWowsPath(dir: string) {
-    const status = await validateWowsPath(dir);
-    setPathStatus(status);
-    if (status.detected_realm) setRealm(status.detected_realm);
-    if (status.valid && status.path) {
-      pushLog(lang === "zh" ? `已设置游戏路径: ${status.path}` : `WoWS path set: ${status.path}`);
+    const zhNow = lang === "zh";
+    setPathBusy(true);
+    try {
+      let status: WowsPathStatus;
+      try {
+        status = await validateWowsPath(dir);
+      } catch (e: any) {
+        status = { ...EMPTY_PATH_STATUS, path: dir, source: "user", error: String(e?.message ?? e) };
+      }
+      if (status.valid && status.path) {
+        setPathStatus(status);
+        setPathNotice(null);
+        saveGameDir(status.path);
+        if (status.detected_realm) setRealm(status.detected_realm);
+        pushLog(zhNow ? `已设置游戏路径: ${status.path}` : `WoWS path set: ${status.path}`);
+      } else {
+        setPathNotice({ ...status, path: status.path || dir });
+        const missing = (status.missing_items || []).join(", ");
+        pushLog(
+          zhNow
+            ? `❌ 游戏目录无效: ${dir}${missing ? `（缺少 ${missing}）` : ""}`
+            : `❌ Invalid WoWS folder: ${dir}${missing ? ` (missing ${missing})` : ""}`
+        );
+      }
+    } finally {
+      setPathBusy(false);
     }
+  }
+
+  async function handlePickWowsFolder() {
+    let dir: string | null = null;
+    try {
+      dir = await pickDirectoryDialog();
+    } catch (e: any) {
+      pushLog(`❌ ${String(e?.message ?? e)}`);
+      return;
+    }
+    if (dir) await handleSelectWowsPath(dir);
   }
 
   async function handleOpenReplay() {
@@ -350,12 +442,31 @@ export const App: React.FC = () => {
     await apiRequest("PUT", "/api/v1/preferences/language", { lang: nextLang });
   }
 
+  useEffect(() => {
+    if (tab === "admin" && account && !account.is_admin) setTab("radar");
+  }, [tab, account]);
+
+  // AdminView refreshes the account itself before calling this.
+  const handleAdminForbidden = useCallback(() => {
+    pushLog(lang === "zh" ? "⚠️ 管理员权限已失效，已返回实时雷达。" : "⚠️ Admin access revoked; returned to Live Radar.");
+    setTab("radar");
+  }, [lang, pushLog]);
+
+  const handleViewError = useCallback(
+    (error: Error) => {
+      pushLog(`💥 ${lang === "zh" ? "界面错误" : "UI error"} [${tab}]: ${error.message || String(error)}`);
+    },
+    [lang, pushLog, tab]
+  );
+
   if (booting) {
     return (
       <ThemeContext.Provider value={themeCtx}>
         <div className="h-screen flex flex-col">
           <div className="top-stripe shrink-0" />
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-muted)]">
+          <TopDragStrip />
+          <WindowControls lang={lang} />
+          <div data-tauri-drag-region className="flex-1 flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-muted)]">
             <div className="relative w-12 h-12 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] overflow-hidden">
               <div
                 className="absolute inset-0 radar-sweep"
@@ -374,6 +485,8 @@ export const App: React.FC = () => {
     return (
       <ThemeContext.Provider value={themeCtx}>
         <div className="h-screen flex flex-col overflow-hidden">
+          <TopDragStrip />
+          <WindowControls lang={lang} />
           <UpdateBanner lang={lang} updater={updater} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             <AuthScreen
@@ -401,37 +514,50 @@ export const App: React.FC = () => {
     { id: "roll", label: zh ? "随机抽船" : "Ship Roll", icon: <Dices className="w-4 h-4" /> },
     { id: "settings", label: zh ? "账号设置" : "Settings", icon: <Settings className="w-4 h-4" /> },
   ];
+  if (account.is_admin) {
+    navItems.push({ id: "admin", label: zh ? "管理后台" : "Admin", icon: <ShieldCheck className="w-4 h-4" /> });
+  }
+  const settingsIndex = navItems.findIndex((n) => n.id === "settings");
 
   return (
     <ThemeContext.Provider value={themeCtx}>
     <div className="h-screen flex flex-col overflow-hidden bg-[var(--bg-app)]">
       <div className="top-stripe shrink-0" />
+      <TopDragStrip />
+      <WindowControls lang={lang} />
       <UpdateBanner lang={lang} updater={updater} />
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Navigation Rail */}
         <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)] flex flex-col">
-          <div className="px-3.5 py-3.5 flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center shadow-sm shrink-0">
-              <Shield className="w-4.5 h-4.5" />
+          <div data-tauri-drag-region className="px-3.5 pt-4 pb-3.5 flex items-center gap-2.5 select-none">
+            <div
+              data-tauri-drag-region
+              className="w-8 h-8 rounded-xl bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center shadow-sm shrink-0"
+            >
+              <Shield className="w-4.5 h-4.5 pointer-events-none" />
             </div>
-            <div className="min-w-0">
-              <div className="text-[13px] font-extrabold tracking-tight truncate">水表警察</div>
-              <div className="text-[10px] text-[var(--text-muted)] truncate">WoWS Stats Police</div>
+            <div data-tauri-drag-region className="min-w-0">
+              <div data-tauri-drag-region className="text-[13.5px] font-bold tracking-tight truncate">
+                水表警察
+              </div>
+              <div data-tauri-drag-region className="text-[10.5px] font-medium text-[var(--text-muted)] truncate">
+                WoWS Stats Police
+              </div>
             </div>
           </div>
           <nav className="flex-1 px-2 pb-2 space-y-0.5 overflow-y-auto">
             {navItems.map((item, i) => {
               const active = tab === item.id;
-              const groupBreak = i === 2 || i === navItems.length - 1;
+              const groupBreak = i === 2 || i === settingsIndex;
               return (
                 <React.Fragment key={item.id}>
                   {groupBreak && <div className="my-2 mx-2 border-t border-[var(--border-color)]" />}
                   <button
                     onClick={() => setTab(item.id)}
                     aria-current={active ? "page" : undefined}
-                    className={`relative w-full px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2.5 cursor-pointer transition-colors ${
+                    className={`relative w-full px-3 py-2 rounded-lg text-[12.5px] font-medium flex items-center gap-2.5 cursor-pointer transition-colors ${
                       active
-                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                     }`}
                   >
@@ -480,11 +606,23 @@ export const App: React.FC = () => {
 
         {/* Active View Content */}
         <main className="flex-1 min-w-0 h-full overflow-hidden">
+          <ErrorBoundary
+            lang={lang}
+            resetKey={tab}
+            onError={handleViewError}
+            onNavigateHome={tab !== "radar" ? () => setTab("radar") : undefined}
+          >
           {tab === "radar" && (
             <LiveRadarView
               lang={lang}
               match={activeMatch}
               pathStatus={pathStatus}
+              pathNotice={pathNotice}
+              watcherActive={watcherActive}
+              pathBusy={pathBusy}
+              onPickWowsFolder={handlePickWowsFolder}
+              onSelectWowsPath={handleSelectWowsPath}
+              onDismissPathNotice={() => setPathNotice(null)}
               realm={realm}
               logs={logs}
               busy={radarBusy}
@@ -519,12 +657,27 @@ export const App: React.FC = () => {
               account={account}
               bindings={bindings}
               pathStatus={pathStatus}
+              pathNotice={pathNotice}
+              watcherActive={watcherActive}
+              pathBusy={pathBusy}
+              onPickWowsFolder={handlePickWowsFolder}
+              onDismissPathNotice={() => setPathNotice(null)}
               onChangeLang={handleChangeLang}
               onSelectWowsPath={handleSelectWowsPath}
               onRefreshAccount={loadAccountAndHistory}
               onLogout={handleLogout}
             />
           )}
+          {tab === "admin" && account.is_admin && (
+            <AdminView
+              lang={lang}
+              account={account}
+              onRefreshAccount={loadAccountAndHistory}
+              onForbidden={handleAdminForbidden}
+              onLog={pushLog}
+            />
+          )}
+          </ErrorBoundary>
         </main>
       </div>
     </div>

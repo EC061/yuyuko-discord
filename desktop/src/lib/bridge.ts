@@ -113,17 +113,64 @@ export async function detectWowsPath(): Promise<WowsPathStatus> {
     replays_enabled: null,
     detected_realm: null,
     source: "browser_dev",
+    error: "not_found",
+    missing_items: [],
+    suggested_path: null,
+    has_replays_dir: false,
   };
 }
 
 export async function validateWowsPath(path: string): Promise<WowsPathStatus> {
   if (isTauriRuntime()) return tauriInvoke<WowsPathStatus>("validate_wows_path", { path });
-  return detectWowsPath();
+  return {
+    path,
+    valid: false,
+    replays_dir: null,
+    replays_enabled: null,
+    detected_realm: null,
+    source: "browser_dev",
+    error: "missing_wows_structure",
+    missing_items: ["WorldOfWarships.exe", "bin/<build>/", "game_info.xml"],
+    suggested_path: null,
+    has_replays_dir: false,
+  };
 }
 
 export async function startWowsWatcher(gameDir: string): Promise<ParsedArenaInfo | null> {
   if (isTauriRuntime()) return tauriInvoke<ParsedArenaInfo | null>("start_wows_watcher", { gameDir });
   return null;
+}
+
+export async function stopWowsWatcher(): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("stop_wows_watcher");
+  }
+}
+
+export async function windowMinimize(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().minimize();
+}
+
+export async function windowToggleMaximize(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  const win = getCurrentWindow();
+  await win.toggleMaximize();
+  return win.isMaximized();
+}
+
+export async function windowIsMaximized(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow().isMaximized();
+}
+
+export async function windowClose(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().close();
 }
 
 export async function readCurrentArena(gameDir: string): Promise<ParsedArenaInfo | null> {
@@ -245,9 +292,14 @@ export async function connectEventWebSocket(
         // ignore malformed frame
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       onStateChange?.(false);
       if (pingTimer) window.clearInterval(pingTimer);
+      if (ev.code === 4401) {
+        closed = true;
+        onEvent({ type: "account.revoked", reason: ev.reason || "session_revoked" });
+        return;
+      }
       if (!closed) window.setTimeout(openSocket, 5000);
     };
     ws.onerror = () => {

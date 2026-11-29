@@ -4,10 +4,6 @@ import {
   Link2,
   Unlink,
   LogOut,
-  ShieldCheck,
-  Ticket,
-  Check,
-  Ban,
   Palette,
   Download,
   RefreshCw,
@@ -19,12 +15,12 @@ import {
   Sparkles,
 } from "lucide-react";
 import { ModeToggle, ThemePicker } from "./ThemeSwitcher";
+import { WowsPathNotice } from "./WowsPathNotice";
 import { UpdateProgressBar } from "./UpdateBanner";
 import { formatBytes, updateProgressPct, type AppUpdaterState } from "../lib/updater";
 import {
   apiRequest,
   getServerUrl,
-  pickDirectoryDialog,
   setServerUrl,
   startDiscordOAuth,
 } from "../lib/bridge";
@@ -36,6 +32,11 @@ interface Props {
   account: AppAccount;
   bindings: WowsBinding[];
   pathStatus: WowsPathStatus;
+  pathNotice: WowsPathStatus | null;
+  watcherActive: boolean;
+  pathBusy: boolean;
+  onPickWowsFolder: () => Promise<void>;
+  onDismissPathNotice: () => void;
   onChangeLang: (l: Lang) => Promise<void>;
   onSelectWowsPath: (dir: string) => Promise<void>;
   onRefreshAccount: () => Promise<void>;
@@ -48,6 +49,11 @@ export const SettingsView: React.FC<Props> = ({
   account,
   bindings,
   pathStatus,
+  pathNotice,
+  watcherActive,
+  pathBusy,
+  onPickWowsFolder,
+  onDismissPathNotice,
   onChangeLang,
   onSelectWowsPath,
   onRefreshAccount,
@@ -62,25 +68,9 @@ export const SettingsView: React.FC<Props> = ({
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  // Admin panel state
-  const [adminAccounts, setAdminAccounts] = useState<AppAccount[]>([]);
-  const [invites, setInvites] = useState<any[]>([]);
-
   useEffect(() => {
-    void getServerUrl().then(setServerInput);
-    if (account.is_admin) {
-      void loadAdminData();
-    }
-  }, [account.is_admin]);
-
-  async function loadAdminData() {
-    const [aRes, iRes] = await Promise.all([
-      apiRequest<any>("GET", "/api/v1/admin/accounts"),
-      apiRequest<any>("GET", "/api/v1/admin/invites"),
-    ]);
-    if (aRes.ok) setAdminAccounts(aRes.body.accounts || []);
-    if (iRes.ok) setInvites(iRes.body.invites || []);
-  }
+    void getServerUrl().then(setServerInput).catch(() => {});
+  }, []);
 
   async function handleBindWows() {
     setMsg(null);
@@ -133,41 +123,18 @@ export const SettingsView: React.FC<Props> = ({
     }
   }
 
-  async function handlePickGameDir() {
-    const dir = await pickDirectoryDialog();
-    if (dir) {
-      await onSelectWowsPath(dir);
-    }
-  }
-
-  async function handleCreateInvite() {
-    const res = await apiRequest("POST", "/api/v1/admin/invites", { max_uses: 5, ttl_hours: 168 });
-    if (res.ok) {
-      await loadAdminData();
-    }
-  }
-
-  async function handleApprove(accId: string, approved: boolean) {
-    await apiRequest("POST", `/api/v1/admin/accounts/${accId}/approve`, { approved });
-    await loadAdminData();
-  }
-
-  async function handleToggleActive(accId: string, active: boolean) {
-    await apiRequest("POST", `/api/v1/admin/accounts/${accId}/active`, { active });
-    await loadAdminData();
-  }
-
   const upd = updater;
   const updPct = updateProgressPct(upd.downloaded, upd.total);
 
   return (
     <div className="h-full overflow-y-auto">
       <div className="p-5 max-w-4xl mx-auto space-y-4 animate-in">
-        <div className="flex items-end justify-between">
+        <div data-tauri-drag-region className="flex items-end justify-between">
           <div>
-            <h1 className="text-lg font-extrabold tracking-tight">{zh ? "设置" : "Settings"}</h1>
+            <h1 className="text-[17px] font-bold tracking-tight">{zh ? "设置" : "Settings"}</h1>
             <p className="text-xs text-[var(--text-muted)]">
               {zh ? "账号、外观、游戏路径与软件更新" : "Account, appearance, game path & updates"}
+              {account.is_admin && (zh ? " · 管理功能已移至左侧「管理后台」" : " · Admin tools live under “Admin” in the sidebar")}
             </p>
           </div>
         </div>
@@ -391,14 +358,40 @@ export const SettingsView: React.FC<Props> = ({
         {/* Game Path & Server URL */}
         <section className="card p-5 space-y-4 text-xs">
           <SectionTitle icon={<SlidersHorizontal className="w-4 h-4" />} title={zh ? "游戏路径与连接" : "WoWS Path & Connection"} />
+          {pathNotice && (
+            <WowsPathNotice
+              lang={lang}
+              notice={pathNotice}
+              keptPath={pathStatus.valid ? pathStatus.path : null}
+              onUseSuggested={(p) => void onSelectWowsPath(p)}
+              onPickAgain={() => void onPickWowsFolder()}
+              onDismiss={onDismissPathNotice}
+            />
+          )}
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="font-semibold flex items-center gap-1.5">
                 <span
                   className="w-1.5 h-1.5 rounded-full"
-                  style={{ background: pathStatus.valid ? "var(--success)" : "var(--warning)" }}
+                  style={{
+                    background: pathStatus.valid && watcherActive ? "var(--success)" : "var(--warning)",
+                  }}
                 />
                 {zh ? "战舰世界安装目录" : "World of Warships Directory"}
+                <span className="font-normal text-[var(--text-muted)]">
+                  ·{" "}
+                  {pathStatus.valid
+                    ? watcherActive
+                      ? zh
+                        ? "监听中"
+                        : "Watching"
+                      : zh
+                        ? "监听未启动"
+                        : "Watcher idle"
+                    : zh
+                      ? "未设置"
+                      : "Not set"}
+                </span>
               </div>
               <div className="text-[var(--text-muted)] font-mono mt-0.5 truncate">
                 {pathStatus.path || (zh ? "未设置" : "Not configured")}
@@ -411,7 +404,7 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
               )}
             </div>
-            <button onClick={handlePickGameDir} className="btn shrink-0">
+            <button onClick={() => void onPickWowsFolder()} disabled={pathBusy} className="btn shrink-0">
               <FolderOpen className="w-3.5 h-3.5" />
               {zh ? "选择目录" : "Browse"}
             </button>
@@ -438,69 +431,6 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </section>
 
-        {/* Admin Panel (visible only to admins) */}
-        {account.is_admin && (
-          <section className="card p-5 space-y-4 text-xs" style={{ borderColor: "color-mix(in srgb, var(--accent) 35%, var(--border-color))" }}>
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold flex items-center gap-1.5 text-[var(--accent-text)]">
-                <ShieldCheck className="w-4 h-4" />
-                {zh ? "管理员控制台（账号审批 & 邀请码）" : "Admin Console (Approvals & Invites)"}
-              </h2>
-              <button onClick={handleCreateInvite} className="btn btn-primary">
-                <Ticket className="w-3.5 h-3.5" />
-                {zh ? "生成邀请码" : "New Invite Code"}
-              </button>
-            </div>
-
-            {invites.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {invites.slice(0, 8).map((inv) => (
-                  <div key={inv.code} className="px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-color)] font-mono">
-                    {inv.code} <span className="text-[var(--text-muted)]">({inv.uses_count}/{inv.max_uses})</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="rounded-xl border border-[var(--border-color)] divide-y divide-[var(--border-color)] overflow-hidden">
-              {adminAccounts.map((a) => (
-                <div key={a.id} className="px-3 py-2 flex items-center justify-between gap-2 bg-[var(--bg-card)]">
-                  <div className="min-w-0">
-                    <span className="font-semibold">{a.display_name}</span>
-                    <span className="ml-2 text-[var(--text-muted)]">{a.email || `@${a.discord_username}`}</span>
-                    {!a.is_approved && (
-                      <span className="chip ml-2" style={{ color: "var(--warning)", background: "color-mix(in srgb, var(--warning) 14%, transparent)" }}>
-                        {zh ? "待审批" : "Pending"}
-                      </span>
-                    )}
-                    {!a.is_active && (
-                      <span className="chip ml-1.5" style={{ color: "var(--danger)", background: "color-mix(in srgb, var(--danger) 12%, transparent)" }}>
-                        {zh ? "已禁用" : "Banned"}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {!a.is_approved && (
-                      <button
-                        onClick={() => handleApprove(a.id, true)}
-                        className="btn py-1 px-2"
-                        style={{ background: "var(--success)", color: "#fff", borderColor: "transparent" }}
-                      >
-                        <Check className="w-3 h-3" /> {zh ? "通过" : "Approve"}
-                      </button>
-                    )}
-                    <button onClick={() => handleToggleActive(a.id, !a.is_active)} className="btn py-1 px-2">
-                      <Ban className="w-3 h-3" /> {a.is_active ? (zh ? "禁用" : "Ban") : zh ? "解封" : "Unban"}
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {adminAccounts.length === 0 && (
-                <div className="p-4 text-center text-[var(--text-muted)]">{zh ? "暂无账号" : "No accounts"}</div>
-              )}
-            </div>
-          </section>
-        )}
       </div>
     </div>
   );

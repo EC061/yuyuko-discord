@@ -169,12 +169,24 @@ class QueryService:
         nickname: str,
         *,
         days: int = 7,
+        since_date: str | None = None,
         lang: Language = "zh",
         priority: int = PRIORITY_DISCORD,
     ) -> dict[str, Any] | None:
-        clamped_days = max(1, min(90, days))
-        since_date = (datetime.now(tz=UTC) - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
-        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, since_date)
+        today_utc = datetime.now(tz=UTC).date()
+        if since_date:
+            try:
+                parsed = datetime.strptime(since_date.strip(), "%Y-%m-%d").date()
+            except ValueError as exc:
+                raise ValueError("invalid_since_date") from exc
+            if parsed > today_utc:
+                raise ValueError("since_date_in_future")
+            target_date = parsed.strftime("%Y-%m-%d")
+            clamped_days = max(1, (today_utc - parsed).days)
+        else:
+            clamped_days = max(1, min(365, days))
+            target_date = (today_utc - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
+        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, target_date)
         if baseline is None:
             return None
 
