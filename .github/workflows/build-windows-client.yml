@@ -31,20 +31,53 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-client-${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'release' || github.head_ref || github.ref_name }}
-  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' && github.event_name != 'pull_request') }}
+  group: windows-client-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.ref == 'refs/heads/main' && 'release' || github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/dev' }}
+
+env:
+  # Keep in sync with desktop/src-tauri/rust-toolchain.toml
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
-  build-pr:
-    name: Windows x64 PR Unsigned Check
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
-    runs-on: windows-latest
+  # ---------------------------------------------------------------------------
+  # PR CI ONLY (fast path-filtered checks — no NSIS bundling on PRs)
+  # ---------------------------------------------------------------------------
+  pr-detect:
+    name: Detect Desktop Changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      rust: ${{ steps.filter.outputs.rust }}
+      workflow: ${{ steps.filter.outputs.workflow }}
+    steps:
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          predicate-quantifier: "some-with-excludes"
+          filters: |
+            frontend:
+              - 'desktop/**'
+              - '!desktop/src-tauri/**'
+              - '!**/*.md'
+            rust:
+              - 'desktop/src-tauri/**'
+            workflow:
+              - '.github/workflows/build-windows-client.yml'
+
+  pr-frontend:
+    name: Desktop Frontend CI (Typecheck, Vitest & Vite)
+    needs: pr-detect
+    if: github.event_name == 'pull_request' && (needs.pr-detect.outputs.frontend == 'true' || needs.pr-detect.outputs.workflow == 'true')
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@v7
@@ -53,13 +86,75 @@ jobs:
           cache: "npm"
           cache-dependency-path: "desktop/package-lock.json"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install frontend dependencies, test & build
+        working-directory: desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  pr-rust:
+    name: Desktop Rust Unit Tests (Windows)
+    needs: pr-detect
+    if: github.event_name == 'pull_request' && (needs.pr-detect.outputs.rust == 'true' || needs.pr-detect.outputs.workflow == 'true')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Windows Dev Drive (ReFS)
+        uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 12GB
+          drive-path: ${{ runner.temp }}\dev_drive.vhdx
+          mount-path: ${{ github.workspace }}/../dev-drive
+          workspace-copy: true
+          trusted-dev-drive: true
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}\.cargo
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: "desktop/src-tauri -> target"
+          workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
+          shared-key: windows-tauri
+          save-if: false
 
-      - name: Configure side-by-side unsigned Dev/PR build
+      - name: Ensure placeholder frontendDist for Tauri compile-time check
+        shell: pwsh
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
+        run: |
+          New-Item -ItemType Directory -Force "desktop/dist" | Out-Null
+          if (-not (Test-Path "desktop/dist/index.html")) {
+            Set-Content "desktop/dist/index.html" "<!doctype html><html><body></body></html>" -Encoding UTF8
+          }
+
+      - name: Run Rust unit tests (reusing shared release dependency cache)
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri
+        env:
+          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
+        run: cargo test --release --features tauri/custom-protocol
+
+  # Manual on-demand unsigned installer (workflow_dispatch with publish_release=false)
+  build-unsigned:
+    name: Windows x64 On-Demand Unsigned Installer
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == false
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure side-by-side unsigned Dev build
         shell: pwsh
         run: |
           $tauriConfPath = "desktop/src-tauri/tauri.conf.json"
@@ -71,21 +166,39 @@ jobs:
           $tconf.plugins.updater.endpoints = @()
           $tconf | ConvertTo-Json -Depth 10 | Set-Content $tauriConfPath -Encoding UTF8
 
-      - name: Install frontend dependencies & run tests
-        working-directory: desktop
-        run: |
-          npm ci
-          npm test
-          npm run build
+      - name: Set up Windows Dev Drive (ReFS)
+        uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 12GB
+          drive-path: ${{ runner.temp }}\dev_drive.vhdx
+          mount-path: ${{ github.workspace }}/../dev-drive
+          workspace-copy: true
+          trusted-dev-drive: true
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}\.cargo
 
-      - name: Run Rust unit tests
-        working-directory: desktop/src-tauri
-        env:
-          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
-        run: cargo test
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "desktop/package-lock.json"
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
+          shared-key: windows-tauri
+          save-if: false
+
+      - name: Install frontend dependencies
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
+        run: npm ci
 
       - name: Build Tauri NSIS installer (unsigned side-by-side Dev verification)
-        working-directory: desktop
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
         env:
           WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
           WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
@@ -94,10 +207,13 @@ jobs:
       - name: Upload Unsigned NSIS Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: wows-stats-police-dev-pr-${{ github.run_number }}
-          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          name: wows-stats-police-dev-manual-${{ github.run_number }}
+          path: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri/target/release/bundle/nsis/*.exe
           retention-days: 7
 
+  # ---------------------------------------------------------------------------
+  # DIRECT RELEASE BUILDS (no duplicate CI tests — PRs already validated CI)
+  # ---------------------------------------------------------------------------
   release-dev:
     name: Windows x64 Dev Side-by-Side Pre-Release
     if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.publish_release != false)
@@ -109,18 +225,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: "desktop/package-lock.json"
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "desktop/src-tauri -> target"
 
       - name: Configure side-by-side Dev identity & prerelease version
         id: ver
@@ -202,18 +306,36 @@ jobs:
           $cargoUpdated = $cargoRaw -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$devVer`""
           Set-Content $cargoPath $cargoUpdated -Encoding UTF8
 
-      - name: Install frontend dependencies & run tests
-        working-directory: desktop
-        run: |
-          npm ci
-          npm test
-          npm run build
+      - name: Set up Windows Dev Drive (ReFS)
+        uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 12GB
+          drive-path: ${{ runner.temp }}\dev_drive.vhdx
+          mount-path: ${{ github.workspace }}/../dev-drive
+          workspace-copy: true
+          trusted-dev-drive: true
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}\.cargo
 
-      - name: Run Rust unit tests
-        working-directory: desktop/src-tauri
-        env:
-          WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
-        run: cargo test
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "desktop/package-lock.json"
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
+          shared-key: windows-tauri
+          save-if: true
+
+      - name: Install frontend dependencies
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
+        run: npm ci
 
       - name: Build & Publish Side-by-Side Dev Pre-Release
         uses: tauri-apps/tauri-action@v1
@@ -224,7 +346,7 @@ jobs:
           WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
           WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         with:
-          projectPath: desktop
+          projectPath: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
           tagName: desktop-dev
           releaseName: "WoWS Stats Police Dev (Side-by-Side Test Build)"
           releaseBody: ${{ steps.ver.outputs.notes }}
@@ -260,7 +382,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: wows-stats-police-dev-${{ steps.ver.outputs.version }}
-          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          path: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri/target/release/bundle/nsis/*.exe
           retention-days: 7
 
   release-windows:
@@ -274,18 +396,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: "desktop/package-lock.json"
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "desktop/src-tauri -> target"
 
       - name: Preflight signing keys & compute next semantic version
         id: ver
@@ -379,16 +489,36 @@ jobs:
           $cargoUpdated = $cargoRaw -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$nextVer`""
           Set-Content $cargoPath $cargoUpdated -Encoding UTF8
 
-      - name: Install frontend dependencies & run tests
-        working-directory: desktop
-        run: |
-          npm ci
-          npm test
-          npm run build
+      - name: Set up Windows Dev Drive (ReFS)
+        uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 12GB
+          drive-path: ${{ runner.temp }}\dev_drive.vhdx
+          mount-path: ${{ github.workspace }}/../dev-drive
+          workspace-copy: true
+          trusted-dev-drive: true
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}\.cargo
 
-      - name: Run Rust unit tests
-        working-directory: desktop/src-tauri
-        run: cargo test
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "desktop/package-lock.json"
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
+          shared-key: windows-tauri
+          save-if: true
+
+      - name: Install frontend dependencies
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
+        run: npm ci
 
       - name: Build & Publish Signed Windows Release with Auto-Updater Manifest
         uses: tauri-apps/tauri-action@v1
@@ -398,7 +528,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
         with:
-          projectPath: desktop
+          projectPath: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
           tagName: ${{ steps.ver.outputs.tag }}
           releaseName: "WoWS Stats Police Desktop ${{ steps.ver.outputs.tag }}"
           releaseBody: ${{ steps.ver.outputs.notes }}
@@ -410,5 +540,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: wows-stats-police-windows-${{ steps.ver.outputs.version }}
-          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          path: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri/target/release/bundle/nsis/*.exe
           retention-days: 14
