@@ -154,8 +154,8 @@ export const SidebarUpdateControl: React.FC<{
         updater.error
           ? updater.error
           : zh
-            ? "点击检查新版本（每 30 分钟自动检查）"
-            : "Click to check for updates (auto-checks every 30 min)"
+            ? "点击检查新版本（每 10 分钟自动检查）"
+            : "Click to check for updates (auto-checks every 10 min)"
       }
     >
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">

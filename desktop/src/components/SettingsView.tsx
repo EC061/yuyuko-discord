@@ -254,8 +254,8 @@ export const SettingsView: React.FC<Props> = ({
           {!upd.update && upd.phase !== "error" && upd.phase !== "up_to_date" && (
             <p className="text-[var(--text-muted)]">
               {zh
-                ? "启动时及每 30 分钟会自动在后台静默检查更新。"
-                : "Updates are checked silently at startup and every 30 minutes."}
+                ? "启动时及每 10 分钟会自动在后台静默检查更新。"
+                : "Updates are checked silently at startup and every 10 minutes."}
             </p>
           )}
         </section>
