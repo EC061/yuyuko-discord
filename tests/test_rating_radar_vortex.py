@@ -798,7 +798,7 @@ async def test_postgame_outcome_requires_quorum_and_uses_majority_vote(tmp_path:
                             str(aid): {
                                 "account_id": aid,
                                 "hidden_profile": False,
-                                "last_battle_time": now + 300,
+                                "last_battle_time": now + 60,
                                 "statistics": {"pvp": {"battles": 101}},
                             }
                             for aid in (101, 102, 103, 202, 203)
@@ -839,6 +839,190 @@ async def test_postgame_outcome_requires_quorum_and_uses_majority_vote(tmp_path:
             # 5 win votes vs 1 stale loss vote -> majority resolves cleanly to "win"!
             assert final["status"] == "completed"
             assert final["outcome"] == "win"
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_rescue_never_strands_rejects_later_battles_and_guards_draw_votes(tmp_path: Path) -> None:
+    """Verify:
+    1) Rescuing a recent partial match preserves ended_at, schedules recurring (single_shot=False) poll,
+       rejects later battles beyond +30m attribution window, and closes back to partial when unresolved.
+    2) status='live' rejects trigger_postgame_check & process_postgame_poll.
+    3) Three enemy actual_win=False votes with 0 friendly wins never falsely declare a friendly WIN (draw safety).
+    """
+    dbm = DatabaseManager(tmp_path / "rescue_guard.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    events = EventBus()
+    wg = WGApiClient("test_key", rate_per_sec=500.0)
+    radar = RadarService(repo, accounts, wg, events)
+    try:
+        repo.upsert_ships([ShipMeta(4178523856, "Satsuma", "萨摩", 11, "Battleship", "japan", False, False, "", "", "")])
+        repo.upsert_pr_expected({4178523856: ExpectedShipValues(4178523856, 130000.0, 1.0, 52.0)})
+        user = accounts.create_email_account(
+            email="rescue@test.local", password_hash="pw", display_name="Rescuer", is_approved=True, email_verified=True
+        )
+
+        now = int(time.time())
+        started_at = now - 3600
+        orig_ended = started_at + 900
+        pre_snap = {
+            "battles": 10,
+            "wins": 5,
+            "survived_battles": 5,
+            "damage_dealt": 1_000_000,
+            "frags": 10,
+            "xp": 15000,
+            "damage_scouting": 200000,
+            "art_agro": 5_000_000,
+            "torpedo_agro": 500_000,
+            "planes_killed": 5,
+        }
+
+        def _p(aid: int, team: str, post_status: str, win: bool | None = None) -> dict:
+            return {
+                "team": team,
+                "relation": 0 if aid == 101 else (1 if team == "friendly" else 2),
+                "is_self": aid == 101,
+                "is_bot": False,
+                "is_guildmate": False,
+                "account_id": aid,
+                "nickname": f"P{aid}",
+                "clan_tag": "",
+                "ship_id": 4178523856,
+                "ship_name_zh": "萨摩",
+                "ship_name_en": "Satsuma",
+                "ship_tier": 11,
+                "ship_type": "Battleship",
+                "ship_icon": "",
+                "hidden_profile": False,
+                "last_battle_time": started_at - 600,
+                "last_battle_days": 0,
+                "account_battles": 100,
+                "account_wr": 52.0,
+                "account_pr": 1500,
+                "weighted_wr": 52.0,
+                "ship_battles": 10,
+                "ship_wr": 50.0,
+                "ship_avg_damage": 100000,
+                "ship_pr": 1500,
+                "predicted_rating": 5.5,
+                "predicted_tier": "good",
+                "predicted_color": "#42a800",
+                "predicted_confidence": "medium",
+                "predicted_breakdown": {},
+                "pre_account_battles": 100,
+                "pre_ship_snapshot": dict(pre_snap),
+                "post_status": post_status,
+                "actual_battles_delta": 1 if post_status == "exact" else 0,
+                "actual_damage": 100000 if post_status == "exact" else None,
+                "actual_frags": 1 if post_status == "exact" else None,
+                "actual_xp": None,
+                "actual_spotting": None,
+                "actual_potential": None,
+                "actual_planes": None,
+                "actual_survived": None,
+                "actual_win": win,
+                "actual_pr": None,
+                "actual_rating": 5.5 if post_status == "exact" else None,
+                "actual_tier": None,
+                "actual_color": None,
+                "rating_delta": None,
+                "performance_tag": None,
+                "highlight_tags": [],
+            }
+
+        live_id = "match_live_guard"
+        accounts.save_live_match(
+            {
+                "id": live_id,
+                "owner_account_id": user.id,
+                "ingest_idempotency_key": "idem_live",
+                "correlation_key": "corr_live",
+                "realm": "na",
+                "map_name": "spaces/54_Faroe",
+                "map_display_name": "54_Faroe",
+                "match_group": "pvp",
+                "game_logic": "Domination",
+                "started_at": now,
+                "ended_at": None,
+                "deadline_at": now + 1800,
+                "status": "live",
+                "outcome": "unknown",
+                "rating_model_version": "v1",
+                "coverage": {},
+                "summary": {},
+                "players": [_p(101, "friendly", "pending")],
+            }
+        )
+        assert radar.trigger_postgame_check(live_id, user.id) is False
+        assert await radar.process_postgame_poll(live_id) is False
+        assert accounts.get_live_match_internal(live_id)["status"] == "live"  # type: ignore[index]
+
+        rescue_id = "match_rescue_draw"
+        accounts.save_live_match(
+            {
+                "id": rescue_id,
+                "owner_account_id": user.id,
+                "ingest_idempotency_key": "idem_rescue",
+                "correlation_key": "corr_rescue",
+                "realm": "na",
+                "map_name": "spaces/54_Faroe",
+                "map_display_name": "54_Faroe",
+                "match_group": "pvp",
+                "game_logic": "Domination",
+                "started_at": started_at,
+                "ended_at": orig_ended,
+                "deadline_at": started_at + 1800,
+                "status": "partial",
+                "outcome": "unknown",
+                "rating_model_version": "v1",
+                "coverage": {},
+                "summary": {},
+                "players": [
+                    _p(101, "friendly", "unresolved"),
+                    _p(201, "enemy", "exact", win=False),
+                    _p(202, "enemy", "exact", win=False),
+                    _p(203, "enemy", "exact", win=False),
+                ],
+            }
+        )
+
+        assert radar.trigger_postgame_check(rescue_id, user.id) is True
+        reopened = accounts.get_live_match_internal(rescue_id)
+        assert reopened is not None
+        assert reopened["status"] == "post_pending"
+        assert reopened["ended_at"] == orig_ended
+
+        # Simulate WG returning a battle from 50 minutes after started_at (> +30m upper bound)
+        with respx.mock:
+            respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "101": {
+                                "account_id": 101,
+                                "hidden_profile": False,
+                                "last_battle_time": started_at + 3000,
+                                "statistics": {"pvp": {"battles": 101}},
+                            }
+                        },
+                    },
+                )
+            )
+            done = await radar.process_postgame_poll(rescue_id, attempt=1, single_shot=False)
+            assert done is True
+            after = accounts.get_live_match_internal(rescue_id)
+            assert after is not None
+            ally = next(p for p in after["players"] if p["account_id"] == 101)
+            assert ally["post_status"] == "unresolved"
+            # 3 enemy False votes with 0 friendly wins -> MUST stay unknown (draw-safe, never false WIN)!
+            assert after["outcome"] == "unknown"
+            assert after["status"] == "partial"
     finally:
         await wg.aclose()
         dbm.close()
