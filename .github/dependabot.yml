@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
     labels:
@@ -10,6 +11,7 @@ updates:
 
   - package-ecosystem: "docker"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
     labels:
@@ -18,8 +20,39 @@ updates:
 
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
     labels:
       - "dependencies"
       - "ci"
+
+  - package-ecosystem: "npm"
+    directory: "/desktop"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    groups:
+      desktop-npm:
+        patterns:
+          - "*"
+    ignore:
+      # Keep @tauri-apps/api minor version aligned with the Rust tauri crate
+      - dependency-name: "@tauri-apps/api"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    labels:
+      - "dependencies"
+      - "desktop"
+
+  - package-ecosystem: "cargo"
+    directory: "/desktop/src-tauri"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    groups:
+      desktop-cargo:
+        patterns:
+          - "*"
+    labels:
+      - "dependencies"
+      - "desktop"

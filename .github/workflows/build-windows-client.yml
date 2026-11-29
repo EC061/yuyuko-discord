@@ -2,12 +2,11 @@ name: Build & Release Windows Desktop Client (Tauri v2)
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "dev"]
     paths:
       - "desktop/**"
-      - ".github/workflows/build-windows-client.yml"
   pull_request:
-    branches: ["main"]
+    branches: ["main", "dev"]
     paths:
       - "desktop/**"
       - ".github/workflows/build-windows-client.yml"
@@ -32,13 +31,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-client-${{ github.event_name == 'pull_request' && github.head_ref || 'release' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: windows-client-${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'release' || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' && github.event_name != 'pull_request') }}
 
 jobs:
   build-pr:
-    name: Windows x64 PR & Unsigned Check
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
+    name: Windows x64 Dev / PR Unsigned Check
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
     runs-on: windows-latest
     permissions:
       contents: read
@@ -94,7 +93,7 @@ jobs:
 
   release-windows:
     name: Windows x64 Signed Release & Auto-Updater
-    if: github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.publish_release == false)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
     runs-on: windows-latest
     permissions:
       contents: write
