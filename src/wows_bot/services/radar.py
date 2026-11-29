@@ -671,14 +671,39 @@ class RadarService:
             self._active_user_ingests.discard(owner_account_id)
 
     def trigger_postgame_check(self, match_id: str, owner_account_id: str, *, lang: str = "zh") -> bool:
-        """Enqueue a single-shot immediate post-game check (never multiplies recurring retry chains)."""
+        """Enqueue a single-shot immediate post-game check (never multiplies recurring retry chains).
+
+        Also supports manual rescue of recent (<24h) `partial` matches that still have `unresolved`
+        players with saved pre-match snapshots.
+        """
         match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id)
-        if match_doc is None or match_doc.get("status") not in ("live", "post_pending"):
+        if match_doc is None:
             return False
+        status = match_doc.get("status")
+        now = int(time.time())
+        if status == "partial":
+            created_at = int(match_doc.get("created_at") or now)
+            if now - created_at > 86400:
+                return False
+            reset_any = False
+            for p in match_doc.get("players") or []:
+                if p.get("post_status") == "unresolved" and p.get("pre_ship_snapshot") is not None:
+                    p["post_status"] = "pending"
+                    reset_any = True
+            if not reset_any:
+                return False
+            match_doc["status"] = "post_pending"
+            match_doc["ended_at"] = None
+            match_doc["deadline_at"] = now + 300
+            match_doc["coverage"] = _compute_coverage(match_doc["players"], unsupported_mode=False)
+            self.accounts.save_live_match(match_doc)
+        elif status not in ("live", "post_pending"):
+            return False
+
         if self.repo.dbm.postgame_queue is not None:
             self.repo.dbm.postgame_queue.enqueue(
                 {"type": "poll_postgame", "match_id": match_id, "attempt": 0, "lang": lang, "single_shot": True},
-                delay=2.0,
+                delay=1.5,
             )
             return True
         return False

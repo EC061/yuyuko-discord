@@ -601,6 +601,18 @@ async def test_radar_postgame_survives_client_timezone_skew(tmp_path: Path) -> N
             assert still_pending is not None
             assert still_pending["status"] == "post_pending"
             assert still_pending["players"][0]["post_status"] == "pending"
+
+            # Manual rescue: if a recent match became partial/unresolved, trigger_postgame_check reopens it!
+            still_pending["status"] = "partial"
+            still_pending["players"][0]["post_status"] = "unresolved"
+            still_pending["deadline_at"] = now - 60
+            accounts.save_live_match(still_pending)
+            assert radar.trigger_postgame_check(match["id"], owner.id) is True
+            reopened = accounts.get_live_match_internal(match["id"])
+            assert reopened is not None
+            assert reopened["status"] == "post_pending"
+            assert reopened["players"][0]["post_status"] == "pending"
+            assert reopened["deadline_at"] is not None and reopened["deadline_at"] > now
     finally:
         await wg.aclose()
         dbm.close()

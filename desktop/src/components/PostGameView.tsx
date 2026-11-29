@@ -154,13 +154,13 @@ export const PostGameView: React.FC<Props> = ({
           <table className="w-full text-xs">
             <thead className="text-[10.5px] text-[var(--text-muted)] border-b border-[var(--border-color)]">
               <tr>
-                <th className="text-left font-semibold px-3 py-1.5">{zh ? "玩家 / 战舰" : "Player / Ship"}</th>
-                <th className="text-right font-semibold px-2 py-1.5">{zh ? "伤害" : "DMG"}</th>
-                <th className="text-right font-semibold px-2 py-1.5">{zh ? "击杀" : "Frags"}</th>
-                <th className="text-right font-semibold px-2 py-1.5">{zh ? "点亮" : "Spot"}</th>
-                <th className="text-right font-semibold px-2 py-1.5">{zh ? "潜在" : "Pot"}</th>
-                <th className="text-center font-semibold px-2 py-1.5">{zh ? "预测 → 实际" : "Pred → Actual"}</th>
-                <th className="text-center font-semibold px-2 py-1.5">Δ</th>
+                <th className="text-left font-semibold px-2.5 py-1.5">{zh ? "玩家 / 战舰" : "Player / Ship"}</th>
+                <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "伤害" : "DMG"}</th>
+                <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "击杀" : "Frags"}</th>
+                <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "点亮" : "Spot"}</th>
+                <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "潜在" : "Pot"}</th>
+                <th className="text-center font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "预测 → 实际" : "Pred → Act"}</th>
+                <th className="text-center font-semibold px-1.5 py-1.5 whitespace-nowrap">Δ</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-color)]">
@@ -176,8 +176,8 @@ export const PostGameView: React.FC<Props> = ({
 
                 return (
                   <tr key={`${p.team}-${p.nickname}-${idx}`} style={rowStyle} className="row-hover">
-                    <td className="px-3 py-1.5">
-                      <div className="flex items-center gap-1.5 flex-wrap">
+                    <td className="px-2.5 py-1.5 min-w-[140px]">
+                      <div className="flex items-center gap-1 flex-wrap">
                         {isMvp && <Crown className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warning)" }} />}
                         <span className="font-semibold">
                           {p.clan_tag && <span className="text-[var(--accent-text)]">[{p.clan_tag}] </span>}
@@ -207,17 +207,17 @@ export const PostGameView: React.FC<Props> = ({
                         {shipDisplayName(p, lang)}
                       </div>
                     </td>
-                    <td className="px-2 py-1.5 text-right tnum font-semibold">
+                    <td className="px-1.5 py-1.5 text-right tnum font-semibold whitespace-nowrap">
                       {p.actual_damage !== null ? p.actual_damage.toLocaleString() : "-"}
                     </td>
-                    <td className="px-2 py-1.5 text-right tnum">{p.actual_frags ?? "-"}</td>
-                    <td className="px-2 py-1.5 text-right tnum text-[var(--text-secondary)]">
+                    <td className="px-1.5 py-1.5 text-right tnum whitespace-nowrap">{p.actual_frags ?? "-"}</td>
+                    <td className="px-1.5 py-1.5 text-right tnum text-[var(--text-secondary)] whitespace-nowrap">
                       {p.actual_spotting !== null ? p.actual_spotting.toLocaleString() : "-"}
                     </td>
-                    <td className="px-2 py-1.5 text-right tnum text-[var(--text-secondary)]">
+                    <td className="px-1.5 py-1.5 text-right tnum text-[var(--text-secondary)] whitespace-nowrap">
                       {p.actual_potential !== null ? `${Math.round(p.actual_potential / 1000)}k` : "-"}
                     </td>
-                    <td className="px-2 py-1.5">
+                    <td className="px-1.5 py-1.5 whitespace-nowrap">
                       <div className="flex items-center justify-center gap-1">
                         <ScoreBadge value={p.predicted_rating} muted />
                         <ArrowRight className="w-3 h-3 text-[var(--text-muted)]" />
@@ -236,7 +236,7 @@ export const PostGameView: React.FC<Props> = ({
                         )}
                       </div>
                     </td>
-                    <td className="px-2 py-1.5 text-center">
+                    <td className="px-1.5 py-1.5 text-center whitespace-nowrap">
                       <DeltaBadge p={p} zh={zh} />
                     </td>
                   </tr>
@@ -261,7 +261,7 @@ export const PostGameView: React.FC<Props> = ({
   return (
     <div className="flex h-full overflow-hidden">
       {/* Match History Rail */}
-      <div className="w-64 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)] flex flex-col">
+      <div className="w-56 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)] flex flex-col">
         <div className="px-3.5 py-3 border-b border-[var(--border-color)] flex items-center justify-between">
           <span className="text-xs font-bold">{zh ? "对局记录" : "Match History"}</span>
           <span className="text-[10.5px] text-[var(--text-muted)] tnum">{history.length}</span>
@@ -448,8 +448,8 @@ export const PostGameView: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Friendly & Enemy Post-Game Scoreboards */}
-            <div className="space-y-3.5">
+            {/* Friendly & Enemy Post-Game Scoreboards (Side-by-side on desktop) */}
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5 items-start">
               {renderTeamBoard("friendly", friendly)}
               {renderTeamBoard("enemy", enemy)}
             </div>
