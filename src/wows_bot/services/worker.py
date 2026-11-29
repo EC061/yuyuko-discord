@@ -214,6 +214,11 @@ class WorkerRunner:
                         aid,
                         nickname=payload.get("nickname"),
                         last_battle_time=payload.get("last_battle_time"),
+                        first_seen_at=(
+                            int(payload["first_seen_at"])
+                            if payload.get("first_seen_at") is not None
+                            else None
+                        ),
                     )
                     self.poller.clear_retry_pending(realm, aid)
                 job.ack()

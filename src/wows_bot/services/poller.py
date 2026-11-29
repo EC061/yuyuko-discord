@@ -119,6 +119,7 @@ class PollerService:
                             "account_id": aid,
                             "nickname": nickname,
                             "last_battle_time": last_bt,
+                            "first_seen_at": int(time.time()),
                         }
                     )
                     self._in_flight_diffs.add(key)
@@ -162,13 +163,18 @@ class PollerService:
         *,
         nickname: str | None = None,
         last_battle_time: int | None = None,
+        first_seen_at: int | None = None,
     ) -> list[int]:
         """Fetch per-ship stats, compute diffs, and commit snapshot + battles + outbox atomically."""
         key = (realm, account_id)
         self._in_flight_diffs.add(key)
         try:
             return await self._process_player_diff_inner(
-                realm, account_id, nickname=nickname, last_battle_time=last_battle_time
+                realm,
+                account_id,
+                nickname=nickname,
+                last_battle_time=last_battle_time,
+                first_seen_at=first_seen_at,
             )
         finally:
             self._in_flight_diffs.discard(key)
@@ -180,6 +186,7 @@ class PollerService:
         *,
         nickname: str | None,
         last_battle_time: int | None,
+        first_seen_at: int | None,
     ) -> list[int]:
         tracked = self.repo.get_tracked_account(realm, account_id)
         if tracked is None:
@@ -253,11 +260,19 @@ class PollerService:
             expected_map=expected_map,
         )
 
-        # WG /account/info last_battle_time can advance 5-30s before /ships/stats reflects it.
-        # Do NOT advance watermark while fresh (<90s); retry shortly instead of losing the battle!
+        # WG /account/info last_battle_time (battle START time) can advance 5-30s before /ships/stats reflects it.
+        # Because a normal 5-20m battle finishes with (now - last_battle_time) around 300-1350s, use
+        # first_seen_at (when the poller first observed the new last_battle_time) to retry ~3x (45s) before
+        # advancing the watermark for untracked modes (Co-op/Ops/Brawl/Clan).
         if not deltas and last_battle_time > tracked.last_battle_time:
-            age_s = time.time() - last_battle_time
-            if 0 <= age_s < 90:
+            now_f = time.time()
+            battle_age_s = now_f - last_battle_time
+            if first_seen_at is not None:
+                seen_age_s = now_f - first_seen_at
+                is_fresh_lag = 0 <= seen_age_s < 45 and 0 <= battle_age_s < 2100
+            else:
+                is_fresh_lag = 0 <= battle_age_s < 90
+            if is_fresh_lag:
                 raise ShipsStatsLagError(
                     f"WG ships/stats lagging behind last_battle_time for {realm}:{account_id}"
                 )

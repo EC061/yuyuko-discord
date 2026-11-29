@@ -925,34 +925,40 @@ class RadarService:
 
         # Infer outcome using account-deduplicated quorum + majority vote with positive winner evidence,
         # so a single lagged player or a draw (all actual_win=False) never produces a false win/loss.
-        f_votes_by_aid: dict[int, bool] = {}
-        e_votes_by_aid: dict[int, bool] = {}
-        public_aids: set[int] = set()
-        self_exact_win: bool | None = None
-        self_aid: int | None = None
+        f_roster_aids: set[int] = set()
+        e_roster_aids: set[int] = set()
         for p in players:
             aid_raw = p.get("account_id")
             if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
                 continue
             aid_int = int(aid_raw)
-            public_aids.add(aid_int)
+            if p.get("team") == "friendly":
+                f_roster_aids.add(aid_int)
+            elif p.get("team") == "enemy":
+                e_roster_aids.add(aid_int)
+
+        # Exclude any account appearing on BOTH teams in the roster before tallying votes or quorum.
+        conflict_aids = f_roster_aids & e_roster_aids
+        public_aids = (f_roster_aids | e_roster_aids) - conflict_aids
+
+        f_votes_by_aid: dict[int, bool] = {}
+        e_votes_by_aid: dict[int, bool] = {}
+        self_exact_win: bool | None = None
+        for p in players:
+            aid_raw = p.get("account_id")
+            if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
+                continue
+            aid_int = int(aid_raw)
+            if aid_int in conflict_aids:
+                continue
             if p.get("post_status") == "exact" and p.get("actual_win") is not None:
                 won = bool(p["actual_win"])
                 if p.get("is_self"):
                     self_exact_win = won
-                    self_aid = aid_int
                 if p.get("team") == "friendly":
                     f_votes_by_aid.setdefault(aid_int, won)
                 elif p.get("team") == "enemy":
                     e_votes_by_aid.setdefault(aid_int, won)
-
-        # Exclude any account appearing on both teams so it can never count twice toward quorum.
-        conflict_aids = set(f_votes_by_aid) & set(e_votes_by_aid)
-        for aid_int in conflict_aids:
-            f_votes_by_aid.pop(aid_int, None)
-            e_votes_by_aid.pop(aid_int, None)
-        if self_aid is not None and self_aid in conflict_aids:
-            self_exact_win = None
 
         f_wins = list(f_votes_by_aid.values())
         e_wins = list(e_votes_by_aid.values())

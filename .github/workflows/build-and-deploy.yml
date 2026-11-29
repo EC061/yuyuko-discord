@@ -69,15 +69,33 @@ jobs:
           EXISTING_DIGEST=""
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             EXISTING_REF="${REGISTRY}/${IMAGE_LOWER}:sha-${GITHUB_SHA}"
-            if INSPECT_LINE=$(docker buildx imagetools inspect "${EXISTING_REF}" --format '{{.Manifest.MediaType}} {{.Manifest.Digest}}' 2>/dev/null); then
-              EXISTING_MEDIA_TYPE="${INSPECT_LINE%% *}"
-              EXISTING_DIGEST="${INSPECT_LINE#* }"
-              if [[ "${EXISTING_DIGEST}" == sha256:* ]] && ([[ "${EXISTING_MEDIA_TYPE}" == "application/vnd.oci.image.index.v1+json" ]] || [[ "${EXISTING_MEDIA_TYPE}" == "application/vnd.docker.distribution.manifest.list.v2+json" ]]); then
-                echo "Found existing immutable multi-arch index ${EXISTING_REF} (${EXISTING_MEDIA_TYPE} ${EXISTING_DIGEST}); will retag without rebuilding."
+            if INSPECT_JSON=$(docker buildx imagetools inspect "${EXISTING_REF}" --format '{{json .}}' 2>/dev/null); then
+              VERIFIED_DIGEST=$(python3 - "${INSPECT_JSON}" <<'PY' || true
+          import json, sys
+          doc = json.loads(sys.argv[1])
+          manifest = doc.get("manifest") or {}
+          mtype = manifest.get("mediaType", "")
+          digest = manifest.get("digest", "")
+          allowed = {
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+          }
+          manifests = (doc.get("image") or {}).get("manifests") or manifest.get("manifests") or []
+          platforms = {
+              f"{(m.get('platform') or {}).get('os')}/{(m.get('platform') or {}).get('architecture')}"
+              for m in manifests
+              if isinstance(m, dict)
+          }
+          if mtype in allowed and digest.startswith("sha256:") and {"linux/amd64", "linux/arm64"}.issubset(platforms):
+              print(digest)
+          PY
+          )
+              if [[ "${VERIFIED_DIGEST}" == sha256:* ]]; then
+                EXISTING_DIGEST="${VERIFIED_DIGEST}"
+                echo "Found existing immutable multi-arch index (linux/amd64 + linux/arm64) ${EXISTING_REF} (${EXISTING_DIGEST}); will retag without rebuilding."
                 SKIP_BUILD=true
               else
-                echo "Existing ref ${EXISTING_REF} is not a multi-arch index (${EXISTING_MEDIA_TYPE}); will rebuild."
-                EXISTING_DIGEST=""
+                echo "Existing ref ${EXISTING_REF} is not a verified amd64+arm64 multi-arch index; will rebuild."
               fi
             fi
           fi
