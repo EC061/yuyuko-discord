@@ -5,6 +5,12 @@ updates:
     target-branch: "dev"
     schedule:
       interval: "weekly"
+    groups:
+      python-uv:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "playwright"
     labels:
       - "dependencies"
       - "python"
@@ -27,6 +33,10 @@ updates:
     target-branch: "dev"
     schedule:
       interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "ci"
