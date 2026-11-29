@@ -1438,22 +1438,36 @@ class AccountsRepository:
                     [realm, aid, nick, nick.lower(), now],
                 )
 
-    def get_verified_guildmate_account_ids(self, realm: Realm) -> set[int]:
-        """Return WoWS account_ids belonging to approved app accounts or Discord-bot-bound guild members."""
+    def get_verified_guildmate_account_ids(
+        self, realm: Realm, default_guild_id: str | None = None
+    ) -> set[int]:
+        """Return WoWS account_ids belonging to approved app accounts or guild-tracked Discord bot members."""
         rows = self.db.query(
             """
-            SELECT DISTINCT ub.account_id
+            SELECT ub.account_id
+            FROM app_accounts aa
+            JOIN user_bindings ub
+              ON ub.discord_user_id = COALESCE(aa.discord_user_id, 'app:' || aa.id)
+            WHERE aa.is_approved = 1
+              AND aa.is_active = 1
+              AND ub.realm = ?
+            UNION
+            SELECT ub.account_id
             FROM user_bindings ub
-            LEFT JOIN app_accounts aa
-              ON ub.discord_user_id = aa.discord_user_id
-              OR ub.discord_user_id = ('app:' || aa.id)
+            JOIN tracked_subscriptions ts
+              ON ts.realm = ub.realm
+              AND ts.account_id = ub.account_id
+              AND ts.enabled = 1
             WHERE ub.realm = ?
-              AND (
-                (aa.id IS NOT NULL AND aa.is_approved = 1 AND aa.is_active = 1)
-                OR (aa.id IS NULL AND ub.discord_user_id NOT LIKE 'app:%')
+              AND ub.discord_user_id NOT LIKE 'app:%'
+              AND (? IS NULL OR ts.guild_id = ?)
+              AND NOT EXISTS (
+                SELECT 1 FROM app_accounts aa
+                WHERE aa.discord_user_id = ub.discord_user_id
+                  AND (aa.is_approved = 0 OR aa.is_active = 0)
               )
             """,
-            [realm],
+            [realm, realm, default_guild_id, default_guild_id],
         )
         return {int(r["account_id"]) for r in rows}
 

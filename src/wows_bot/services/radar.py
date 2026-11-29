@@ -192,11 +192,14 @@ class RadarService:
         accounts_repo: AccountsRepository,
         wg: WGApiClient,
         events: EventBus,
+        *,
+        default_guild_id: str | None = None,
     ) -> None:
         self.repo = repo
         self.accounts = accounts_repo
         self.wg = wg
         self.events = events
+        self.default_guild_id = default_guild_id
         self._active_user_ingests: set[str] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
 
@@ -278,7 +281,9 @@ class RadarService:
 
         ship_ids = [int(v.get("ship_id") or v.get("shipId") or 0) for v in vehicles]
         ships_meta = self.repo.get_ships_map([s for s in ship_ids if s > 0])
-        guildmate_aids = self.accounts.get_verified_guildmate_account_ids(realm)
+        guildmate_aids = self.accounts.get_verified_guildmate_account_ids(
+            realm, default_guild_id=self.default_guild_id
+        )
 
         human_names = [
             str(v.get("name") or "").strip()
@@ -673,16 +678,18 @@ class RadarService:
             self._active_user_ingests.discard(owner_account_id)
 
     def trigger_postgame_check(self, match_id: str, owner_account_id: str, *, lang: str = "zh") -> bool:
-        """Enqueue a single-shot immediate post-game check (never multiplies recurring retry chains).
+        """Enqueue an immediate post-game check (never multiplies existing recurring retry chains).
 
         Also supports manual rescue of recent (<24h) `partial` matches that still have `unresolved`
-        players with saved pre-match snapshots.
+        players with saved pre-match snapshots, scheduling a bounded recurring rescue chain so the
+        match always closes back out cleanly at its deadline.
         """
         match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id)
-        if match_doc is None:
+        if match_doc is None or self.repo.dbm.postgame_queue is None:
             return False
         status = match_doc.get("status")
         now = int(time.time())
+        reopened_partial = False
         if status == "partial":
             created_at = int(match_doc.get("created_at") or now)
             if now - created_at > 86400:
@@ -695,20 +702,30 @@ class RadarService:
             if not reset_any:
                 return False
             match_doc["status"] = "post_pending"
-            match_doc["ended_at"] = None
+            # Preserve original ended_at; extend only the retry deadline for this bounded rescue window.
             match_doc["deadline_at"] = now + 300
             match_doc["coverage"] = _compute_coverage(match_doc["players"], unsupported_mode=False)
             self.accounts.save_live_match(match_doc)
-        elif status not in ("live", "post_pending"):
+            self.events.publish_to_account(
+                match_doc["owner_account_id"],
+                {"type": "postgame.updated", "match": serialize_match_for_client(match_doc)},
+            )
+            reopened_partial = True
+        elif status != "post_pending":
+            # Reject "live" (Stage 2 still hydrating snapshots), "completed", and "unsupported_mode".
             return False
 
-        if self.repo.dbm.postgame_queue is not None:
-            self.repo.dbm.postgame_queue.enqueue(
-                {"type": "poll_postgame", "match_id": match_id, "attempt": 0, "lang": lang, "single_shot": True},
-                delay=1.5,
-            )
-            return True
-        return False
+        self.repo.dbm.postgame_queue.enqueue(
+            {
+                "type": "poll_postgame",
+                "match_id": match_id,
+                "attempt": 1 if reopened_partial else 0,
+                "lang": lang,
+                "single_shot": not reopened_partial,
+            },
+            delay=1.5,
+        )
+        return True
 
     async def process_postgame_poll(
         self,
@@ -726,6 +743,8 @@ class RadarService:
         match_doc = self.accounts.get_live_match_internal(match_id)
         if match_doc is None or match_doc.get("status") in ("completed", "partial", "unsupported_mode"):
             return True
+        if match_doc.get("status") == "live":
+            return False
 
         realm: Realm = match_doc["realm"]  # type: ignore[assignment]
         stats_bucket, mode_extra = normalize_match_bucket(match_doc["match_group"])
@@ -733,8 +752,21 @@ class RadarService:
             return True
 
         now = int(time.time())
-        deadline_at = int(match_doc.get("deadline_at") or (match_doc["started_at"] + POSTGAME_HORIZON_SECONDS))
+        started_at = int(match_doc["started_at"])
+        deadline_at = int(match_doc.get("deadline_at") or (started_at + POSTGAME_HORIZON_SECONDS))
         players = match_doc["players"]
+        changed_any = False
+
+        # Any human still pending without a pre-match snapshot cannot be diffed; resolve honestly.
+        for p in players:
+            if (
+                p.get("post_status") == "pending"
+                and not p.get("is_bot")
+                and not p.get("hidden_profile")
+                and (not p.get("account_id") or p.get("pre_ship_snapshot") is None)
+            ):
+                p["post_status"] = "unresolved"
+                changed_any = True
 
         pending_players = [
             p
@@ -745,201 +777,187 @@ class RadarService:
             and p.get("account_id")
             and p.get("pre_ship_snapshot") is not None
         ]
-        if not pending_players:
-            match_doc["status"] = "completed"
-            match_doc["ended_at"] = match_doc.get("ended_at") or now
-            match_doc["coverage"] = _compute_coverage(players, unsupported_mode=False)
-            await asyncio.to_thread(self.accounts.save_live_match, match_doc)
-            self.events.publish_to_account(
-                match_doc["owner_account_id"],
-                {"type": "postgame.updated", "match": serialize_match_for_client(match_doc)},
-            )
-            return True
 
-        # Check deadline BEFORE burning WG API calls on expired matches
-        if now >= deadline_at:
-            for p in pending_players:
-                p["post_status"] = "unresolved"
-            match_doc["status"] = "partial"
-            match_doc["ended_at"] = match_doc.get("ended_at") or now
-            match_doc["coverage"] = _compute_coverage(players, unsupported_mode=False)
-            await asyncio.to_thread(self.accounts.save_live_match, match_doc)
-            self.events.publish_to_account(
-                match_doc["owner_account_id"],
-                {"type": "postgame.updated", "match": serialize_match_for_client(match_doc)},
-            )
-            return True
-
-        # 1 batch call to /account/info/ to detect which players' last_battle_time advanced!
-        aids = [int(p["account_id"]) for p in pending_players]
-        try:
-            info_batch = await self.wg.get_accounts_info_batch(
-                realm,
-                aids,
-                fields="account_id,last_battle_time,hidden_profile,statistics.pvp.battles",
-                priority=PRIORITY_POSTGAME,
-            )
-        except Exception as exc:
-            logger.warning("Post-game batch /account/info failed for match {}: {}", match_id[:8], exc)
-            info_batch = {}
-
-        expected_map = self.repo.get_pr_expected_map()
-        ships_meta = self.repo.get_ships_map()
-        pop_baselines = self.accounts.get_ship_population_baselines()
-
-        changed_any = False
-        for p in pending_players:
-            aid = int(p["account_id"])
-            info = info_batch.get(aid)
-            if not info:
-                continue
-            if info.get("hidden_profile"):
-                p["hidden_profile"] = True
-                p["post_status"] = "hidden"
-                p["predicted_rating"] = None
-                p["predicted_tier"] = "hidden"
-                p["predicted_confidence"] = "hidden"
-                changed_any = True
-                continue
-
-            cur_lbt = int(info.get("last_battle_time") or 0)
-            pre_lbt = int(p.get("last_battle_time") or 0)
-            if cur_lbt <= pre_lbt or cur_lbt < (int(match_doc["started_at"]) - 60):
-                continue
-
-            # Player finished a battle! Query ONLY this player's single ship_id (bypassing cache!)
-            sid = int(p["ship_id"])
+        # Only call WG API while there are pending players and the match deadline hasn't expired.
+        if pending_players and now < deadline_at:
+            # 1 batch call to /account/info/ to detect which players' last_battle_time advanced!
+            aids = [int(p["account_id"]) for p in pending_players]
             try:
-                entries = await self.wg.get_account_ships_stats(
+                info_batch = await self.wg.get_accounts_info_batch(
                     realm,
-                    aid,
-                    ship_id=sid,
-                    extra=mode_extra,
+                    aids,
+                    fields="account_id,last_battle_time,hidden_profile,statistics.pvp.battles",
                     priority=PRIORITY_POSTGAME,
-                    bypass_cache=True,
                 )
             except Exception as exc:
-                logger.debug("Post-game single-ship fetch failed for {}:{}: {}", realm, aid, exc)
-                continue
+                logger.warning("Post-game batch /account/info failed for match {}: {}", match_id[:8], exc)
+                info_batch = {}
 
-            if not entries:
-                continue
-            cur_bucket = extract_mode_bucket(entries[0], stats_bucket)
-            pre_bucket = p["pre_ship_snapshot"]
-            b_delta = int(cur_bucket["battles"]) - int(pre_bucket.get("battles") or 0)
-            if b_delta <= 0:
-                # WG ships/stats still lagging behind account/info last_battle_time; keep pending!
-                continue
+            expected_map = self.repo.get_pr_expected_map()
+            ships_meta = self.repo.get_ships_map()
+            pop_baselines = self.accounts.get_ship_population_baselines()
 
-            wins_d = max(0, cur_bucket["wins"] - int(pre_bucket.get("wins") or 0))
-            surv_d = max(0, cur_bucket["survived_battles"] - int(pre_bucket.get("survived_battles") or 0))
-            dmg_d = max(0, cur_bucket["damage_dealt"] - int(pre_bucket.get("damage_dealt") or 0))
-            frags_d = max(0, cur_bucket["frags"] - int(pre_bucket.get("frags") or 0))
-            xp_d = max(0, cur_bucket["xp"] - int(pre_bucket.get("xp") or 0))
-            spot_d = max(0, cur_bucket["damage_scouting"] - int(pre_bucket.get("damage_scouting") or 0))
-            pot_d = max(
-                0,
-                (cur_bucket["art_agro"] + cur_bucket["torpedo_agro"])
-                - (int(pre_bucket.get("art_agro") or 0) + int(pre_bucket.get("torpedo_agro") or 0)),
-            )
-            planes_d = max(0, cur_bucket["planes_killed"] - int(pre_bucket.get("planes_killed") or 0))
+            # Attribution upper bound: WG last_battle_time is battle start time (~started_at + 28..80s).
+            # Any battle recorded >30 min after started_at belongs to a later match (prevents rescue misattribution).
+            max_valid_lbt = started_at + 1800
 
-            # Require positive, consistent same-mode evidence for `exact`!
-            if stats_bucket == "pvp":
-                cur_acct_battles = int(((info.get("statistics") or {}).get("pvp") or {}).get("battles") or 0)
-                pre_acct_battles = int(p.get("pre_account_battles") or 0)
-                acct_delta = cur_acct_battles - pre_acct_battles
-                is_exact = b_delta == 1 and pre_acct_battles > 0 and acct_delta == 1
-            else:
-                is_exact = b_delta == 1
+            for p in pending_players:
+                aid = int(p["account_id"])
+                info = info_batch.get(aid)
+                if not info:
+                    continue
+                if info.get("hidden_profile"):
+                    p["hidden_profile"] = True
+                    p["post_status"] = "hidden"
+                    p["predicted_rating"] = None
+                    p["predicted_tier"] = "hidden"
+                    p["predicted_confidence"] = "hidden"
+                    changed_any = True
+                    continue
 
-            status = "exact" if is_exact else "diluted"
+                cur_lbt = int(info.get("last_battle_time") or 0)
+                pre_lbt = int(p.get("last_battle_time") or 0)
+                if cur_lbt <= pre_lbt or cur_lbt < (started_at - 60):
+                    continue
+                if cur_lbt > max_valid_lbt:
+                    p["post_status"] = "unresolved"
+                    changed_any = True
+                    continue
 
-            rated = rate_actual_match(
-                ship_id=sid,
-                tier=int(p.get("ship_tier") or 0),
-                ship_type=str(p.get("ship_type") or ""),
-                battles_delta=b_delta,
-                wins_delta=wins_d,
-                damage_delta=dmg_d,
-                frags_delta=frags_d,
-                spotting_delta=spot_d,
-                potential_delta=pot_d,
-                planes_delta=planes_d,
-                attribution_status=status,
-                predicted_rating=p.get("predicted_rating"),
-                expected_map=expected_map,
-                ships_meta=ships_meta,
-                population_baselines=pop_baselines,
-            )
+                # Player finished a battle! Query ONLY this player's single ship_id (bypassing cache!)
+                sid = int(p["ship_id"])
+                try:
+                    entries = await self.wg.get_account_ships_stats(
+                        realm,
+                        aid,
+                        ship_id=sid,
+                        extra=mode_extra,
+                        priority=PRIORITY_POSTGAME,
+                        bypass_cache=True,
+                    )
+                except Exception as exc:
+                    logger.debug("Post-game single-ship fetch failed for {}:{}: {}", realm, aid, exc)
+                    continue
 
-            p["post_status"] = status
-            p["actual_battles_delta"] = b_delta
-            p["actual_damage"] = int(round(dmg_d / b_delta))
-            p["actual_frags"] = round(frags_d / b_delta, 2) if b_delta > 1 else frags_d
-            p["actual_xp"] = int(round(xp_d / b_delta))
-            p["actual_spotting"] = int(round(spot_d / b_delta))
-            p["actual_potential"] = int(round(pot_d / b_delta))
-            p["actual_planes"] = round(planes_d / b_delta, 1) if b_delta > 1 else planes_d
-            p["actual_survived"] = bool(surv_d > 0) if b_delta == 1 else None
-            p["actual_win"] = bool(wins_d > 0) if b_delta == 1 else None
-            p["actual_pr"] = rated["actual_pr"]
-            p["actual_rating"] = rated["actual_rating"]
-            p["actual_tier"] = rated["tier_key"]
-            p["actual_color"] = rated["color"]
-            p["rating_delta"] = rated["delta"]
-            p["performance_tag"] = rated["performance_tag"]
-            changed_any = True
+                if not entries:
+                    continue
+                cur_bucket = extract_mode_bucket(entries[0], stats_bucket)
+                pre_bucket = p["pre_ship_snapshot"]
+                b_delta = int(cur_bucket["battles"]) - int(pre_bucket.get("battles") or 0)
+                if b_delta <= 0:
+                    # WG ships/stats still lagging behind account/info last_battle_time; keep pending!
+                    continue
+
+                wins_d = max(0, cur_bucket["wins"] - int(pre_bucket.get("wins") or 0))
+                surv_d = max(0, cur_bucket["survived_battles"] - int(pre_bucket.get("survived_battles") or 0))
+                dmg_d = max(0, cur_bucket["damage_dealt"] - int(pre_bucket.get("damage_dealt") or 0))
+                frags_d = max(0, cur_bucket["frags"] - int(pre_bucket.get("frags") or 0))
+                xp_d = max(0, cur_bucket["xp"] - int(pre_bucket.get("xp") or 0))
+                spot_d = max(0, cur_bucket["damage_scouting"] - int(pre_bucket.get("damage_scouting") or 0))
+                pot_d = max(
+                    0,
+                    (cur_bucket["art_agro"] + cur_bucket["torpedo_agro"])
+                    - (int(pre_bucket.get("art_agro") or 0) + int(pre_bucket.get("torpedo_agro") or 0)),
+                )
+                planes_d = max(0, cur_bucket["planes_killed"] - int(pre_bucket.get("planes_killed") or 0))
+
+                # Require positive, consistent same-mode evidence for `exact`!
+                if stats_bucket == "pvp":
+                    cur_acct_battles = int(((info.get("statistics") or {}).get("pvp") or {}).get("battles") or 0)
+                    pre_acct_battles = int(p.get("pre_account_battles") or 0)
+                    acct_delta = cur_acct_battles - pre_acct_battles
+                    is_exact = b_delta == 1 and pre_acct_battles > 0 and acct_delta == 1
+                else:
+                    is_exact = b_delta == 1
+
+                status = "exact" if is_exact else "diluted"
+
+                rated = rate_actual_match(
+                    ship_id=sid,
+                    tier=int(p.get("ship_tier") or 0),
+                    ship_type=str(p.get("ship_type") or ""),
+                    battles_delta=b_delta,
+                    wins_delta=wins_d,
+                    damage_delta=dmg_d,
+                    frags_delta=frags_d,
+                    spotting_delta=spot_d,
+                    potential_delta=pot_d,
+                    planes_delta=planes_d,
+                    attribution_status=status,
+                    predicted_rating=p.get("predicted_rating"),
+                    expected_map=expected_map,
+                    ships_meta=ships_meta,
+                    population_baselines=pop_baselines,
+                )
+
+                p["post_status"] = status
+                p["actual_battles_delta"] = b_delta
+                p["actual_damage"] = int(round(dmg_d / b_delta))
+                p["actual_frags"] = round(frags_d / b_delta, 2) if b_delta > 1 else frags_d
+                p["actual_xp"] = int(round(xp_d / b_delta))
+                p["actual_spotting"] = int(round(spot_d / b_delta))
+                p["actual_potential"] = int(round(pot_d / b_delta))
+                p["actual_planes"] = round(planes_d / b_delta, 1) if b_delta > 1 else planes_d
+                p["actual_survived"] = bool(surv_d > 0) if b_delta == 1 else None
+                p["actual_win"] = bool(wins_d > 0) if b_delta == 1 else None
+                p["actual_pr"] = rated["actual_pr"]
+                p["actual_rating"] = rated["actual_rating"]
+                p["actual_tier"] = rated["tier_key"]
+                p["actual_color"] = rated["color"]
+                p["rating_delta"] = rated["delta"]
+                p["performance_tag"] = rated["performance_tag"]
+                changed_any = True
 
         remaining = [p for p in players if p.get("post_status") == "pending"]
         expired = now >= deadline_at
 
-        # Infer outcome using quorum + majority vote across exact players so a single player
-        # with WG API lag from a previous battle can never label an ongoing match win/loss
-        # or poison the real outcome once the rest of the lobby finishes.
-        f_wins = [
-            bool(p["actual_win"])
-            for p in players
-            if p.get("team") == "friendly" and p.get("post_status") == "exact" and p.get("actual_win") is not None
-        ]
-        e_wins = [
-            bool(p["actual_win"])
-            for p in players
-            if p.get("team") == "enemy" and p.get("post_status") == "exact" and p.get("actual_win") is not None
-        ]
-        self_exact_win: bool | None = next(
-            (
-                bool(p["actual_win"])
-                for p in players
-                if p.get("is_self") and p.get("post_status") == "exact" and p.get("actual_win") is not None
-            ),
-            None,
-        )
-        total_public = sum(
-            1 for p in players if not p.get("is_bot") and not p.get("hidden_profile") and p.get("account_id")
-        )
+        # Infer outcome using account-deduplicated quorum + majority vote with positive winner evidence,
+        # so a single lagged player or a draw (all actual_win=False) never produces a false win/loss.
+        f_votes_by_aid: dict[int, bool] = {}
+        e_votes_by_aid: dict[int, bool] = {}
+        public_aids: set[int] = set()
+        self_exact_win: bool | None = None
+        for p in players:
+            aid_raw = p.get("account_id")
+            if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
+                continue
+            aid_int = int(aid_raw)
+            public_aids.add(aid_int)
+            if p.get("post_status") == "exact" and p.get("actual_win") is not None:
+                won = bool(p["actual_win"])
+                if p.get("is_self"):
+                    self_exact_win = won
+                if p.get("team") == "friendly":
+                    f_votes_by_aid.setdefault(aid_int, won)
+                elif p.get("team") == "enemy":
+                    e_votes_by_aid.setdefault(aid_int, won)
+
+        f_wins = list(f_votes_by_aid.values())
+        e_wins = list(e_votes_by_aid.values())
+        total_public = len(public_aids)
         total_exact_votes = len(f_wins) + len(e_wins)
         quorum = min(3, max(1, total_public))
-        can_infer = (not remaining) or expired or (self_exact_win is not None) or (total_exact_votes >= quorum)
+        can_infer = (not remaining) or expired or (total_exact_votes >= quorum)
 
         if not can_infer or total_exact_votes == 0:
             match_doc["outcome"] = "unknown"
         elif f_wins and e_wins and not any(f_wins) and not any(e_wins):
             match_doc["outcome"] = "draw"
         else:
-            # Friendly win evidence: friendly players who won + enemy players who lost
             win_votes = sum(1 for w in f_wins if w) + sum(1 for w in e_wins if not w)
-            # Friendly loss evidence: friendly players who lost + enemy players who won
             loss_votes = sum(1 for w in f_wins if not w) + sum(1 for w in e_wins if w)
-            if win_votes > loss_votes and (win_votes >= 2 * loss_votes or self_exact_win is True):
+            # Require positive winner evidence (any(f_wins) for win, any(e_wins) for loss)
+            # so a draw where only one side reported actual_win=False cannot flip to win/loss.
+            if win_votes > loss_votes and any(f_wins) and (win_votes >= 2 * loss_votes or self_exact_win is True):
                 match_doc["outcome"] = "win"
-            elif loss_votes > win_votes and (loss_votes >= 2 * win_votes or self_exact_win is False):
+            elif loss_votes > win_votes and any(e_wins) and (loss_votes >= 2 * win_votes or self_exact_win is False):
                 match_doc["outcome"] = "loss"
             else:
                 match_doc["outcome"] = "unknown"
 
         if not remaining:
-            match_doc["status"] = "completed"
+            has_unresolved = any(p.get("post_status") == "unresolved" for p in players)
+            match_doc["status"] = "partial" if has_unresolved else "completed"
             match_doc["ended_at"] = match_doc.get("ended_at") or now
         elif expired:
             for p in remaining:

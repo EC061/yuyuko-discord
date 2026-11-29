@@ -30,6 +30,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify RUST_TOOLCHAIN matches rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $toml = Get-Content "desktop/src-tauri/rust-toolchain.toml" -Raw
+          if ($toml -notmatch 'channel\s*=\s*"([^"]+)"') {
+            Write-Error "Could not parse channel from desktop/src-tauri/rust-toolchain.toml"
+            exit 1
+          }
+          $tomlVer = $Matches[1]
+          if ($tomlVer -ne $env:RUST_TOOLCHAIN) {
+            Write-Error "RUST_TOOLCHAIN ($($env:RUST_TOOLCHAIN)) does not match rust-toolchain.toml ($tomlVer)"
+            exit 1
+          }
+          Write-Host "Verified Rust toolchain sync: $tomlVer"
+
       - name: Set up Windows Dev Drive (ReFS)
         uses: samypr100/setup-dev-drive@v4
         with:

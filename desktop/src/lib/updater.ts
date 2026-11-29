@@ -57,10 +57,13 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
   const runCheck = useCallback(async (silent: boolean) => {
     if (busyRef.current) return;
     busyRef.current = true;
-    if (!silent) setPhase("checking");
-    setError(null);
+    if (!silent) {
+      setPhase("checking");
+      setError(null);
+    }
     try {
       const found = await checkForAppUpdate();
+      setError(null);
       setLastCheckedAt(Date.now());
       setUpdate(found);
       if (found) {
@@ -72,7 +75,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
         }
       } else {
         seenVersionRef.current = null;
-        setPhase(silent ? "idle" : "up_to_date");
+        setPhase((cur) => (silent ? (cur === "up_to_date" ? cur : "idle") : "up_to_date"));
       }
     } catch (e) {
       if (!silent) {
@@ -115,6 +118,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
     } catch (e) {
       setError(String(e));
       setPhase("error");
+      setBannerDismissed(false);
     } finally {
       busyRef.current = false;
     }

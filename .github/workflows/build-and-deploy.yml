@@ -4,15 +4,6 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
-    paths-ignore:
-      - "desktop/**"
-      - "tests/**"
-      - ".github/dependabot.yml"
-      - ".github/workflows/ci-*.yml"
-      - ".github/workflows/build-windows-client.yml"
-      - ".github/workflows/upstream-watch.yml"
-      - "**/*.md"
-      - ".env.example"
   workflow_dispatch:
 
 permissions:
@@ -38,6 +29,7 @@ jobs:
       image: ${{ steps.meta.outputs.image }}
       playwright_version: ${{ steps.meta.outputs.playwright_version }}
       skip_build: ${{ steps.meta.outputs.skip_build }}
+      existing_digest: ${{ steps.meta.outputs.existing_digest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -74,19 +66,53 @@ jobs:
           echo "Resolved locked Playwright version: ${PW_VER}"
 
           SKIP_BUILD=false
+          EXISTING_DIGEST=""
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            SHORT_SHA="${GITHUB_SHA::7}"
-            EXISTING_REF="${REGISTRY}/${IMAGE_LOWER}:sha-${SHORT_SHA}"
-            if docker buildx imagetools inspect "${EXISTING_REF}" >/dev/null 2>&1; then
-              echo "Found existing multi-arch manifest ${EXISTING_REF}; will retag without rebuilding."
-              SKIP_BUILD=true
+            EXISTING_REF="${REGISTRY}/${IMAGE_LOWER}:sha-${GITHUB_SHA}"
+            if DIGEST_RAW=$(docker buildx imagetools inspect "${EXISTING_REF}" --format '{{json .Manifest.Digest}}' 2>/dev/null); then
+              EXISTING_DIGEST="${DIGEST_RAW//\"/}"
+              if [[ "${EXISTING_DIGEST}" == sha256:* ]]; then
+                echo "Found existing immutable multi-arch manifest ${EXISTING_REF} (${EXISTING_DIGEST}); will retag without rebuilding."
+                SKIP_BUILD=true
+              fi
             fi
           fi
           echo "skip_build=${SKIP_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "existing_digest=${EXISTING_DIGEST}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Backend Lint & Unit Tests
+    needs: prepare
+    if: needs.prepare.outputs.skip_build != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies (frozen)
+        run: uv sync --frozen --dev
+
+      - name: Lint (ruff)
+        run: uv run ruff check src tests
+
+      - name: Unit & integration tests (pytest)
+        run: uv run pytest -v
 
   build:
     name: Native Build (${{ matrix.platform }})
-    needs: prepare
+    needs: [prepare, test]
     if: needs.prepare.outputs.skip_build != 'true'
     strategy:
       fail-fast: false
@@ -146,8 +172,8 @@ jobs:
 
   merge:
     name: Merge Multi-Arch Manifest
-    needs: [prepare, build]
-    if: "!cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.skip_build == 'true' || needs.build.result == 'success')"
+    needs: [prepare, test, build]
+    if: "!cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.skip_build == 'true' || (needs.test.result == 'success' && needs.build.result == 'success'))"
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -175,6 +201,7 @@ jobs:
         env:
           IMAGE_LOWER: ${{ needs.prepare.outputs.image }}
           SKIP_BUILD: ${{ needs.prepare.outputs.skip_build }}
+          EXISTING_DIGEST: ${{ needs.prepare.outputs.existing_digest }}
         run: |
           set -euo pipefail
           IMAGE_REF="${REGISTRY}/${IMAGE_LOWER}"
@@ -182,13 +209,17 @@ jobs:
 
           if [[ "${SKIP_BUILD}" == "true" ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
-            docker buildx imagetools create -t "${IMAGE_REF}:${TAG_NAME}" "${IMAGE_REF}:sha-${SHORT_SHA}"
+            if [[ "${EXISTING_DIGEST}" != sha256:* ]]; then
+              echo "::error::Missing immutable existing_digest for tag retag"
+              exit 1
+            fi
+            docker buildx imagetools create -t "${IMAGE_REF}:${TAG_NAME}" "${IMAGE_REF}@${EXISTING_DIGEST}"
             docker buildx imagetools inspect "${IMAGE_REF}:${TAG_NAME}"
             echo "image_tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          TAG_ARGS=(-t "${IMAGE_REF}:sha-${SHORT_SHA}")
+          TAG_ARGS=(-t "${IMAGE_REF}:sha-${GITHUB_SHA}" -t "${IMAGE_REF}:sha-${SHORT_SHA}")
           if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             TAG_ARGS+=(-t "${IMAGE_REF}:latest")
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
@@ -202,8 +233,8 @@ jobs:
           done
 
           docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
-          docker buildx imagetools inspect "${IMAGE_REF}:sha-${SHORT_SHA}"
-          echo "image_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools inspect "${IMAGE_REF}:sha-${GITHUB_SHA}"
+          echo "image_tag=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
   deploy:
     name: Deploy to Oracle ARM VPS via SSH

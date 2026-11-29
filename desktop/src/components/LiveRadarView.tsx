@@ -370,7 +370,7 @@ export const LiveRadarView: React.FC<Props> = ({
                 <span className="font-bold tnum shrink-0" style={{ color: "var(--warning)" }}>
                   {formatTier(p.ship_tier)}
                 </span>
-                <span className="truncate">{shipDisplayName(p, lang)}</span>
+                <span className="truncate min-w-[3em]">{shipDisplayName(p, lang)}</span>
                 {!mirrored && <PlayerChips p={p} zh={zh} metrics={m} />}
               </div>
             </div>
@@ -728,7 +728,7 @@ export const LiveRadarView: React.FC<Props> = ({
         </div>
 
         {/* Right Analytics Sidebar matching 海猴雷达 */}
-        <div className="flex flex-col gap-2 min-h-0 overflow-hidden">
+        <div className="flex flex-col gap-2 min-h-0 overflow-y-auto pr-0.5">
           <div className="card shrink-0 grid grid-cols-2 gap-x-2 gap-y-1.5 p-2 text-xs">
             {[
               {

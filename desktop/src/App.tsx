@@ -294,7 +294,11 @@ export const App: React.FC = () => {
           return;
         }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
-          setActiveMatch((cur) => (!cur || cur.id === ev.match.id ? ev.match : cur));
+          setActiveMatch((cur) => {
+            if (cur) return cur.id === ev.match.id ? ev.match : cur;
+            if (ev.type === "postgame.updated" && ev.match.status !== "live") return cur;
+            return ev.match;
+          });
           if (ev.type === "radar.completed") {
             pushLog(curLang === "zh" ? "数据获取成功，已开启后台 30 分钟战后追踪。" : "Match data ready; 30-min post-game tracker active.");
           } else if (ev.type === "postgame.updated") {
@@ -506,9 +510,20 @@ export const App: React.FC = () => {
 
   async function handleTriggerPostPoll(matchId: string) {
     setPostPolling(true);
-    await apiRequest("POST", `/api/v1/radar/matches/${matchId}/finalize`);
-    await handleSelectHistoryMatch(matchId);
-    setPostPolling(false);
+    try {
+      const res = await apiRequest<{ queued?: boolean; status?: string; detail?: string }>(
+        "POST",
+        `/api/v1/radar/matches/${matchId}/finalize`
+      );
+      if (res.status === 429) {
+        pushLog(lang === "zh" ? "⏳ 战后检查冷却中，请稍后再试。" : "⏳ Post-game check on cooldown; please wait a moment.");
+      } else if (res.ok && res.body?.queued === false) {
+        pushLog(lang === "zh" ? "ℹ️ 该对局暂无可重新检查的未解析数据。" : "ℹ️ No retryable unresolved data for this match.");
+      }
+      await handleSelectHistoryMatch(matchId);
+    } finally {
+      setPostPolling(false);
+    }
   }
 
   async function handleChangeLang(nextLang: Lang) {

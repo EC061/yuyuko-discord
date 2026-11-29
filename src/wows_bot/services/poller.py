@@ -32,6 +32,7 @@ class PollerService:
         self.wg = wg_client
         self.pr_client = pr_client
         self._in_flight_diffs: set[tuple[str, int]] = set()
+        self._retrying_polls: dict[tuple[str, int], float] = {}
 
     async def sync_reference_data(self) -> None:
         """Refresh PR expected values and WG ship encyclopedia (offloaded to thread)."""
@@ -108,7 +109,7 @@ class PollerService:
 
             if needs_seed or has_new_battle:
                 key = (realm, aid)
-                if key in self._in_flight_diffs:
+                if key in self._in_flight_diffs or self.has_pending_retry(realm, aid):
                     continue
                 if poll_q is not None:
                     self._in_flight_diffs.add(key)
@@ -134,6 +135,26 @@ class PollerService:
     def has_in_flight_diff(self, realm: Realm, account_id: int) -> bool:
         return (realm, account_id) in self._in_flight_diffs
 
+    def mark_retry_pending(self, realm: Realm, account_id: int, ttl_s: float) -> None:
+        now = time.monotonic()
+        expired = [k for k, exp in self._retrying_polls.items() if exp <= now]
+        for k in expired:
+            self._retrying_polls.pop(k, None)
+        self._retrying_polls[(realm, account_id)] = now + max(1.0, ttl_s)
+
+    def clear_retry_pending(self, realm: Realm, account_id: int) -> None:
+        self._retrying_polls.pop((realm, account_id), None)
+
+    def has_pending_retry(self, realm: Realm, account_id: int) -> bool:
+        key = (realm, account_id)
+        exp = self._retrying_polls.get(key)
+        if exp is None:
+            return False
+        if exp <= time.monotonic():
+            self._retrying_polls.pop(key, None)
+            return False
+        return True
+
     async def process_player_diff(
         self,
         realm: Realm,
@@ -143,12 +164,14 @@ class PollerService:
         last_battle_time: int | None = None,
     ) -> list[int]:
         """Fetch per-ship stats, compute diffs, and commit snapshot + battles + outbox atomically."""
+        key = (realm, account_id)
+        self._in_flight_diffs.add(key)
         try:
             return await self._process_player_diff_inner(
                 realm, account_id, nickname=nickname, last_battle_time=last_battle_time
             )
         finally:
-            self._in_flight_diffs.discard((realm, account_id))
+            self._in_flight_diffs.discard(key)
 
     async def _process_player_diff_inner(
         self,

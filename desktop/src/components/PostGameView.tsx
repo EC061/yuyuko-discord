@@ -288,17 +288,18 @@ export const PostGameView: React.FC<Props> = ({
                 : { label: status, short: status, color: "var(--accent-text)" };
 
   function renderHistoryTitle(item: MatchSummaryItem) {
-    const shipName = zh
-      ? item.self_ship_name_zh || item.self_ship_name_en
-      : item.self_ship_name_en || item.self_ship_name_zh;
+    const shipName =
+      item.self_ship_tier && item.self_ship_tier > 0
+        ? zh
+          ? item.self_ship_name_zh || item.self_ship_name_en
+          : item.self_ship_name_en || item.self_ship_name_zh
+        : "";
     if (shipName) {
       return (
         <span className="truncate flex items-baseline gap-1 min-w-0">
-          {item.self_ship_tier ? (
-            <span className="font-bold tnum shrink-0" style={{ color: "var(--warning)" }}>
-              {formatTier(item.self_ship_tier)}
-            </span>
-          ) : null}
+          <span className="font-bold tnum shrink-0" style={{ color: "var(--warning)" }}>
+            {formatTier(item.self_ship_tier!)}
+          </span>
           <span className="truncate">{shipName}</span>
         </span>
       );
@@ -421,7 +422,10 @@ export const PostGameView: React.FC<Props> = ({
                           {match.summary.enemy.avg_actual_rating?.toFixed(2) ?? "-"}
                         </div>
                       </div>
-                      {match.status !== "completed" && match.status !== "unsupported_mode" && (
+                      {(match.status === "post_pending" ||
+                        (match.status === "partial" &&
+                          match.coverage.unresolved_count > 0 &&
+                          Date.now() / 1000 - match.started_at <= 86400)) && (
                         <button onClick={() => onTriggerPoll(match.id)} disabled={polling} className="btn btn-primary ml-2">
                           <RefreshCw className={`w-3.5 h-3.5 ${polling ? "animate-spin" : ""}`} />
                           {zh ? "立即检查战后数据" : "Check Post-Game Now"}
@@ -446,31 +450,31 @@ export const PostGameView: React.FC<Props> = ({
               );
             })()}
 
-            {/* Division / Personal Highlight Card */}
+            {/* Squad / Guildmates or Personal Highlight Card */}
             {squadPlayers.length > 1 ? (() => {
               const predVals = squadPlayers
                 .map((p) => p.predicted_rating)
                 .filter((v): v is number => v !== null);
-              const actVals = squadPlayers
+              const exactSquad = squadPlayers.filter((p) => p.post_status === "exact");
+              const actVals = exactSquad
                 .map((p) => p.actual_rating)
                 .filter((v): v is number => v !== null);
               const avgPred = predVals.length > 0 ? predVals.reduce((a, b) => a + b, 0) / predVals.length : null;
               const avgAct = actVals.length > 0 ? actVals.reduce((a, b) => a + b, 0) / actVals.length : null;
-              const hasDmg = squadPlayers.some((p) => p.actual_damage !== null);
-              const totalDmg = squadPlayers.reduce((sum, p) => sum + (p.actual_damage ?? 0), 0);
-              const hasFrags = squadPlayers.some((p) => p.actual_frags !== null);
-              const totalFrags = squadPlayers.reduce((sum, p) => sum + (p.actual_frags ?? 0), 0);
-              const resolvedCount = squadPlayers.filter(
-                (p) => p.post_status === "exact" || p.post_status === "diluted"
-              ).length;
+              const hasDmg = exactSquad.some((p) => p.actual_damage !== null);
+              const totalDmg = exactSquad.reduce((sum, p) => sum + (p.actual_damage ?? 0), 0);
+              const hasFrags = exactSquad.some((p) => p.actual_frags !== null);
+              const totalFrags = exactSquad.reduce((sum, p) => sum + (p.actual_frags ?? 0), 0);
+              const resolvedCount = exactSquad.length;
+              const isSoloMode = ["pvp_solo", "rank_solo", "ranked"].includes((match.match_group || "").toLowerCase());
               const title =
-                squadPlayers.length <= 3
+                !isSoloMode && squadPlayers.length <= 3
                   ? zh
-                    ? `${squadPlayers.length} 人车队 · 本场表现`
-                    : `${squadPlayers.length}-Player Division Performance`
+                    ? `同局车队 / 工会 (${squadPlayers.length} 人)`
+                    : `Squad / Guildmates (${squadPlayers.length})`
                   : zh
                     ? `同局工会 / 军团 (${squadPlayers.length} 人)`
-                    : `Guild / Clan Squad (${squadPlayers.length})`;
+                    : `Allied Guild / Clan (${squadPlayers.length})`;
 
               return (
                 <div
@@ -549,6 +553,14 @@ export const PostGameView: React.FC<Props> = ({
                               {isClan && (
                                 <span className="chip" style={{ color: "#0284c7", background: "rgba(14, 165, 233, 0.12)" }}>
                                   {zh ? "军团" : "Clan"}
+                                </span>
+                              )}
+                              {p.post_status === "diluted" && (
+                                <span
+                                  className="chip"
+                                  style={{ color: "var(--warning)", background: "color-mix(in srgb, var(--warning) 14%, transparent)" }}
+                                >
+                                  {zh ? `${p.actual_battles_delta}局均值` : `${p.actual_battles_delta}g avg`}
                                 </span>
                               )}
                             </div>

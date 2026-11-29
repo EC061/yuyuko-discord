@@ -3,8 +3,6 @@ name: Build & Release Windows Desktop Client (Tauri v2)
 on:
   push:
     branches: ["main", "dev"]
-    paths:
-      - "desktop/**"
   workflow_dispatch:
     inputs:
       bump:
@@ -103,12 +101,48 @@ jobs:
           path: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri/target/release/bundle/nsis/*.exe
           retention-days: 7
 
+  # Fast gate for `dev` pushes so backend-only `dev` commits skip Windows builds without blocking `main` batched releases.
+  dev-gate:
+    name: Check Dev Desktop Changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "${BEFORE_SHA}" "${AFTER_SHA}" | grep -qE '^(desktop/|\.github/workflows/build-windows-client\.yml$)'; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No desktop changes in this dev push; skipping release-dev."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # ---------------------------------------------------------------------------
-  # DIRECT RELEASE BUILDS (no duplicate CI tests — PRs already validated CI)
+  # RELEASE BUILDS
   # ---------------------------------------------------------------------------
   release-dev:
     name: Windows x64 Dev Side-by-Side Pre-Release
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.publish_release != false)
+    needs: [dev-gate]
+    if: |
+      !cancelled() && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.dev-gate.result == 'success' && needs.dev-gate.outputs.should_build == 'true') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.publish_release != false)
+      )
     runs-on: windows-latest
     permissions:
       contents: write
@@ -141,15 +175,20 @@ jobs:
           $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
           $baseVer = [string]$pkg.version
           $latestTag = git tag --list "v*" --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1
+          $targetBase = $baseVer
           if ($latestTag -and $latestTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
             $tagVer = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
             if ([version]$tagVer -ge [version]$baseVer) {
-              $baseVer = $tagVer
+              $parts = $tagVer.Split('.')
+              $nextPatch = [int]$parts[2] + 1
+              $targetBase = "$($parts[0]).$($parts[1]).$nextPatch"
             }
+          } else {
+            $parts = $baseVer.Split('.')
+            $nextPatch = [int]$parts[2] + 1
+            $targetBase = "$($parts[0]).$($parts[1]).$nextPatch"
           }
-          $parts = $baseVer.Split('.')
-          $nextPatch = [int]$parts[2] + 1
-          $devVer = "$($parts[0]).$($parts[1]).$nextPatch-dev.$($env:GITHUB_RUN_NUMBER)"
+          $devVer = "$targetBase-dev.$($env:GITHUB_RUN_NUMBER)"
 
           Write-Host "Resolved side-by-side Dev version: $devVer"
           "version=$devVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -176,7 +215,7 @@ jobs:
             '',
             ('> Dev testing channel (`dev` branch · side-by-side install · commit `{0}`).' -f $shortSha)
           ) -join "`n"
-          $eof = "EOF_NOTES_$($env:GITHUB_RUN_NUMBER)"
+          $eof = "EOF_$([Guid]::NewGuid().ToString('N'))"
           "notes<<$eof" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
           $notesBody | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
           $eof | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
@@ -314,25 +353,26 @@ jobs:
           $baseVer = [string]$pkg.version
 
           # Strictly match semver vX.Y.Z tags so prerelease/non-semver tags never block monotonic increment.
-          # If no release tag exists yet, publish $baseVer (0.0.1) as the initial v0.0.1 release;
-          # on every subsequent release, auto-increment from max(latestTag, baseVer).
+          # If package.json was explicitly bumped above latestTag (e.g. 0.0.3 > v0.0.2), publish $baseVer directly;
+          # otherwise auto-increment from $latestTag using BUMP_KIND.
           $latestTag = git tag --list "v*" --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1
           if ($latestTag -and $latestTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
             $tagVer = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
-            if ([version]$tagVer -ge [version]$baseVer) {
-              $baseVer = $tagVer
-            }
-            $parts = $baseVer.Split('.')
-            $major = [int]$parts[0]
-            $minor = [int]$parts[1]
-            $patch = [int]$parts[2]
+            if ([version]$baseVer -gt [version]$tagVer) {
+              $nextVer = $baseVer
+            } else {
+              $parts = $tagVer.Split('.')
+              $major = [int]$parts[0]
+              $minor = [int]$parts[1]
+              $patch = [int]$parts[2]
 
-            switch ($env:BUMP_KIND) {
-              "major" { $major += 1; $minor = 0; $patch = 0 }
-              "minor" { $minor += 1; $patch = 0 }
-              default { $patch += 1 }
+              switch ($env:BUMP_KIND) {
+                "major" { $major += 1; $minor = 0; $patch = 0 }
+                "minor" { $minor += 1; $patch = 0 }
+                default { $patch += 1 }
+              }
+              $nextVer = "$major.$minor.$patch"
             }
-            $nextVer = "$major.$minor.$patch"
           } else {
             $nextVer = $baseVer
           }
@@ -362,7 +402,7 @@ jobs:
             '',
             '> Default backend is for internal Discord guild use; self-hosters can configure their Server URL on the login screen.'
           ) -join "`n"
-          $eof = "EOF_REL_$($env:GITHUB_RUN_NUMBER)"
+          $eof = "EOF_$([Guid]::NewGuid().ToString('N'))"
           "notes<<$eof" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
           $releaseNotes | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
           $eof | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
@@ -408,9 +448,18 @@ jobs:
           shared-key: windows-tauri
           save-if: true
 
-      - name: Install frontend dependencies
+      - name: Install frontend dependencies & verify tests
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
-        run: npm ci
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests before signing release
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri
+        env:
+          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+        run: cargo test --release --features tauri/custom-protocol
 
       - name: Build & Publish Signed Windows Release with Auto-Updater Manifest
         uses: tauri-apps/tauri-action@v1

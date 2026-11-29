@@ -46,7 +46,6 @@ class WorkerRunner:
         self.events = events
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
-        self._retrying_polls: dict[tuple[str, int], float] = {}
 
     def is_healthy(self) -> bool:
         return bool(self._tasks) and all(not t.done() for t in self._tasks)
@@ -141,18 +140,18 @@ class WorkerRunner:
             except TimeoutError:
                 continue
 
-    async def _maybe_defer_incomplete_group(self, mg_id: int, *, allow_final_recheck: bool) -> bool:
-        """Return True if an incomplete division has a lagging/in-flight squadmate worth waiting for."""
+    async def _maybe_defer_incomplete_group(self, mg_id: int, *, allow_final_recheck: bool) -> str | None:
+        """Return deferral reason ('inflight' | 'rechecked') if an incomplete division has a lagging squadmate."""
         group = self.repo.get_match_group_with_records(mg_id)
         if not group or group["status"] != "collecting":
-            return False
+            return None
         member_ids = {int(r["account_id"]) for r in group["records"]}
         expected_div = int(group["expected_div_size"])
         if len(member_ids) >= expected_div:
-            return False
+            return None
         age_s = int(time.time()) - int(group["created_at"])
         if age_s >= 150:
-            return False
+            return None
 
         realm = group["realm"]
         missing_related: set[int] = set()
@@ -160,11 +159,10 @@ class WorkerRunner:
             missing_related.update(self.repo.list_related_tracked_account_ids(realm, aid))
         missing_related -= member_ids
         if not missing_related:
-            return False
+            return None
 
-        now_mono = time.monotonic()
         if any(
-            self.poller.has_in_flight_diff(realm, aid) or self._retrying_polls.get((realm, aid), 0.0) > now_mono
+            self.poller.has_in_flight_diff(realm, aid) or self.poller.has_pending_retry(realm, aid)
             for aid in missing_related
         ):
             logger.info(
@@ -173,7 +171,7 @@ class WorkerRunner:
                 len(member_ids),
                 expected_div,
             )
-            return True
+            return "inflight"
 
         if allow_final_recheck:
             enqueued = await self.poller.poll_realm(realm, only_account_ids=missing_related)
@@ -185,8 +183,8 @@ class WorkerRunner:
                     expected_div,
                     enqueued,
                 )
-                return True
-        return False
+                return "rechecked"
+        return None
 
     async def _consume_poll_queue(self) -> None:
         q = self.repo.dbm.poll_queue
@@ -205,16 +203,16 @@ class WorkerRunner:
                         nickname=payload.get("nickname"),
                         last_battle_time=payload.get("last_battle_time"),
                     )
-                    self._retrying_polls.pop((realm, aid), None)
+                    self.poller.clear_retry_pending(realm, aid)
                 job.ack()
             except ShipsStatsLagError as exc:
                 if payload.get("type") == "fetch_player_diff":
-                    self._retrying_polls[(payload["realm"], int(payload["account_id"]))] = time.monotonic() + 18.0
+                    self.poller.mark_retry_pending(payload["realm"], int(payload["account_id"]), 18.0)
                 logger.info("poll job #{} delayed due to WG ships/stats lag: {}", job.id, exc)
                 job.retry(12, "wg_ships_stats_lag")
             except Exception as exc:
                 if payload.get("type") == "fetch_player_diff":
-                    self._retrying_polls.pop((payload["realm"], int(payload["account_id"])), None)
+                    self.poller.mark_retry_pending(payload["realm"], int(payload["account_id"]), 20.0)
                 logger.warning("poll job #{} failed ({}): {}", job.id, type(exc).__name__, exc)
                 job.retry(15, type(exc).__name__)
 
@@ -236,15 +234,17 @@ class WorkerRunner:
                             await self.poller.poll_realm(realm, only_account_ids=set(related))
                 elif jtype == "finalize_match_group":
                     mg_id = int(payload["match_group_id"])
-                    if await self._maybe_defer_incomplete_group(
+                    prev_rechecked = bool(payload.get("final_recheck_done"))
+                    defer_reason = await self._maybe_defer_incomplete_group(
                         mg_id,
-                        allow_final_recheck=not bool(payload.get("final_recheck_done")),
-                    ):
+                        allow_final_recheck=not prev_rechecked,
+                    )
+                    if defer_reason is not None:
                         q.enqueue(
                             {
                                 "type": "finalize_match_group",
                                 "match_group_id": mg_id,
-                                "final_recheck_done": True,
+                                "final_recheck_done": prev_rechecked or defer_reason == "rechecked",
                             },
                             delay=15.0,
                         )
