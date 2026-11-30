@@ -31,6 +31,7 @@ import {
   buildSortedComparisonSeries,
   computeRosterMetrics,
   formatCompactBattles,
+  formatCompactNumber,
   formatTier,
   shipDisplayName,
   sortTeamPlayers,
@@ -435,7 +436,7 @@ export const LiveRadarView: React.FC<Props> = ({
                   </div>
                   <div className="text-[var(--text-muted)] whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
                     {formatCompactBattles(p.ship_battles)} ·{" "}
-                    {p.ship_avg_damage !== null ? `${(p.ship_avg_damage / 1000).toFixed(1)}k` : "-"}
+                    {formatCompactNumber(p.ship_avg_damage)}
                   </div>
                 </>
               )}
