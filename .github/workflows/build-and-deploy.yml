@@ -1,4 +1,4 @@
-name: Multi-Arch GHCR Build & SSH Deploy
+name: "main → Deploy server (Docker + VPS)"
 
 on:
   push:
