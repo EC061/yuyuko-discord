@@ -21,6 +21,26 @@ export function formatCompactBattles(battles: number | null): string {
   return String(Math.round(battles));
 }
 
+/**
+ * Auto-scaling compact number for damage-like values: 950 → "950", 45_492 → "45.5k", 190_054 → "190k",
+ * 1_408_000 → "1.41M", 12_300_000 → "12.3M".
+ */
+export function formatCompactNumber(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "-";
+  const sign = value < 0 ? "-" : "";
+  const n = Math.abs(value);
+  const fmt = (v: number, unit: string) => {
+    const digits = v >= 100 ? 0 : v >= 10 ? 1 : 2;
+    return `${sign}${Number(v.toFixed(digits))}${unit}`;
+  };
+  if (n >= 999_500) return fmt(n / 1_000_000, "M");
+  if (n >= 1000) {
+    const k = n / 1000;
+    return k >= 99.95 ? `${sign}${Math.round(k)}k` : `${sign}${Number(k.toFixed(1))}k`;
+  }
+  return `${sign}${Math.round(n)}`;
+}
+
 export interface RosterMetrics {
   rowHeight: number;
   scale: number;

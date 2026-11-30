@@ -3,6 +3,7 @@ import {
   buildKdeSeries,
   buildSortedComparisonSeries,
   computeRosterMetrics,
+  formatCompactNumber,
   formatCompactBattles,
   formatTier,
   sortTeamPlayers,
@@ -120,5 +121,19 @@ describe("radarMath", () => {
     expect(default860.nameFs).toBeLessThan(full1080.nameFs);
     expect(full1080.badgeH).toBeLessThanOrEqual(48);
     expect(ultrawide1440.nameFs).toBeLessThanOrEqual(15.5);
+  });
+});
+
+describe("formatCompactNumber", () => {
+  it("switches units automatically", () => {
+    expect(formatCompactNumber(null)).toBe("-");
+    expect(formatCompactNumber(0)).toBe("0");
+    expect(formatCompactNumber(950)).toBe("950");
+    expect(formatCompactNumber(45_492)).toBe("45.5k");
+    expect(formatCompactNumber(190_054)).toBe("190k");
+    expect(formatCompactNumber(999_999)).toBe("1M");
+    expect(formatCompactNumber(1_408_000)).toBe("1.41M");
+    expect(formatCompactNumber(2_256_000)).toBe("2.26M");
+    expect(formatCompactNumber(12_300_000)).toBe("12.3M");
   });
 });
