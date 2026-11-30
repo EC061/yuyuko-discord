@@ -293,3 +293,22 @@ async def test_wg_api_retries_source_not_available(monkeypatch: pytest.MonkeyPat
         )
         payload = await client._request_raw("na", "/ships/stats/", {})
     assert payload["status"] == "ok" and route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_recent_live_data_is_cached_briefly() -> None:
+    from unittest.mock import AsyncMock
+
+    from wows_bot.services.queries import QueryService
+
+    wg = MagicMock()
+    wg.get_account_ships_stats = AsyncMock(return_value=[{"ship_id": 1}])
+    wg.get_account_clan = AsyncMock(return_value={"tag": "ABC"})
+    qs = QueryService(MagicMock(), wg, MagicMock())
+    first = await qs._recent_live_data("na", 7, 0)
+    second = await qs._recent_live_data("na", 7, 0)
+    assert first == second == ([{"ship_id": 1}], {"tag": "ABC"})
+    assert wg.get_account_ships_stats.await_count == 1 and wg.get_account_clan.await_count == 1
+    qs._recent_live[("na", 7)] = (0.0, [], None)  # expired
+    await qs._recent_live_data("na", 7, 0)
+    assert wg.get_account_ships_stats.await_count == 2
