@@ -167,6 +167,7 @@ jobs:
         id: ver
         shell: pwsh
         env:
+          GH_TOKEN: ${{ github.token }}
           UPDATER_PUBKEY: ${{ vars.TAURI_DEV_UPDATER_PUBKEY }}
           SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_DEV_SIGNING_PRIVATE_KEY }}
         run: |
@@ -199,9 +200,54 @@ jobs:
             $nextPatch = [int]$parts[2] + 1
             $targetBase = "$($parts[0]).$($parts[1]).$nextPatch"
           }
-          $devVer = "$targetBase-dev.$($env:GITHUB_RUN_NUMBER)"
 
-          Write-Host "Resolved side-by-side Dev version: $devVer"
+          # Derive the per-base dev counter from the currently published rolling `desktop-dev` latest.json
+          # before build/publish overwrites it or post-publish cleanup prunes old assets.
+          # Workflow-level `concurrency` serializes dev runs with `cancel-in-progress`; a cancelled run
+          # never publishes, so reading latest.json here is race-free and reusing an unpublished number is safe.
+          $publishedVer = $null
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("desktop-dev-latest-" + [Guid]::NewGuid().ToString('N'))
+          try {
+            New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+            $global:LASTEXITCODE = 0
+            gh release download desktop-dev --repo $env:GITHUB_REPOSITORY --pattern latest.json --dir $tmpDir --clobber
+            $latestJsonPath = Join-Path $tmpDir "latest.json"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $latestJsonPath)) {
+              $latestMeta = Get-Content -LiteralPath $latestJsonPath -Raw | ConvertFrom-Json
+              if ($latestMeta -and $latestMeta.PSObject.Properties['version'] -and -not [string]::IsNullOrWhiteSpace([string]$latestMeta.version)) {
+                $publishedVer = ([string]$latestMeta.version).Trim()
+              }
+            }
+          } catch {
+            Write-Host "Could not read published desktop-dev latest.json (treating as none): $_"
+          } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+            $global:LASTEXITCODE = 0
+          }
+
+          $n = 0
+          if ($publishedVer -and $publishedVer -match '^(\d+\.\d+\.\d+)-dev\.(\d+)$') {
+            try {
+              $pubBase = $Matches[1]
+              $pubN = [int64]$Matches[2]
+              if ([version]$pubBase -gt [version]$targetBase) {
+                Write-Warning "Published desktop-dev base ($pubBase) is greater than computed target base ($targetBase); keeping $pubBase to avoid publishing a lower version."
+                $targetBase = $pubBase
+                $n = $pubN + 1
+              } elseif ([version]$pubBase -eq [version]$targetBase) {
+                $n = $pubN + 1
+              } else {
+                $n = 0
+              }
+            } catch {
+              Write-Warning "Failed to parse published desktop-dev version ($publishedVer); falling back to 0: $_"
+              $n = 0
+            }
+          }
+          $devVer = "$targetBase-dev.$n"
+
+          $publishedDisplay = if ($publishedVer) { $publishedVer } else { "<none>" }
+          Write-Host "Published desktop-dev version: $publishedDisplay -> Resolved side-by-side Dev version: $devVer"
           "version=$devVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
           # Build real changelog from git commits since previous desktop-dev tag (fallback: last 10 commits)
