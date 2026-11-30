@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
 import { RefreshCw, TrendingUp, TrendingDown, Ban, Info, Clock, Trophy, ArrowRight, ShieldCheck, Swords, Inbox } from "lucide-react";
-import { formatCompactNumber, formatTier, shipDisplayName } from "../lib/radarMath";
+import { formatCompactNumber, formatTier, shipDisplayName, showsPrediction } from "../lib/radarMath";
 import { computeMatchTags, tagsFor } from "../lib/postgameTags";
 import { SquadSpotlight, TagPill } from "./PostGameSpotlight";
 import type { Lang, LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
@@ -285,7 +285,7 @@ export const PostGameView: React.FC<Props> = ({
                     </td>
                     <td className="px-1.5 py-1.5 whitespace-nowrap">
                       <div className="flex items-center justify-center gap-1">
-                        <ScoreBadge value={p.predicted_rating} muted />
+                        <ScoreBadge value={showsPrediction(p) ? p.predicted_rating : null} muted />
                         <ArrowRight className="w-3 h-3 text-[var(--text-muted)]" />
                         {p.post_status === "hidden" ? (
                           <span className="inline-flex w-10 justify-center items-center gap-0.5 text-[11px] text-[var(--text-muted)]">

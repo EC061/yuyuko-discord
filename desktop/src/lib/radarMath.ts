@@ -49,7 +49,6 @@ export interface RosterMetrics {
   shipFs: number;
   statFs: number;
   subStatFs: number;
-  wwFs: number;
   chipFs: number;
   chipH: number;
   headerFs: number;
@@ -58,7 +57,7 @@ export interface RosterMetrics {
   badgeScoreFs: number;
   badgeSubFs: number;
   acctW: number;
-  wwW: number;
+  dmgW: number;
   shipW: number;
   gapPx: number;
 }
@@ -95,7 +94,6 @@ export function computeRosterMetrics(
   const shipFs = round1(clamp(11 * scale, 8.5, 13.5));
   const statFs = round1(clamp(11.5 * scale, 9, 14));
   const subStatFs = round1(clamp(9.8 * scale, 8, 12));
-  const wwFs = round1(clamp(12 * scale, 9.5, 14.5));
   const chipFs = round1(clamp(9.5 * scale, 7.5, 11.5));
   const chipH = Math.round(clamp(15.5 * scale, 12, 19));
   const headerFs = round1(clamp(10.5 * hScale, 9.5, 12.5));
@@ -108,7 +106,7 @@ export function computeRosterMetrics(
 
   const acctW = Math.round(Math.max(subStatFs * 7.0, statFs * 5.0));
   const shipW = Math.round(Math.max(subStatFs * 7.6, statFs * 5.0));
-  const wwW = Math.round(wwFs * 4.3);
+  const dmgW = Math.round(statFs * 4.2);
   const gapPx = Math.round(clamp(6 * hScale, 4, 8));
 
   return {
@@ -119,7 +117,6 @@ export function computeRosterMetrics(
     shipFs,
     statFs,
     subStatFs,
-    wwFs,
     chipFs,
     chipH,
     headerFs,
@@ -128,7 +125,7 @@ export function computeRosterMetrics(
     badgeScoreFs,
     badgeSubFs,
     acctW,
-    wwW,
+    dmgW,
     shipW,
     gapPx,
   };
@@ -236,4 +233,24 @@ export function buildKdeSeries(
     });
   }
   return pts;
+}
+
+/** Hidden / unresolvable players never show a pre-match prediction (it'd be a guess with nothing to compare). */
+export function showsPrediction(p: Pick<RadarPlayer, "hidden_profile" | "post_status" | "predicted_rating">): boolean {
+  if (p.hidden_profile) return false;
+  if (p.post_status === "hidden" || p.post_status === "unresolved") return false;
+  return p.predicted_rating !== null && p.predicted_rating !== undefined;
+}
+
+/** WoWS Numbers PR colour scale (mirrors the server's `PR_THRESHOLDS`). */
+export function prColor(pr: number | null | undefined): string {
+  if (pr === null || pr === undefined || !Number.isFinite(pr) || pr <= 0) return "#64748b";
+  if (pr >= 2450) return "#8b0dc5";
+  if (pr >= 2100) return "#b832e6";
+  if (pr >= 1750) return "#00a699";
+  if (pr >= 1550) return "#2b7a0b";
+  if (pr >= 1350) return "#42a800";
+  if (pr >= 1100) return "#d48b00";
+  if (pr >= 750) return "#ea580c";
+  return "#dc2626";
 }

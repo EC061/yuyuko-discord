@@ -110,7 +110,6 @@ export const ThemePicker: React.FC<{ lang: Lang }> = ({ lang }) => {
               <div className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1">
                 {zh ? def.nameZh : def.nameEn}
               </div>
-              <div className="text-[10.5px] text-[var(--text-muted)] truncate">{zh ? def.taglineZh : def.taglineEn}</div>
             </div>
             {active && (
               <span className="absolute top-3 right-3 w-4.5 h-4.5 rounded-full bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center">
