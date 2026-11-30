@@ -14,7 +14,18 @@ from wows_bot.db.accounts_repo import AppAccount
 from wows_bot.db.repository import AccountAlreadyBoundError
 from wows_bot.services.queries import AmbiguousShipError, HiddenProfileError, QueryNotFoundError
 
-router = APIRouter(tags=["parity"])
+
+def _enforce_parity_rate_limit(
+    account: AppAccount = Depends(get_approved_account),
+    container: ApiContainer = Depends(get_container),
+) -> None:
+    if not container.auth.rate_limiter.allow(
+        f"parity:acc:{account.id}", limit=60, window_seconds=60
+    ):
+        raise HTTPException(status_code=429, detail="rate_limited")
+
+
+router = APIRouter(tags=["parity"], dependencies=[Depends(_enforce_parity_rate_limit)])
 
 
 class BindWowsRequest(BaseModel):

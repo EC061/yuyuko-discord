@@ -417,8 +417,8 @@ jobs:
             sleep 2
           done
           if [ "${HEALTHY}" != "true" ]; then
-            echo "Staging health check failed after 90s; dumping last 80 log lines:" >&2
-            run_priv bash -c 'cd "$1" && docker compose logs --tail 80' _ "${STAGING_DIR}" >&2 || true
+            echo "Staging health check failed after 90s; container status:" >&2
+            run_priv bash -c 'cd "$1" && docker compose ps' _ "${STAGING_DIR}" >&2 || true
             exit 1
           fi
           REMOTE
