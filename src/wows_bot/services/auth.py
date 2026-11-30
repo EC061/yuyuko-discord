@@ -161,6 +161,7 @@ class AuthService:
         self._ws_tickets: dict[str, tuple[str, str | None, float]] = {}
         self._mail_tasks: set[asyncio.Task[Any]] = set()
         self.rate_limiter = SlidingWindowRateLimiter()
+        self.login_fail_limiter = SlidingWindowRateLimiter()
         self._runtime_secret = _validate_jwt_secret(settings)
 
     async def aclose(self) -> None:
@@ -338,7 +339,7 @@ class AuthService:
         device_name: str = "",
     ) -> dict[str, Any]:
         norm_email = normalize_email(email)
-        if self.rate_limiter.is_limited(f"login_fail:{norm_email}", limit=8, window_seconds=300):
+        if self.login_fail_limiter.is_limited(f"login_fail:{norm_email}", limit=8, window_seconds=300):
             raise AccountAuthError("too_many_failed_attempts")
 
         account = self.accounts.get_account_by_email(norm_email)
@@ -348,12 +349,11 @@ class AuthService:
                 "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 password,
             )
-            self.rate_limiter.record(f"login_fail:{norm_email}", window_seconds=300)
             raise AccountAuthError("invalid_credentials")
 
         ok = await self.verify_password(account.password_hash, password)
         if not ok:
-            self.rate_limiter.record(f"login_fail:{norm_email}", window_seconds=300)
+            self.login_fail_limiter.record(f"login_fail:{norm_email}", window_seconds=300)
             raise AccountAuthError("invalid_credentials")
         if not account.is_active:
             raise AccountAuthError("account_disabled")
@@ -569,7 +569,7 @@ class AuthService:
             avatar_url=avatar_url,
             in_guild=in_guild,
         )
-        pending.exchange_expires_at = time.monotonic() + 60.0
+        pending.exchange_expires_at = time.monotonic() + 15.0
         self._exchange_index[exchange_code] = state
 
         qs = urlencode({"exchange_code": exchange_code, "state": state})

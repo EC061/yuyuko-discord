@@ -1,0 +1,58 @@
+#!/bin/bash
+# Fixed deploy actions for the WoWS Stats Police compose projects.
+# Invoked only via: sudo -n /usr/local/sbin/wows-deploy {prod|staging}
+# (forced by the wowsdeploy user's authorized_keys; see /etc/sudoers.d/wowsdeploy).
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+PROD_DIR=/opt/1panel/docker/compose/wows-gamevox-bot
+STAGING_DIR=/opt/1panel/docker/compose/wows-discord-bot-staging
+LEGACY_DIR=/opt/1panel/docker/compose/wows-gamevox-bot-dev
+STAGING_PORT=18086
+
+wait_healthy() {
+  local port="$1"
+  for _ in $(seq 1 45); do
+    if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+      echo "healthz ok on :${port}"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "healthz failed on :${port}" >&2
+  docker compose ps >&2 || true
+  return 1
+}
+
+case "${1:-}" in
+  prod)
+    cd "$PROD_DIR"
+    mkdir -p data
+    chown -R 10001:10001 data
+    docker compose pull
+    docker compose up -d --remove-orphans
+    docker compose ps
+    port="$(grep -E '^API_HOST_PORT=' .env 2>/dev/null | tail -1 | cut -d= -f2)"
+    wait_healthy "${port:-18085}"
+    ;;
+  staging)
+    if [ -f "$LEGACY_DIR/docker-compose.yml" ]; then
+      (cd "$LEGACY_DIR" && docker compose down --remove-orphans) || true
+      rm -rf "$LEGACY_DIR"
+      echo "Removed legacy staging stack at $LEGACY_DIR"
+    fi
+    if [ ! -f "$STAGING_DIR/docker-compose.yml" ]; then
+      echo "::warning::Staging compose project not found at $STAGING_DIR; create it in 1Panel (name wows-discord-bot-staging). Skipping."
+      exit 0
+    fi
+    cd "$STAGING_DIR"
+    docker compose pull
+    docker compose up -d --remove-orphans
+    docker compose ps
+    wait_healthy "$STAGING_PORT"
+    ;;
+  *)
+    echo "usage: wows-deploy {prod|staging}" >&2
+    exit 2
+    ;;
+esac

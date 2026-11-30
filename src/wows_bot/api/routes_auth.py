@@ -225,9 +225,20 @@ async def verify_email_form_submit(
     ip = get_client_ip(request)
     if not container.auth.rate_limiter.allow(f"verify:ip:{ip}", limit=15, window_seconds=900):
         return HTMLResponse("<html><body><h2>Too many requests.</h2></body></html>", status_code=429)
-    raw_body = await request.body()
-    if len(raw_body) > 4096:
-        return HTMLResponse("<html><body><h2>Request too large.</h2></body></html>", status_code=413)
+    max_form_bytes = 4096
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_form_bytes:
+                return HTMLResponse("<html><body><h2>Request too large.</h2></body></html>", status_code=413)
+        except ValueError:
+            return HTMLResponse("<html><body><h2>Invalid request.</h2></body></html>", status_code=400)
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > max_form_bytes:
+            return HTMLResponse("<html><body><h2>Request too large.</h2></body></html>", status_code=413)
+        buf.extend(chunk)
+    raw_body = bytes(buf)
     parsed = parse_qs(raw_body.decode("utf-8", errors="ignore"), keep_blank_values=False)
     token = (parsed.get("token") or [""])[0].strip()
     if not (16 <= len(token) <= 256) or not container.auth.verify_email_token(token):

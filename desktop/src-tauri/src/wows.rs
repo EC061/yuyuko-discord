@@ -514,6 +514,21 @@ pub fn read_replay_header_file(path: &Path) -> Result<ParsedArenaInfo, String> {
     parse_arena_json_bytes(&json_buf, &raw_str)
 }
 
+/// Validate a user/watcher-supplied replay path (local, `.wowsreplay`, canonicalized).
+pub fn validate_replay_path(raw: &str) -> Result<PathBuf, String> {
+    reject_unc_or_device_path(raw)?;
+    let path = PathBuf::from(raw);
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("wowsreplay"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("Only .wowsreplay files are supported".to_string());
+    }
+    verify_canonical_local_path(&path)
+}
+
 /// Parse the version-independent 12-byte header JSON block from any `.wowsreplay` bytes.
 #[cfg(test)]
 pub fn parse_replay_header_bytes(bytes: &[u8], source_file: &str) -> Result<ParsedArenaInfo, String> {

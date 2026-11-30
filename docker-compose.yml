@@ -1,12 +1,14 @@
-# 1Panel-compatible Docker Compose template
-# Paste this into 1Panel -> Containers -> Compose, and set DISCORD_BOT_TOKEN, WG_APPLICATION_ID,
-# JWT_SECRET, DISCORD_OAUTH_*, and SMTP_* in 1Panel's built-in "环境变量" box.
-# IMPORTANT: API port binds ONLY to 127.0.0.1; terminate HTTPS + WebSocket Upgrade in 1Panel OpenResty!
+# Docker Compose deployment for WoWS Stats Police (Discord bot + Desktop API).
+# Copy .env.example to .env, fill in the required values, then run:
+#   docker compose up -d
+#
+# IMPORTANT: The API port binds to 127.0.0.1 only. Terminate HTTPS and enable
+# WebSocket Upgrade headers for /api/v1/ws in your reverse proxy (nginx, Caddy, etc.).
 
 services:
   wows-discord-bot:
-    image: ghcr.io/ec061/yuyuko-discord:${IMAGE_TAG:-latest}
-    container_name: wows-discord-bot
+    image: ${IMAGE:-ghcr.io/ec061/yuyuko-discord}:${IMAGE_TAG:-latest}
+    container_name: ${CONTAINER_NAME:-wows-discord-bot}
     restart: unless-stopped
     init: true
     shm_size: "512m"
@@ -16,27 +18,34 @@ services:
     ports:
       - "127.0.0.1:${API_HOST_PORT:-18085}:8080"
     environment:
+      # Core modes & credentials
       DISCORD_ENABLED: ${DISCORD_ENABLED:-true}
-      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN}
-      WG_APPLICATION_ID: ${WG_APPLICATION_ID}
-      DEFAULT_GUILD_ID: ${DEFAULT_GUILD_ID:-815711272262828063}
-      DEFAULT_AUTO_POST_CHANNEL_ID: ${DEFAULT_AUTO_POST_CHANNEL_ID:-1576054680713166848}
+      WORKERS_ENABLED: ${WORKERS_ENABLED:-true}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      WG_APPLICATION_ID: ${WG_APPLICATION_ID:-}
+      DEFAULT_GUILD_ID: ${DEFAULT_GUILD_ID:-}
+      DEFAULT_AUTO_POST_CHANNEL_ID: ${DEFAULT_AUTO_POST_CHANNEL_ID:-}
       RESTRICT_TO_BOUND_CHANNEL: ${RESTRICT_TO_BOUND_CHANNEL:-true}
-      ADMIN_USER_IDS: ${ADMIN_USER_IDS:-363790401582268416}
-      # Embedded Windows Desktop Client API
+      ADMIN_USER_IDS: ${ADMIN_USER_IDS:-}
+      # Embedded Desktop Client API
       API_ENABLED: ${API_ENABLED:-true}
       API_HOST: 0.0.0.0
       API_PORT: 8080
-      API_PUBLIC_URL: ${API_PUBLIC_URL:-https://wows.edwardcheng.net}
+      API_PUBLIC_URL: ${API_PUBLIC_URL:-http://127.0.0.1:8080}
+      API_CORS_ORIGINS: ${API_CORS_ORIGINS:-tauri://localhost,http://tauri.localhost,http://localhost:1420,http://127.0.0.1:1420}
       API_FORWARDED_ALLOW_IPS: ${API_FORWARDED_ALLOW_IPS:-127.0.0.1,172.16.0.0/12}
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_KID: ${JWT_KID:-v1}
+      ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-900}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
       REGISTRATION_MODE: ${REGISTRATION_MODE:-guild_or_invite}
       RADAR_QUOTA_PER_HOUR: ${RADAR_QUOTA_PER_HOUR:-30}
       RENDER_API_COOLDOWN_SECONDS: ${RENDER_API_COOLDOWN_SECONDS:-5.0}
+      # Discord OAuth2 (optional)
       DISCORD_OAUTH_CLIENT_ID: ${DISCORD_OAUTH_CLIENT_ID:-}
       DISCORD_OAUTH_CLIENT_SECRET: ${DISCORD_OAUTH_CLIENT_SECRET:-}
       DISCORD_OAUTH_REDIRECT_URI: ${DISCORD_OAUTH_REDIRECT_URI:-}
+      # SMTP (optional)
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
@@ -48,16 +57,21 @@ services:
       DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-zh}
       DEFAULT_REALM: ${DEFAULT_REALM:-na}
       COMMAND_PREFIX: ${COMMAND_PREFIX:-wws}
+      COMMAND_COOLDOWN_SECONDS: ${COMMAND_COOLDOWN_SECONDS:-3.0}
+      # Storage & Honker queues
       DATA_DIR: /data
       DB_PATH: /data/wows_bot.db
       HONKER_WATCH_INTERVAL_MS: ${HONKER_WATCH_INTERVAL_MS:-25}
+      # Polling & squad coalescing
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
       SQUAD_RECHECK_DELAY_SECONDS: ${SQUAD_RECHECK_DELAY_SECONDS:-12}
       SQUAD_FINALIZE_DELAY_SECONDS: ${SQUAD_FINALIZE_DELAY_SECONDS:-90}
       SQUAD_TIME_TOLERANCE_SECONDS: ${SQUAD_TIME_TOLERANCE_SECONDS:-20}
+      # Playwright rendering
       RENDER_CONCURRENCY: ${RENDER_CONCURRENCY:-2}
       RENDER_IMAGE_FORMAT: ${RENDER_IMAGE_FORMAT:-png}
       RENDER_TIMEOUT_SECONDS: ${RENDER_TIMEOUT_SECONDS:-30}
+      # Optional public data sources
       ENABLE_YUYUKO_SHIP_RANK: ${ENABLE_YUYUKO_SHIP_RANK:-true}
       YUYUKO_API_BASE: ${YUYUKO_API_BASE:-https://v3-api.wows.shinoaki.com}
       WOWS_NUMBERS_PR_URL: ${WOWS_NUMBERS_PR_URL:-https://api.wows-numbers.com/personal/rating/expected/json/}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -11,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -343,11 +344,59 @@ MIGRATION_V4_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_live_matches_corr ON live_matches(correlation_key, started_at DESC)",
 )
 
+MIGRATION_V5_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS radar_replay_results (
+        roster_key TEXT PRIMARY KEY,
+        realm TEXT NOT NULL,
+        arena_unique_id INTEGER NOT NULL DEFAULT 0,
+        game_build INTEGER NOT NULL DEFAULT 0,
+        constants_build INTEGER NOT NULL DEFAULT 0,
+        results_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_created ON radar_replay_results(created_at)",
+)
+
+MIGRATION_V6_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS radar_replay_results_v6 (
+        roster_key TEXT NOT NULL,
+        arena_unique_id INTEGER NOT NULL DEFAULT 0,
+        realm TEXT NOT NULL,
+        match_started_at INTEGER NOT NULL DEFAULT 0,
+        game_build INTEGER NOT NULL DEFAULT 0,
+        constants_build INTEGER NOT NULL DEFAULT 0,
+        results_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (roster_key, arena_unique_id)
+    )
+    """,
+    """
+    INSERT OR IGNORE INTO radar_replay_results_v6 (
+        roster_key, arena_unique_id, realm, match_started_at, game_build, constants_build,
+        results_json, created_at, updated_at
+    )
+    SELECT roster_key, arena_unique_id, realm, created_at, game_build, constants_build,
+           results_json, created_at, updated_at
+    FROM radar_replay_results
+    """,
+    "DROP TABLE radar_replay_results",
+    "ALTER TABLE radar_replay_results_v6 RENAME TO radar_replay_results",
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_created ON radar_replay_results(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_roster_time ON radar_replay_results(roster_key, match_started_at)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
     3: MIGRATION_V3_SQL,
     4: MIGRATION_V4_SQL,
+    5: MIGRATION_V5_SQL,
+    6: MIGRATION_V6_SQL,
 }
 
 
@@ -416,9 +465,21 @@ class DatabaseManager:
                 src.backup(dst)
             finally:
                 dst.close()
+            os.chmod(backup_path, 0o600)
             logger.info("Created WAL-consistent SQLite backup at {}", backup_path)
+            self._prune_old_backups(keep=5)
         finally:
             src.close()
+
+    def _prune_old_backups(self, *, keep: int = 5) -> None:
+        pattern = f"{self.db_path.stem}.db.v*.bak"
+        backups = [p for p in self.db_path.parent.glob(pattern) if p.is_file()]
+        backups.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        for old_backup in backups[keep:]:
+            try:
+                old_backup.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove old SQLite backup {}: {}", old_backup, exc)
 
     def _run_migrations(self) -> None:
         rows = self.db.query("PRAGMA user_version")

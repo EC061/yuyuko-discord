@@ -3,18 +3,22 @@ import { checkForAppUpdate, getAppVersion, type AvailableUpdateInfo } from "./br
 
 export type UpdatePhase = "idle" | "checking" | "available" | "up_to_date" | "installing" | "error";
 
+/** Sub-stage while `phase === "installing"`: downloading the package, then handing off to the silent installer. */
+export type InstallStage = "downloading" | "restarting";
+
 export interface AppUpdaterState {
   currentVersion: string | null;
   phase: UpdatePhase;
+  installStage: InstallStage | null;
   update: AvailableUpdateInfo | null;
   downloaded: number;
   total: number | null;
   error: string | null;
   lastCheckedAt: number | null;
-  bannerDismissed: boolean;
+  noticeDismissed: boolean;
   check: () => Promise<void>;
   install: () => Promise<void>;
-  dismissBanner: () => void;
+  dismissNotice: () => void;
 }
 
 /** 0–100, or null when the server didn't send Content-Length. */
@@ -30,18 +34,19 @@ export function formatBytes(n: number): string {
 }
 
 /**
- * Owns the whole update lifecycle so the top banner, sidebar button, and Settings card share one state.
+ * Owns the whole update lifecycle so the update pop-up, sidebar button, and Settings card share one state.
  * Checks silently after startup and periodically (every 10 minutes by default) in the background.
  */
 export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 60 * 1000): AppUpdaterState {
   const [currentVersion, setCurrentVersion] = useState<string | null>(null);
   const [phase, setPhase] = useState<UpdatePhase>("idle");
+  const [installStage, setInstallStage] = useState<InstallStage | null>(null);
   const [update, setUpdate] = useState<AvailableUpdateInfo | null>(null);
   const [downloaded, setDownloaded] = useState(0);
   const [total, setTotal] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [noticeDismissed, setNoticeDismissed] = useState(false);
   const busyRef = useRef(false);
   const seenVersionRef = useRef<string | null>(null);
   const failedInstallVersionRef = useRef<string | null>(null);
@@ -77,7 +82,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
           setError(null);
           setPhase("available");
           if (!silent || isNewerDiscovery) {
-            setBannerDismissed(false);
+            setNoticeDismissed(false);
           }
         }
       } else {
@@ -115,21 +120,26 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
     if (!update || busyRef.current) return;
     busyRef.current = true;
     setPhase("installing");
+    setInstallStage("downloading");
     setError(null);
     failedInstallVersionRef.current = null;
     setDownloaded(0);
     setTotal(null);
     try {
-      await update.install((d, t) => {
-        setDownloaded(d);
-        setTotal(t);
-      });
-      // On success the process relaunches; nothing more to do here.
+      await update.install(
+        (d, t) => {
+          setDownloaded(d);
+          setTotal(t);
+        },
+        () => setInstallStage("restarting")
+      );
+      // On success the process exits and the installer relaunches it; nothing more to do here.
     } catch (e) {
+      setInstallStage(null);
       failedInstallVersionRef.current = update.version;
       setError(String(e));
       setPhase("error");
-      setBannerDismissed(false);
+      setNoticeDismissed(false);
     } finally {
       busyRef.current = false;
     }
@@ -138,14 +148,15 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
   return {
     currentVersion,
     phase,
+    installStage,
     update,
     downloaded,
     total,
     error,
     lastCheckedAt,
-    bannerDismissed,
+    noticeDismissed,
     check: () => runCheck(false),
     install,
-    dismissBanner: () => setBannerDismissed(true),
+    dismissNotice: () => setNoticeDismissed(true),
   };
 }

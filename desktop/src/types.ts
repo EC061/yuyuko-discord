@@ -171,6 +171,23 @@ export interface RadarPlayer {
   rating_delta: number | null;
   performance_tag: "overperformer" | "underperformer" | "as_expected" | null;
   highlight_tags: string[];
+  /** Present when the post-game numbers came from a `.wowsreplay` (exact, single battle). */
+  post_source?: "replay" | "wg_api";
+  actual_damage_received?: number | null;
+  actual_life_time_sec?: number | null;
+  actual_max_health?: number | null;
+  /** ap / sap / he / secondary / torpedo / fire / flood / ram / depth_charge / aircraft / other */
+  actual_damage_breakdown?: Record<string, number> | null;
+  actual_shots_main?: number | null;
+  actual_hits_main?: number | null;
+  actual_shots_torpedo?: number | null;
+  actual_hits_torpedo?: number | null;
+  actual_capture_points?: number | null;
+  /** Ribbon counts keyed by lower-case ribbon name (citadel, burn, flood, base_capture, ...). */
+  actual_ribbons?: Record<string, number> | null;
+  /** Only for squadmates who uploaded their own replay. */
+  earned_xp?: number | null;
+  earned_credits?: number | null;
 }
 
 export interface TeamAggregate {
@@ -195,6 +212,8 @@ export interface MatchCoverage {
   unresolved_count: number;
   unsupported_mode: boolean;
   coverage_pct: number;
+  result_source?: "replay";
+  battle_duration_sec?: number;
 }
 
 export interface LiveMatch {

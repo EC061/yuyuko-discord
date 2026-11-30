@@ -276,6 +276,68 @@ def test_me_subcommand_normalization_and_subscription_status(repo: Repository) -
     assert repo.get_enabled_subscription_channels("na", 1001, guild_id="g2") == []
 
 
+@pytest.mark.asyncio
+async def test_wg_api_retries_source_not_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wows_bot.clients import wg_api as wg_mod
+
+    async def _no_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(wg_mod.asyncio, "sleep", _no_sleep)
+    client = wg_mod.WGApiClient("k", rate_per_sec=500.0)
+    url = f"{wg_mod.WG_API_BASES['na']}/ships/stats/"
+    busy = {"status": "error", "error": {"code": 504, "message": "SOURCE_NOT_AVAILABLE"}}
+    with respx.mock:
+        route = respx.get(url__startswith=url).mock(
+            side_effect=[httpx.Response(200, json=busy), httpx.Response(200, json={"status": "ok", "data": {}})]
+        )
+        payload = await client._request_raw("na", "/ships/stats/", {})
+    assert payload["status"] == "ok" and route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_recent_live_data_is_cached_briefly() -> None:
+    from unittest.mock import AsyncMock
+
+    from wows_bot.services.queries import QueryService
+
+    wg = MagicMock()
+    wg.get_account_ships_stats = AsyncMock(return_value=[{"ship_id": 1}])
+    wg.get_account_clan = AsyncMock(return_value={"tag": "ABC"})
+    qs = QueryService(MagicMock(), wg, MagicMock())
+    first = await qs._recent_live_data("na", 7, 0)
+    second = await qs._recent_live_data("na", 7, 0)
+    assert first == second == ([{"ship_id": 1}], {"tag": "ABC"})
+    assert wg.get_account_ships_stats.await_count == 1 and wg.get_account_clan.await_count == 1
+    qs._recent_live[("na", 7)] = (0.0, [], None)  # expired
+    await qs._recent_live_data("na", 7, 0)
+    assert wg.get_account_ships_stats.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_recent_live_data_dedupes_and_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from wows_bot.services import queries as q
+
+    monkeypatch.setattr(q, "RECENT_LIVE_MAX_ENTRIES", 3)
+    wg = MagicMock()
+
+    async def slow_ships(*_a: object, **_k: object) -> list[dict[str, int]]:
+        await asyncio.sleep(0.01)
+        return [{"ship_id": 1}]
+
+    wg.get_account_ships_stats = AsyncMock(side_effect=slow_ships)
+    wg.get_account_clan = AsyncMock(return_value=None)
+    qs = q.QueryService(MagicMock(), wg, MagicMock())
+    await asyncio.gather(*(qs._recent_live_data("na", 9, 0) for _ in range(5)))
+    assert wg.get_account_ships_stats.await_count == 1
+    for aid in range(10):
+        await qs._recent_live_data("na", aid, 0)
+    assert len(qs._recent_live) == 3
+
+
 def test_schema_tolerates_newer_user_version(tmp_path: Path) -> None:
     db_path = tmp_path / "newer_schema.db"
     dbm = DatabaseManager(db_path, watch_interval_ms=10).open()
@@ -297,3 +359,73 @@ def test_schema_tolerates_newer_user_version(tmp_path: Path) -> None:
         assert reopened.postgame_queue is not None
     finally:
         reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_workers_disabled_skips_worker_and_reports_healthz(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from wows_bot import main as main_mod
+
+    monkeypatch.setenv("WORKERS_ENABLED", "false")
+    env_settings = Settings(data_dir=tmp_path, db_path=tmp_path / "env_check.db")
+    assert env_settings.workers_enabled is False
+
+    db_path = tmp_path / "api_only.db"
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=db_path,
+        discord_enabled=False,
+        api_enabled=True,
+        workers_enabled=False,
+        jwt_secret="x" * 32,
+    )
+
+    def _forbid_worker(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("WorkerRunner must not be constructed when workers_enabled=False")
+
+    async def _noop_async(_self: object) -> None:
+        return None
+
+    observed_health: dict[str, object] = {}
+
+    async def _fake_serve(self: object) -> None:
+        app = self.config.app  # type: ignore[attr-defined]
+        with TestClient(app) as client:
+            resp = client.get("/healthz")
+            assert resp.status_code == 200
+            observed_health.update(resp.json())
+
+    monkeypatch.setattr(main_mod, "WorkerRunner", _forbid_worker)
+    monkeypatch.setattr(main_mod.CardRenderer, "start", _noop_async)
+    monkeypatch.setattr(main_mod.CardRenderer, "close", _noop_async)
+    monkeypatch.setattr(main_mod.uvicorn.Server, "serve", _fake_serve)
+
+    await main_mod.run_app(settings)
+
+    assert observed_health == {
+        "status": "ok",
+        "db": "ok",
+        "api": "ok",
+        "worker": "disabled",
+        "discord": "disabled",
+    }
+
+    # No heartbeat written when workers are disabled, and healthcheck succeeds even with stale heartbeat
+    conn = sqlite3.connect(str(db_path))
+    try:
+        hb = conn.execute("SELECT value FROM metadata WHERE key = 'heartbeat'").fetchone()
+        assert hb is None
+        conn.execute(
+            "INSERT INTO metadata (key, value, updated_at) VALUES ('heartbeat', 'ok', ?)",
+            (int(time.time()) - 600,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert _run_healthcheck(settings) == 0
+    assert _run_healthcheck(Settings(data_dir=tmp_path, db_path=db_path, workers_enabled=True)) == 1

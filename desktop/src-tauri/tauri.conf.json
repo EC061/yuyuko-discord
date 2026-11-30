@@ -12,13 +12,15 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "水表警察 · WoWS Stats Police",
         "width": 1380,
         "height": 860,
         "minWidth": 1120,
         "minHeight": 720,
         "resizable": true,
-        "decorations": false
+        "decorations": false,
+        "visible": false
       }
     ],
     "security": {
@@ -36,7 +38,9 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["SimpChinese", "English"]
+        "languages": ["SimpChinese", "English"],
+        "template": "nsis/installer.nsi",
+        "installerIcon": "nsis/logo.ico"
       }
     }
   },
@@ -46,7 +50,10 @@
       "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/EC061/yuyuko-discord/releases/latest/download/latest.json"
-      ]
+      ],
+      "windows": {
+        "installMode": "quiet"
+      }
     }
   }
 }

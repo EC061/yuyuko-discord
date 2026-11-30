@@ -44,8 +44,6 @@ export interface ThemeDefinition {
   id: ThemeId;
   nameZh: string;
   nameEn: string;
-  taglineZh: string;
-  taglineEn: string;
   light: ThemeTokens;
   dark: ThemeTokens;
 }
@@ -58,8 +56,6 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: "porcelain",
     nameZh: "水表警察 · 浅瓷",
     nameEn: "Porcelain Police",
-    taglineZh: "清爽海军蓝，高可读性",
-    taglineEn: "Clean naval blues, crisp borders",
     light: {
       bgApp: "#e8eef6",
       bgCard: "#f8fafd",
@@ -117,8 +113,6 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: "tactical",
     nameZh: "战术雷达",
     nameEn: "Tactical Radar",
-    taglineZh: "海钢 · 声呐青，久战护眼",
-    taglineEn: "Ocean-steel & sonar teal",
     light: {
       bgApp: "#e4ecee",
       bgCard: "#f4f8f9",
@@ -176,8 +170,6 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: "sakura",
     nameZh: "樱花舰队",
     nameEn: "Sakura Fleet",
-    taglineZh: "玫瑰石板 · 暮色海军",
-    taglineEn: "Rose-slate & warm dusk",
     light: {
       bgApp: "#f4ecea",
       bgCard: "#fbf7f5",
@@ -235,8 +227,6 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: "imperial",
     nameZh: "帝国金章",
     nameEn: "Imperial Gold",
-    taglineZh: "黄铜琥珀 · 深炭指挥舱",
-    taglineEn: "Brass, amber & charcoal",
     light: {
       bgApp: "#efeae0",
       bgCard: "#faf7f1",

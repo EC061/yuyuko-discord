@@ -3,8 +3,11 @@ import {
   buildKdeSeries,
   buildSortedComparisonSeries,
   computeRosterMetrics,
+  formatCompactNumber,
   formatCompactBattles,
   formatTier,
+  prColor,
+  showsPrediction,
   sortTeamPlayers,
 } from "./radarMath";
 import type { RadarPlayer } from "../types";
@@ -120,5 +123,39 @@ describe("radarMath", () => {
     expect(default860.nameFs).toBeLessThan(full1080.nameFs);
     expect(full1080.badgeH).toBeLessThanOrEqual(48);
     expect(ultrawide1440.nameFs).toBeLessThanOrEqual(15.5);
+  });
+});
+
+describe("formatCompactNumber", () => {
+  it("switches units automatically", () => {
+    expect(formatCompactNumber(null)).toBe("-");
+    expect(formatCompactNumber(0)).toBe("0");
+    expect(formatCompactNumber(950)).toBe("950");
+    expect(formatCompactNumber(45_492)).toBe("45.5k");
+    expect(formatCompactNumber(190_054)).toBe("190k");
+    expect(formatCompactNumber(999_999)).toBe("1M");
+    expect(formatCompactNumber(1_408_000)).toBe("1.41M");
+    expect(formatCompactNumber(2_256_000)).toBe("2.26M");
+    expect(formatCompactNumber(12_300_000)).toBe("12.3M");
+  });
+});
+
+describe("prColor / showsPrediction", () => {
+  it("uses the WoWS Numbers PR scale", () => {
+    expect(prColor(null)).toBe("#64748b");
+    expect(prColor(0)).toBe("#64748b");
+    expect(prColor(500)).toBe("#dc2626");
+    expect(prColor(1100)).toBe("#d48b00");
+    expect(prColor(1740)).toBe("#2b7a0b");
+    expect(prColor(2000)).toBe("#00a699");
+    expect(prColor(3000)).toBe("#8b0dc5");
+  });
+
+  it("never shows a prediction for hidden or unresolved players", () => {
+    expect(showsPrediction({ hidden_profile: false, post_status: "exact", predicted_rating: 6 })).toBe(true);
+    expect(showsPrediction({ hidden_profile: true, post_status: "hidden", predicted_rating: 6 })).toBe(false);
+    expect(showsPrediction({ hidden_profile: false, post_status: "hidden", predicted_rating: 6 })).toBe(false);
+    expect(showsPrediction({ hidden_profile: false, post_status: "unresolved", predicted_rating: 6 })).toBe(false);
+    expect(showsPrediction({ hidden_profile: false, post_status: "pending", predicted_rating: null })).toBe(false);
   });
 });

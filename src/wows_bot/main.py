@@ -69,9 +69,10 @@ def _run_healthcheck(settings: Settings) -> int:
             mode = conn.execute("PRAGMA journal_mode").fetchone()
             if not mode or str(mode[0]).lower() != "wal":
                 return 1
-            row = conn.execute("SELECT updated_at FROM metadata WHERE key = 'heartbeat'").fetchone()
-            if row is not None and (time.time() - int(row[0])) > 180:
-                return 1
+            if settings.workers_enabled:
+                row = conn.execute("SELECT updated_at FROM metadata WHERE key = 'heartbeat'").fetchone()
+                if row is not None and (time.time() - int(row[0])) > 180:
+                    return 1
         finally:
             conn.close()
         return 0
@@ -104,9 +105,15 @@ async def run_app(settings: Settings) -> None:
     events = EventBus()
     mailer = MailerService(settings)
     auth = AuthService(settings, accounts_repo, mailer)
-    radar = RadarService(repo, accounts_repo, wg, events, default_guild_id=settings.default_guild_id)
+    radar = RadarService(
+        repo,
+        accounts_repo,
+        wg,
+        events,
+        default_guild_id=settings.default_guild_id,
+        constants_cache_dir=settings.data_dir / "wows_constants",
+    )
     renderer = CardRenderer(settings, i18n)
-    poller = PollerService(settings, repo, wg, pr_client)
 
     bot_holder: list[WoWSDiscordBot | None] = [None]
 
@@ -136,19 +143,24 @@ async def run_app(settings: Settings) -> None:
         return cur.is_gateway_healthy() if cur is not None else False
 
     await renderer.start()
-    worker = WorkerRunner(
-        settings=settings,
-        repo=repo,
-        poller=poller,
-        renderer=renderer,
-        deliver_image=deliver_image,
-        is_gateway_healthy=is_discord_healthy,
-        accounts_repo=accounts_repo,
-        radar=radar,
-        events=events,
-    )
-    worker.start()
-    repo.touch_heartbeat("ready")
+    worker: WorkerRunner | None = None
+    if settings.workers_enabled:
+        poller = PollerService(settings, repo, wg, pr_client)
+        worker = WorkerRunner(
+            settings=settings,
+            repo=repo,
+            poller=poller,
+            renderer=renderer,
+            deliver_image=deliver_image,
+            is_gateway_healthy=is_discord_healthy,
+            accounts_repo=accounts_repo,
+            radar=radar,
+            events=events,
+        )
+        worker.start()
+        repo.touch_heartbeat("ready")
+    else:
+        logger.info("Background workers disabled (WORKERS_ENABLED=false); running as API-only replica")
 
     shutdown_event = asyncio.Event()
     uvicorn_server: uvicorn.Server | None = None
@@ -172,7 +184,11 @@ async def run_app(settings: Settings) -> None:
     if run_api:
         def _health_extra() -> dict[str, str]:
             return {
-                "worker": "ok" if worker.is_healthy() else "degraded",
+                "worker": (
+                    "disabled"
+                    if worker is None
+                    else ("ok" if worker.is_healthy() else "degraded")
+                ),
                 "discord": (
                     "disabled"
                     if not run_discord
@@ -256,7 +272,8 @@ async def run_app(settings: Settings) -> None:
         if cur is not None and not cur.is_closed():
             with contextlib.suppress(Exception):
                 await cur.close()
-        await worker.stop()
+        if worker is not None:
+            await worker.stop()
         await renderer.close()
         await auth.aclose()
         await wg.aclose()

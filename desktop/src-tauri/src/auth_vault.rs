@@ -58,6 +58,11 @@ impl AuthVault {
         Self {
             http: Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
+                .connect_timeout(std::time::Duration::from_secs(8))
+                // Drop idle pooled connections before the server/proxy silently closes them,
+                // which otherwise surfaces as "error sending request" on the next call.
+                .pool_idle_timeout(std::time::Duration::from_secs(20))
+                .tcp_keepalive(std::time::Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest client build"),
@@ -274,7 +279,22 @@ impl AuthVault {
                 req = req.json(b);
             }
 
-            let resp = req.send().await.map_err(|e| format!("Network error: {e}"))?;
+            let is_get = method.eq_ignore_ascii_case("GET");
+            let retry = req.try_clone();
+            let resp = match req.send().await {
+                Ok(r) => r,
+                // A stale keep-alive connection or a brief network blip: retry once on a fresh
+                // connection. Only when the request never reached the server, or it is a GET.
+                Err(e) if !e.is_timeout() && (e.is_connect() || is_get) && retry.is_some() => {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    retry
+                        .unwrap()
+                        .send()
+                        .await
+                        .map_err(|e| format!("Network error: {e}"))?
+                }
+                Err(e) => return Err(format!("Network error: {e}")),
+            };
             let status = resp.status().as_u16();
 
             if status == 401 && require_auth && attempt == 0 {

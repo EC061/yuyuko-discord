@@ -23,7 +23,7 @@ import { SettingsView } from "./components/SettingsView";
 import { AdminView } from "./components/AdminView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TopDragStrip, WindowControls, useFramelessChrome } from "./components/WindowControls";
-import { UpdateBanner, SidebarUpdateControl } from "./components/UpdateBanner";
+import { UpdatePopup, SidebarUpdateControl } from "./components/UpdatePopup";
 import { ModeToggle, ThemeDots } from "./components/ThemeSwitcher";
 import {
   ThemeContext,
@@ -42,6 +42,7 @@ import {
   listenWowsEvents,
   logoutSession,
   parseReplayFile,
+  readReplayBattleResults,
   pickDirectoryDialog,
   pickReplayFileDialog,
   readCurrentArena,
@@ -214,7 +215,8 @@ export const App: React.FC = () => {
   }, [loadAccountAndHistory]);
 
   const ingestArena = useCallback(
-    async (arena: ParsedArenaInfo, forceRefresh = false, skipPostgame = false) => {
+    async (arena: ParsedArenaInfo, forceRefresh = false, skipPostgame = false): Promise<LiveMatch | null> => {
+      let ingested: LiveMatch | null = null;
       setLastArena(arena);
       setRadarBusy(true);
       pushLog(
@@ -236,6 +238,10 @@ export const App: React.FC = () => {
       });
       setRadarBusy(false);
       if (res.ok && res.body?.match) {
+        ingested = res.body.match;
+        if (!skipPostgame) {
+          liveMatchIdRef.current = res.body.match.id;
+        }
         setActiveMatch(res.body.match);
         pushLog(lang === "zh" ? "阶段一阵容已载入，正在流式补全单船与 0-10 预测评分..." : "Stage-1 roster loaded; streaming ship stats & 0-10 predictions...");
         const mRes = await apiRequest<{ matches: MatchSummaryItem[] }>("GET", "/api/v1/radar/matches?limit=25");
@@ -243,9 +249,55 @@ export const App: React.FC = () => {
       } else {
         pushLog(`❌ ${String((res.body as any)?.detail || `HTTP ${res.status}`)}`);
       }
+      return ingested;
     },
     [realm, lang, pushLog]
   );
+
+  // Exact results for every player (hidden profiles included) straight from the replay; the server
+  // shares them with every squadmate's copy of this match. Falls back to the WG API diff if absent.
+  const uploadReplayResults = useCallback(
+    async (filePath: string, matchId: string) => {
+      const zhNow = latestLangRef.current === "zh";
+      let found;
+      try {
+        found = await readReplayBattleResults(filePath);
+      } catch (e: any) {
+        pushLog(`⚠️ ${zhNow ? "读取录像结算失败" : "Reading replay results failed"}: ${String(e?.message ?? e)}`);
+        return;
+      }
+      if (!found) {
+        pushLog(
+          zhNow
+            ? "录像中没有战斗结算（可能提前退出），继续使用 WG API 战后数据。"
+            : "Replay has no battle results (left early?); using WG API post-game data."
+        );
+        return;
+      }
+      const res = await apiRequest<{ match: LiveMatch }>("POST", `/api/v1/radar/matches/${matchId}/replay-results`, {
+        client_version: found.client_version,
+        results: found.results,
+      });
+      if (res.ok && res.body?.match) {
+        const updated = res.body.match;
+        setActiveMatch((cur) => (cur && cur.id === matchId ? updated : cur));
+        pushLog(zhNow ? "✅ 已从录像载入全部玩家的精确战后数据。" : "✅ Exact post-game stats for all players loaded from replay.");
+      } else {
+        const detail = String((res.body as any)?.detail || `HTTP ${res.status}`);
+        // A bare "Not Found" (not match_not_found) means the server predates the replay endpoint.
+        const reason =
+          res.status === 404 && detail === "Not Found"
+            ? zhNow
+              ? "服务器尚未部署录像结算接口"
+              : "server does not support replay results yet"
+            : detail;
+        pushLog(`⚠️ ${zhNow ? "录像结算未采用" : "Replay results not used"}: ${reason}`);
+      }
+    },
+    [pushLog]
+  );
+  const latestUploadReplayRef = useRef(uploadReplayResults);
+  latestUploadReplayRef.current = uploadReplayResults;
 
   const handleLogout = useCallback(async () => {
     void stopWowsWatcher();
@@ -258,6 +310,7 @@ export const App: React.FC = () => {
     setWsConnected(false);
     autoSwitchedPostgameMatchIdRef.current = null;
     lastFinalizeRef.current = null;
+    liveMatchIdRef.current = null;
   }, []);
 
   const latestIngestRef = useRef(ingestArena);
@@ -272,6 +325,7 @@ export const App: React.FC = () => {
   activeTabRef.current = tab;
   const activeMatchRef = useRef(activeMatch);
   activeMatchRef.current = activeMatch;
+  const liveMatchIdRef = useRef<string | null>(null);
   const autoSwitchedPostgameMatchIdRef = useRef<string | null>(null);
   const lastFinalizeRef = useRef<{ matchId: string; at: number } | null>(null);
 
@@ -397,6 +451,10 @@ export const App: React.FC = () => {
             setTab("postgame");
           }
           void apiRequest("POST", `/api/v1/radar/matches/${cur.id}/finalize`);
+        },
+        (replayPath) => {
+          const liveId = liveMatchIdRef.current;
+          if (liveId) void latestUploadReplayRef.current(replayPath, liveId);
         }
       );
       if (cancelled) {
@@ -480,8 +538,13 @@ export const App: React.FC = () => {
     if (!fp) return;
     try {
       const arena = await parseReplayFile(fp);
-      await ingestArena(arena, false, true);
-      setTab("radar");
+      const match = await ingestArena(arena, false, true);
+      if (match) {
+        await uploadReplayResults(fp, match.id);
+        setTab("postgame");
+      } else {
+        setTab("radar");
+      }
     } catch (e: any) {
       pushLog(`❌ Replay parse failed: ${String(e)}`);
     }
@@ -577,7 +640,7 @@ export const App: React.FC = () => {
         <div className="h-screen flex flex-col overflow-hidden">
           <TopDragStrip />
           <WindowControls lang={lang} />
-          <UpdateBanner lang={lang} updater={updater} />
+          <UpdatePopup lang={lang} updater={updater} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             <AuthScreen
               lang={lang}
@@ -615,7 +678,7 @@ export const App: React.FC = () => {
       <div className="top-stripe shrink-0" />
       <TopDragStrip />
       <WindowControls lang={lang} />
-      <UpdateBanner lang={lang} updater={updater} />
+      <UpdatePopup lang={lang} updater={updater} withSidebar />
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Navigation Rail */}
         <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)] flex flex-col">

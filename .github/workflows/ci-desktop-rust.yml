@@ -1,4 +1,4 @@
-name: Desktop Rust CI
+name: "PR → Desktop Rust tests"
 
 on:
   pull_request:
@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -56,7 +56,7 @@ jobs:
           Write-Host "Verified Rust toolchain sync across toml, PR CI, and release workflow: $tomlVer"
 
       - name: Set up Windows Dev Drive (ReFS)
-        uses: samypr100/setup-dev-drive@v4
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4
         with:
           drive-size: 12GB
           drive-path: ${{ runner.temp }}\dev_drive.vhdx
@@ -66,11 +66,11 @@ jobs:
           env-mapping: |
             CARGO_HOME,{{ DEV_DRIVE }}\.cargo
 
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
           shared-key: windows-tauri

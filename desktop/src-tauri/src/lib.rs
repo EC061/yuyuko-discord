@@ -1,13 +1,16 @@
 mod auth_vault;
+mod replay_results;
 mod wows;
 
 use auth_vault::{ApiResponseEnvelope, AuthVault};
 use serde_json::Value;
 use std::path::PathBuf;
-use tauri::{AppHandle, State};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_window_state::StateFlags;
 use wows::{
     auto_detect_wows_dir, inspect_wows_dir, read_arena_file_with_retry, read_replay_header_file,
-    reject_unc_or_device_path, ParsedArenaInfo, ReplayWatcherState, WowsPathStatus,
+    reject_unc_or_device_path, validate_replay_path, ParsedArenaInfo, ReplayWatcherState, WowsPathStatus,
 };
 
 #[tauri::command]
@@ -116,13 +119,68 @@ async fn parse_replay_file(file_path: String) -> Result<ParsedArenaInfo, String>
         .map_err(|e| format!("Task join failed: {e}"))?
 }
 
+/// Window geometry persisted across restarts (and across silent auto-updates). Visibility is deliberately
+/// excluded: the main window starts hidden and the frontend reveals it after its first render, so the
+/// window never flashes at the default position or with an unpainted webview.
+fn window_state_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
+/// Safety net for the hidden-at-startup main window: if the frontend fails before it can reveal itself
+/// (e.g. a crash during module load), show the window anyway so the app never appears to "not open".
+const REVEAL_FALLBACK: Duration = Duration::from_secs(5);
+
+/// Serialize replay decompression/parsing so concurrent invocations never stack 256 MiB buffers.
+static REPLAY_PARSE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Exact end-of-battle results from a finished replay (`None` = no results packet).
+/// Retries briefly because WoWS may still be flushing the file when the watcher fires.
+#[tauri::command]
+async fn read_replay_battle_results(file_path: String) -> Result<Option<replay_results::ReplayBattleResults>, String> {
+    let path = validate_replay_path(&file_path)?;
+    for attempt in 0..4 {
+        let res = {
+            let _guard = REPLAY_PARSE_LOCK.lock().await;
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || replay_results::extract_from_file(&p))
+                .await
+                .map_err(|e| format!("Task join failed: {e}"))?
+        };
+        match res {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) | Err(_) if attempt < 3 => {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            }
+            other => return other,
+        }
+    }
+    Ok(None)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(window_state_flags())
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(REVEAL_FALLBACK).await;
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                });
+            }
+            Ok(())
+        })
         .manage(AuthVault::new())
         .manage(ReplayWatcherState::default())
         .invoke_handler(tauri::generate_handler![
@@ -139,6 +197,7 @@ pub fn run() {
             stop_wows_watcher,
             read_current_arena,
             parse_replay_file,
+            read_replay_battle_results,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WoWS Stats Police desktop client");

@@ -12,6 +12,10 @@ from wows_bot.db.schema import DatabaseManager
 from wows_bot.services.pr import ExpectedShipValues
 
 
+class AccountAlreadyBoundError(ValueError):
+    """Raised when a WG (realm, account_id) is already bound to a different owner."""
+
+
 @dataclass(frozen=True, slots=True)
 class UserBinding:
     id: int
@@ -170,6 +174,27 @@ class Repository:
                 "DELETE FROM match_groups WHERE status IN ('posted', 'finalized') AND created_at < ?",
                 [match_cutoff],
             )
+            tx.execute(
+                """
+                DELETE FROM tracked_accounts
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM user_bindings ub
+                    WHERE ub.realm = tracked_accounts.realm
+                      AND ub.account_id = tracked_accounts.account_id
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM tracked_subscriptions ts
+                    WHERE ts.realm = tracked_accounts.realm
+                      AND ts.account_id = tracked_accounts.account_id
+                      AND ts.enabled = 1
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM app_follows af
+                    WHERE af.realm = tracked_accounts.realm
+                      AND af.account_id = tracked_accounts.account_id
+                )
+                """
+            )
 
     # ------------------------------------------------------------------
     # Guild settings & language resolution
@@ -307,6 +332,16 @@ class Repository:
     ) -> None:
         now = int(time.time())
         with self.db.transaction() as tx:
+            conflict = tx.query(
+                """
+                SELECT discord_user_id FROM user_bindings
+                WHERE realm = ? AND account_id = ? AND discord_user_id != ?
+                LIMIT 1
+                """,
+                [realm, int(account_id), discord_user_id],
+            )
+            if conflict:
+                raise AccountAlreadyBoundError("account_already_bound")
             tx.execute(
                 "UPDATE user_bindings SET is_default = 0, updated_at = ? WHERE discord_user_id = ?",
                 [now, discord_user_id],
@@ -368,6 +403,28 @@ class Repository:
             [discord_user_id],
         )
         return [_row_to_binding(r) for r in rows]
+
+    def list_exclusive_account_ids(
+        self, discord_user_id: str, realm: str, *, tx: Any | None = None
+    ) -> set[int]:
+        """Return WG account IDs on `realm` bound to `discord_user_id` and to no other owner."""
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
+            """
+            SELECT ub.account_id
+            FROM user_bindings ub
+            WHERE ub.discord_user_id = ?
+              AND ub.realm = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM user_bindings other
+                  WHERE other.realm = ub.realm
+                    AND other.account_id = ub.account_id
+                    AND other.discord_user_id != ub.discord_user_id
+              )
+            """,
+            [discord_user_id, realm],
+        )
+        return {int(r["account_id"]) for r in rows}
 
     def set_subscription(
         self,

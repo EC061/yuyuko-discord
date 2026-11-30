@@ -1,4 +1,4 @@
-name: Upstream & Contract Watcher
+name: "Daily → Check upstream & API changes"
 
 on:
   schedule:
@@ -6,15 +6,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  issues: write
   contents: read
 
 jobs:
   watch:
     name: Monitor Upstream Repos & Public API Contracts
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           sparse-checkout: uv.lock

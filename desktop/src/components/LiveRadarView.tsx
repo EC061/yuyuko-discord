@@ -31,7 +31,9 @@ import {
   buildSortedComparisonSeries,
   computeRosterMetrics,
   formatCompactBattles,
+  formatCompactNumber,
   formatTier,
+  prColor,
   shipDisplayName,
   sortTeamPlayers,
   winRateColor,
@@ -378,67 +380,71 @@ export const LiveRadarView: React.FC<Props> = ({
 
           const dash = <span className="text-[var(--text-muted)]">–</span>;
 
-          const acctCell = (
-            <div
-              className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
-              style={{ width: `${m.acctW}px`, fontSize: `${m.statFs}px` }}
-              title={
-                p.hidden_profile
-                  ? undefined
-                  : `${zh ? "总场次" : "Battles"}: ${p.account_battles ?? "-"} · PR: ${p.account_pr ?? "-"}`
-              }
-            >
-              {p.hidden_profile ? (
-                dash
-              ) : (
-                <>
-                  <div className="font-bold" style={{ color: winRateColor(p.account_wr) }}>
-                    {p.account_wr !== null ? `${p.account_wr.toFixed(2)}%` : "-"}
-                  </div>
-                  <div className="text-[var(--text-muted)] whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
-                    {formatCompactBattles(p.account_battles)} · {p.account_pr ?? "-"}
-                  </div>
-                </>
-              )}
-            </div>
+          const statCell = (
+            key: "acct" | "ship",
+            wr: number | null,
+            battles: number | null,
+            pr: number | null,
+            title: string | undefined
+          ) => {
+            const noData = key === "ship" && !p.hidden_profile && !battles;
+            return (
+              <div
+                key={key}
+                className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
+                style={{ width: `${key === "acct" ? m.acctW : m.shipW}px`, fontSize: `${m.statFs}px` }}
+                title={title}
+              >
+                {p.hidden_profile ? (
+                  dash
+                ) : noData ? (
+                  <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                    {zh ? "首次" : "New"}
+                  </span>
+                ) : (
+                  <>
+                    <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                      {wr !== null ? `${wr.toFixed(key === "acct" ? 2 : 1)}%` : "-"}
+                    </div>
+                    <div className="whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
+                      <span className="text-[var(--text-muted)]">{formatCompactBattles(battles)}</span>
+                      <span className="text-[var(--text-muted)] opacity-60"> · </span>
+                      <span className="font-semibold" style={{ color: prColor(pr) }}>
+                        {pr ? pr : "-"}
+                      </span>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          };
+
+          const acctCell = statCell(
+            "acct",
+            p.account_wr,
+            p.account_battles,
+            p.account_pr,
+            p.hidden_profile ? undefined : `${zh ? "账号" : "Account"} · ${zh ? "场次" : "Battles"} ${p.account_battles ?? "-"} · PR ${p.account_pr ?? "-"}`
+          );
+          const shipCell = statCell(
+            "ship",
+            p.ship_wr,
+            p.ship_battles,
+            p.ship_pr,
+            p.hidden_profile ? undefined : `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"}`
           );
 
-          const weightedCell = (
+          const dmgCell = (
             <div
               className="text-center font-bold shrink-0 tnum whitespace-nowrap"
-              style={{ width: `${m.wwW}px`, fontSize: `${m.wwFs}px` }}
-            >
-              {p.hidden_profile || p.weighted_wr === null ? (
-                dash
-              ) : (
-                <span style={{ color: winRateColor(p.weighted_wr) }}>{p.weighted_wr.toFixed(1)}%</span>
-              )}
-            </div>
-          );
-
-          const shipCell = (
-            <div
-              className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
-              style={{ width: `${m.shipW}px`, fontSize: `${m.statFs}px` }}
+              style={{ width: `${m.dmgW}px`, fontSize: `${m.statFs}px` }}
               title={
-                p.hidden_profile
+                p.hidden_profile || !p.ship_battles
                   ? undefined
-                  : `${zh ? "单船场次" : "Ship Battles"}: ${p.ship_battles ?? "-"} · ${zh ? "场均" : "Avg DMG"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
+                  : `${zh ? "单船场均伤害" : "Ship avg damage"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
               }
             >
-              {p.hidden_profile ? (
-                dash
-              ) : (
-                <>
-                  <div className="font-bold" style={{ color: winRateColor(p.ship_wr) }}>
-                    {p.ship_wr !== null ? `${p.ship_wr.toFixed(1)}%` : "-"}
-                  </div>
-                  <div className="text-[var(--text-muted)] whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
-                    {formatCompactBattles(p.ship_battles)} ·{" "}
-                    {p.ship_avg_damage !== null ? `${(p.ship_avg_damage / 1000).toFixed(1)}k` : "-"}
-                  </div>
-                </>
-              )}
+              {p.hidden_profile || !p.ship_battles ? dash : formatCompactNumber(p.ship_avg_damage)}
             </div>
           );
 
@@ -455,8 +461,8 @@ export const LiveRadarView: React.FC<Props> = ({
               {mirrored ? (
                 <>
                   {ratingCell}
+                  {dmgCell}
                   {shipCell}
-                  {weightedCell}
                   {acctCell}
                   {playerBlock}
                 </>
@@ -464,8 +470,8 @@ export const LiveRadarView: React.FC<Props> = ({
                 <>
                   {playerBlock}
                   {acctCell}
-                  {weightedCell}
                   {shipCell}
+                  {dmgCell}
                   {ratingCell}
                 </>
               )}
@@ -481,14 +487,14 @@ export const LiveRadarView: React.FC<Props> = ({
     const title =
       side === "friendly" ? (zh ? "友方玩家 / 战舰" : "Ally Player / Ship") : zh ? "敌方玩家 / 战舰" : "Enemy Player / Ship";
     const cells = [
-      <div key="acct" style={{ width: `${m.acctW}px` }} className="text-center shrink-0 whitespace-nowrap">
+      <div key="acct" style={{ width: `${m.acctW}px` }} className="text-center shrink-0 whitespace-nowrap" title={zh ? "胜率 / 场次 · PR" : "WR / battles · PR"}>
         {zh ? "账号" : "Acct"}
       </div>,
-      <div key="ww" style={{ width: `${m.wwW}px` }} className="text-center shrink-0 whitespace-nowrap">
-        {zh ? "加权" : "W.WR"}
-      </div>,
-      <div key="ship" style={{ width: `${m.shipW}px` }} className="text-center shrink-0 whitespace-nowrap">
+      <div key="ship" style={{ width: `${m.shipW}px` }} className="text-center shrink-0 whitespace-nowrap" title={zh ? "胜率 / 场次 · PR" : "WR / battles · PR"}>
         {zh ? "单船" : "Ship"}
+      </div>,
+      <div key="dmg" style={{ width: `${m.dmgW}px` }} className="text-center shrink-0 whitespace-nowrap">
+        {zh ? "场均" : "Avg DMG"}
       </div>,
       <div key="pred" style={{ width: `${m.badgeW}px` }} className="text-center shrink-0 whitespace-nowrap text-[var(--text-primary)]">
         {zh ? "成分" : "Pred"}
@@ -702,8 +708,8 @@ export const LiveRadarView: React.FC<Props> = ({
                 <div className="font-semibold text-[var(--text-secondary)]">{zh ? "等待战斗开始" : "Waiting for battle"}</div>
                 <div className="max-w-[260px] leading-relaxed">
                   {zh
-                    ? "进入战斗加载界面后将自动监听 tempArenaInfo.json，或点击下方「打开Replay」加载历史录像。"
-                    : "Enter a battle to auto-detect tempArenaInfo.json, or click Open Replay below."}
+                    ? "进入战斗加载界面后将自动监听 tempArenaInfo.json，或点击右下角「录像」加载历史录像。"
+                    : "Enter a battle to auto-detect tempArenaInfo.json, or click Replay in the bottom-right corner."}
                 </div>
               </div>
             )}
@@ -913,9 +919,9 @@ export const LiveRadarView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Bottom Log Table + Action Buttons matching 海猴雷达 */}
-      <div className="shrink-0 grid grid-cols-12 gap-2.5 items-stretch">
-        <div className="card col-span-7 h-[84px] flex flex-col overflow-hidden text-[11px]">
+      {/* Bottom row: activity log under the team tables, action dock under the side panel (same column grid). */}
+      <div className="shrink-0 grid grid-cols-[minmax(0,1fr)_clamp(260px,26%,360px)] gap-2.5 items-stretch">
+        <div className="card h-[84px] min-w-0 flex flex-col overflow-hidden text-[11px]">
           <div className="flex items-center gap-1.5 px-2.5 py-1 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[10.5px] font-semibold text-[var(--text-muted)]">
             <ScrollText className="w-3 h-3" />
             {zh ? "运行日志" : "Activity Log"}
@@ -941,23 +947,30 @@ export const LiveRadarView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="col-span-5 flex items-center justify-end gap-1.5 flex-wrap">
-          <button onClick={onRefresh} disabled={busy} className="btn">
-            <RefreshCw className={`w-3.5 h-3.5 ${busy ? "animate-spin" : ""}`} />
-            {zh ? "刷新" : "Refresh"}
-          </button>
-          <button onClick={onOpenReplay} className="btn">
-            <FolderOpen className="w-3.5 h-3.5" />
-            {zh ? "打开Replay" : "Open Replay"}
-          </button>
-          <button onClick={handleScreenshot} className="btn" title={zh ? "截图保存" : "Save PNG"}>
-            <Camera className="w-3.5 h-3.5" />
-            {zh ? "截图" : "Capture"}
-          </button>
-          <button onClick={onOpenSettings} className="btn px-2.5" title={zh ? "设置" : "Settings"}>
-            <Settings className="w-3.5 h-3.5" />
-          </button>
-          <button onClick={onOpenPostGame} className="btn btn-primary">
+        <div className="card h-[84px] p-2 flex flex-col gap-1.5">
+          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))_auto] gap-1.5 flex-1 min-h-0">
+            <button onClick={onRefresh} disabled={busy} className="btn radar-action" title={zh ? "刷新对局数据" : "Refresh match data"}>
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${busy ? "animate-spin" : ""}`} />
+              <span className="truncate">{zh ? "刷新" : "Refresh"}</span>
+            </button>
+            <button onClick={onOpenReplay} className="btn radar-action" title={zh ? "打开历史录像" : "Open a replay file"}>
+              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{zh ? "录像" : "Replay"}</span>
+            </button>
+            <button onClick={handleScreenshot} className="btn radar-action" title={zh ? "截图保存" : "Save PNG"}>
+              <Camera className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{zh ? "截图" : "Capture"}</span>
+            </button>
+            <button
+              onClick={onOpenSettings}
+              className="btn radar-action w-[30px] !px-0"
+              title={zh ? "设置" : "Settings"}
+              aria-label={zh ? "设置" : "Settings"}
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <button onClick={onOpenPostGame} className="btn btn-primary radar-action w-full flex-1 min-h-0">
             <Trophy className="w-3.5 h-3.5" />
             {zh ? "战后总结" : "Post-Game"}
           </button>
