@@ -239,6 +239,9 @@ export const App: React.FC = () => {
       setRadarBusy(false);
       if (res.ok && res.body?.match) {
         ingested = res.body.match;
+        if (!skipPostgame) {
+          liveMatchIdRef.current = res.body.match.id;
+        }
         setActiveMatch(res.body.match);
         pushLog(lang === "zh" ? "阶段一阵容已载入，正在流式补全单船与 0-10 预测评分..." : "Stage-1 roster loaded; streaming ship stats & 0-10 predictions...");
         const mRes = await apiRequest<{ matches: MatchSummaryItem[] }>("GET", "/api/v1/radar/matches?limit=25");
@@ -307,6 +310,7 @@ export const App: React.FC = () => {
     setWsConnected(false);
     autoSwitchedPostgameMatchIdRef.current = null;
     lastFinalizeRef.current = null;
+    liveMatchIdRef.current = null;
   }, []);
 
   const latestIngestRef = useRef(ingestArena);
@@ -321,6 +325,7 @@ export const App: React.FC = () => {
   activeTabRef.current = tab;
   const activeMatchRef = useRef(activeMatch);
   activeMatchRef.current = activeMatch;
+  const liveMatchIdRef = useRef<string | null>(null);
   const autoSwitchedPostgameMatchIdRef = useRef<string | null>(null);
   const lastFinalizeRef = useRef<{ matchId: string; at: number } | null>(null);
 
@@ -448,8 +453,8 @@ export const App: React.FC = () => {
           void apiRequest("POST", `/api/v1/radar/matches/${cur.id}/finalize`);
         },
         (replayPath) => {
-          const cur = activeMatchRef.current;
-          if (cur) void latestUploadReplayRef.current(replayPath, cur.id);
+          const liveId = liveMatchIdRef.current;
+          if (liveId) void latestUploadReplayRef.current(replayPath, liveId);
         }
       );
       if (cancelled) {

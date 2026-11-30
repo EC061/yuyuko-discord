@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,25 @@ REQUIRED_PUBLIC_FIELDS = (
 )
 NEGATIVE_CACHE_SECONDS = 600
 MAX_MISMATCH_RATIO = 0.2
+
+# Plausible per-player / per-battle bounds to reject forged or corrupted replay payloads.
+MAX_SQLITE_INT = (1 << 63) - 1
+MIN_ACCOUNT_DB_ID = -(1 << 62)
+MAX_PLAYERS = 64
+MAX_TEAM_ID = 16
+MAX_PLAYER_DAMAGE = 2_000_000
+MAX_PLAYER_FRAGS = 32
+MAX_PLAYER_XP = 50_000
+MAX_PLAYER_POTENTIAL = 20_000_000
+MAX_PLAYER_PLANES = 500
+MAX_PLAYER_HEALTH = 500_000
+MAX_CAPTURE_POINTS = 10_000
+MAX_PLAYER_SHOTS = 20_000
+MAX_RIBBON_VALUE = 10_000
+MAX_RIBBONS_TOTAL = 20_000
+MAX_BATTLE_DURATION_SEC = 7_200
+MAX_PRIVATE_CREDITS = 50_000_000
+MAX_PRIVATE_XP = 500_000
 
 # Sub-variants rolled up into an aggregate field (e.g. damage_bomb = _avia + _alt + _airsupport).
 _VARIANT_SUFFIXES = ("_avia", "_alt", "_airsupport")
@@ -201,10 +221,52 @@ class ReplayConstantsStore:
             return data, pick
 
 
-def _num(v: Any) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+def _finite_num(v: Any, *, field: str, allow_negative: bool = False) -> float:
+    if v is None:
         return 0.0
-    return float(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ReplayResultsError(f"invalid_number:{field}")
+    try:
+        f = float(v)
+    except OverflowError as exc:
+        raise ReplayResultsError(f"non_finite_number:{field}") from exc
+    if not math.isfinite(f):
+        raise ReplayResultsError(f"non_finite_number:{field}")
+    if not allow_negative and f < 0:
+        raise ReplayResultsError(f"negative_value:{field}")
+    return f
+
+
+def _bounded_int(
+    v: Any, *, field: str, max_val: int, min_val: int = 0
+) -> int:
+    if v is None:
+        val = 0
+    elif isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ReplayResultsError(f"invalid_number:{field}")
+    elif isinstance(v, int):
+        val = v
+    else:
+        if not math.isfinite(v):
+            raise ReplayResultsError(f"non_finite_number:{field}")
+        val = int(round(v))
+    if val < min_val or val > max_val:
+        raise ReplayResultsError(f"value_out_of_bounds:{field}")
+    return val
+
+
+def _bounded_sum(
+    values: list[Any], *, field: str, max_val: int
+) -> int:
+    total = 0.0
+    for v in values:
+        total += _finite_num(v, field=field)
+    if not math.isfinite(total):
+        raise ReplayResultsError(f"non_finite_number:{field}")
+    out = int(round(total))
+    if out < 0 or out > max_val:
+        raise ReplayResultsError(f"value_out_of_bounds:{field}")
+    return out
 
 
 def _counted_damage_keys(indices: dict[str, int]) -> list[str]:
@@ -240,15 +302,26 @@ def _received_damage_keys(indices: dict[str, int]) -> list[str]:
 
 def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[str, Any]:
     """Resolve positional rows to named per-player stats and validate the mapping."""
+    if not isinstance(raw, dict):
+        raise ReplayResultsError("invalid_payload")
     indices: dict[str, int] = constants.get("CLIENT_PUBLIC_RESULTS_INDICES") or {}
     missing = [f for f in REQUIRED_PUBLIC_FIELDS if f not in indices]
     if missing:
         raise ReplayResultsError(f"constants_missing_fields:{','.join(missing)}")
     ppi = raw.get("playersPublicInfo")
-    if not isinstance(ppi, dict) or not ppi:
+    if not isinstance(ppi, dict) or not (1 <= len(ppi) <= MAX_PLAYERS):
         raise ReplayResultsError("no_players")
     common_names: list[str] = constants.get("COMMON_RESULTS") or []
-    common_list = raw.get("commonList") or []
+    raw_common = raw.get("commonList")
+    if raw_common is None:
+        common_list: list[Any] = []
+    elif isinstance(raw_common, list):
+        common_list = raw_common
+    else:
+        raise ReplayResultsError("invalid_common_list")
+    raw_private = raw.get("privateDataList")
+    if raw_private is not None and not isinstance(raw_private, list):
+        raise ReplayResultsError("invalid_private_data_list")
     common = {name: common_list[i] for i, name in enumerate(common_names) if i < len(common_list)}
 
     max_index = max(indices.values())
@@ -269,48 +342,85 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         name = g("name")
         if not isinstance(name, str) or not name:
             raise ReplayResultsError("row_layout_mismatch")
+        clan_tag_val = g("clan_tag") if "clan_tag" in indices else ""
+        if clan_tag_val is not None and not isinstance(clan_tag_val, str):
+            raise ReplayResultsError("row_layout_mismatch")
+
         breakdown: dict[str, int] = {}
         for k in dmg_keys:
-            v = _num(g(k))
+            v = _finite_num(g(k), field=k)
+            if v > MAX_PLAYER_DAMAGE:
+                raise ReplayResultsError(f"value_out_of_bounds:{k}")
             if v:
                 cat = _category(k)
                 breakdown[cat] = breakdown.get(cat, 0) + int(round(v))
-        total = int(round(_num(g("damage"))))
+        total = _bounded_int(g("damage"), field="damage", max_val=MAX_PLAYER_DAMAGE)
         if abs(sum(breakdown.values()) - total) > 1:
             mismatched += 1
 
         def pair(prefix: str, groups: tuple[str, ...], row: list[Any] = row) -> int:
-            return int(sum(_num(row[indices[f"{prefix}{s}"]]) for s in groups if f"{prefix}{s}" in indices))
+            vals = [row[indices[f"{prefix}{s}"]] for s in groups if f"{prefix}{s}" in indices]
+            return _bounded_sum(vals, field=f"{prefix}main", max_val=MAX_PLAYER_SHOTS)
 
         mb = ("main_ap", "main_cs", "main_he")
-        ribbons = {
-            k.removeprefix("RIBBON_").lower(): int(_num(g(k))) for k in ribbon_keys if _num(g(k)) > 0
-        }
+        ribbons: dict[str, int] = {}
+        ribbon_total = 0
+        for k in ribbon_keys:
+            rv = _bounded_int(g(k), field=k, max_val=MAX_RIBBON_VALUE)
+            if rv > 0:
+                ribbons[k.removeprefix("RIBBON_").lower()] = rv
+                ribbon_total += rv
+        if ribbon_total > MAX_RIBBONS_TOTAL:
+            raise ReplayResultsError("value_out_of_bounds:ribbons")
+
         players.append(
             {
-                "account_db_id": int(_num(g("account_db_id"))),
+                "account_db_id": _bounded_int(
+                    g("account_db_id"),
+                    field="account_db_id",
+                    min_val=MIN_ACCOUNT_DB_ID,
+                    max_val=MAX_SQLITE_INT,
+                ),
                 "name": name,
-                "clan_tag": str(g("clan_tag") or "") if "clan_tag" in indices else "",
-                "ship_id": int(_num(g("vehicle_type_id"))),
-                "team_id": int(_num(g("team_id"))),
+                "clan_tag": str(clan_tag_val or ""),
+                "ship_id": _bounded_int(g("vehicle_type_id"), field="vehicle_type_id", max_val=MAX_SQLITE_INT),
+                "team_id": _bounded_int(g("team_id"), field="team_id", max_val=MAX_TEAM_ID),
                 "is_hidden": bool(g("is_hidden")) if "is_hidden" in indices else False,
                 "damage": total,
-                "frags": int(_num(g("ships_killed"))),
-                "xp": int(_num(g("exp"))),
-                "raw_xp": int(_num(g("raw_exp"))) if "raw_exp" in indices else None,
-                "spotting": int(round(_num(g("scouting_damage")))),
-                "potential": int(round(_num(g("agro_art")) + _num(g("agro_tpd")))),
-                "planes": int(sum(_num(g(k)) for k in plane_keys)),
+                "frags": _bounded_int(g("ships_killed"), field="ships_killed", max_val=MAX_PLAYER_FRAGS),
+                "xp": _bounded_int(g("exp"), field="exp", max_val=MAX_PLAYER_XP),
+                "raw_xp": _bounded_int(g("raw_exp"), field="raw_exp", max_val=MAX_PLAYER_XP)
+                if "raw_exp" in indices
+                else None,
+                "spotting": _bounded_int(g("scouting_damage"), field="scouting_damage", max_val=MAX_PLAYER_DAMAGE),
+                "potential": _bounded_sum(
+                    [g("agro_art"), g("agro_tpd")], field="potential", max_val=MAX_PLAYER_POTENTIAL
+                ),
+                "planes": _bounded_sum([g(k) for k in plane_keys], field="planes", max_val=MAX_PLAYER_PLANES),
                 "survived": bool(g("is_alive")),
-                "life_time_sec": int(round(_num(g("life_time_sec")))),
-                "damage_received": int(round(sum(_num(g(k)) for k in recv_keys))),
-                "max_health": int(_num(g("max_health"))) if "max_health" in indices else None,
-                "capture_points": int(_num(g("capture_points"))) if "capture_points" in indices else 0,
+                "life_time_sec": _bounded_int(
+                    g("life_time_sec"), field="life_time_sec", max_val=MAX_BATTLE_DURATION_SEC
+                ),
+                "damage_received": _bounded_sum(
+                    [g(k) for k in recv_keys], field="damage_received", max_val=MAX_PLAYER_DAMAGE
+                ),
+                "max_health": _bounded_int(g("max_health"), field="max_health", max_val=MAX_PLAYER_HEALTH)
+                if "max_health" in indices
+                else None,
+                "capture_points": _bounded_int(
+                    g("capture_points"), field="capture_points", max_val=MAX_CAPTURE_POINTS
+                )
+                if "capture_points" in indices
+                else 0,
                 "damage_breakdown": breakdown,
                 "shots_main": pair("shots_", mb),
                 "hits_main": pair("hits_", mb),
-                "shots_torpedo": int(_num(g("shots_tpd"))) if "shots_tpd" in indices else 0,
-                "hits_torpedo": int(_num(g("hits_tpd"))) if "hits_tpd" in indices else 0,
+                "shots_torpedo": _bounded_int(g("shots_tpd"), field="shots_tpd", max_val=MAX_PLAYER_SHOTS)
+                if "shots_tpd" in indices
+                else 0,
+                "hits_torpedo": _bounded_int(g("hits_tpd"), field="hits_tpd", max_val=MAX_PLAYER_SHOTS)
+                if "hits_tpd" in indices
+                else 0,
                 "ribbons": ribbons,
             }
         )
@@ -318,14 +428,28 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
     if mismatched > max(1, int(len(players) * MAX_MISMATCH_RATIO)):
         raise ReplayResultsError(f"damage_check_failed:{mismatched}/{len(players)}")
 
-    uploader = int(_num(raw.get("accountDBID")))
+    uploader = _bounded_int(raw.get("accountDBID"), field="accountDBID", max_val=MAX_SQLITE_INT)
     if uploader <= 0 or not any(p["account_db_id"] == uploader for p in players):
         raise ReplayResultsError("uploader_not_in_roster")
 
+    raw_arena_id = raw.get("arenaUniqueID")
+    if raw_arena_id is None:
+        raw_arena_id = common.get("arena_id")
+    arena_unique_id = _bounded_int(raw_arena_id, field="arena_unique_id", max_val=MAX_SQLITE_INT)
+    duration_sec = _bounded_int(
+        common.get("duration_sec"), field="duration_sec", max_val=MAX_BATTLE_DURATION_SEC
+    )
+    winner_raw = common.get("winner_team_id")
+    winner_team_id = (
+        _bounded_int(winner_raw, field="winner_team_id", min_val=-1, max_val=MAX_TEAM_ID)
+        if "winner_team_id" in common and winner_raw is not None
+        else None
+    )
+
     return {
-        "arena_unique_id": int(_num(raw.get("arenaUniqueID") or common.get("arena_id"))),
-        "duration_sec": int(_num(common.get("duration_sec"))),
-        "winner_team_id": int(_num(common.get("winner_team_id"))) if "winner_team_id" in common else None,
+        "arena_unique_id": arena_unique_id,
+        "duration_sec": duration_sec,
+        "winner_team_id": winner_team_id,
         "uploader_account_db_id": uploader,
         "players": players,
         "private": {str(uploader): _private_earnings(raw, constants)},
@@ -339,16 +463,22 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
     pdl = raw.get("privateDataList")
     pidx = constants.get("PLAYER_PRIVATE_RESULTS_INDICES") or {}
     iidx = constants.get("INIT_ECONOMICS_INDICES") or {}
-    if not isinstance(pdl, list) or "init_economics" not in pidx:
+    if pdl is None or "init_economics" not in pidx:
         return out
+    if not isinstance(pdl, list):
+        raise ReplayResultsError("invalid_private_data_list")
     i = pidx["init_economics"]
     init = pdl[i] if i < len(pdl) else None
-    if not isinstance(init, list):
+    if init is None:
         return out
-    if "credits" in iidx and iidx["credits"] < len(init):
-        out["credits"] = int(_num(init[iidx["credits"]]))
-    if "exp" in iidx and iidx["exp"] < len(init):
-        out["xp"] = int(_num(init[iidx["exp"]]))
+    if not isinstance(init, list):
+        raise ReplayResultsError("invalid_private_economics")
+    if "credits" in iidx and iidx["credits"] < len(init) and init[iidx["credits"]] is not None:
+        out["credits"] = _bounded_int(
+            init[iidx["credits"]], field="private_credits", max_val=MAX_PRIVATE_CREDITS
+        )
+    if "exp" in iidx and iidx["exp"] < len(init) and init[iidx["exp"]] is not None:
+        out["xp"] = _bounded_int(init[iidx["exp"]], field="private_xp", max_val=MAX_PRIVATE_XP)
     return out
 
 

@@ -130,16 +130,22 @@ fn window_state_flags() -> StateFlags {
 /// (e.g. a crash during module load), show the window anyway so the app never appears to "not open".
 const REVEAL_FALLBACK: Duration = Duration::from_secs(5);
 
+/// Serialize replay decompression/parsing so concurrent invocations never stack 256 MiB buffers.
+static REPLAY_PARSE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Exact end-of-battle results from a finished replay (`None` = no results packet).
 /// Retries briefly because WoWS may still be flushing the file when the watcher fires.
 #[tauri::command]
 async fn read_replay_battle_results(file_path: String) -> Result<Option<replay_results::ReplayBattleResults>, String> {
     let path = validate_replay_path(&file_path)?;
     for attempt in 0..4 {
-        let p = path.clone();
-        let res = tokio::task::spawn_blocking(move || replay_results::extract_from_file(&p))
-            .await
-            .map_err(|e| format!("Task join failed: {e}"))?;
+        let res = {
+            let _guard = REPLAY_PARSE_LOCK.lock().await;
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || replay_results::extract_from_file(&p))
+                .await
+                .map_err(|e| format!("Task join failed: {e}"))?
+        };
         match res {
             Ok(Some(found)) => return Ok(Some(found)),
             Ok(None) | Err(_) if attempt < 3 => {

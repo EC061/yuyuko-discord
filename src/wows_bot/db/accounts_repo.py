@@ -8,6 +8,7 @@ import secrets
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -1649,8 +1650,9 @@ class AccountsRepository:
         )
         return self._decode_live_match(rows[0]) if rows else None
 
-    def get_live_match_internal(self, match_id: str) -> dict[str, Any] | None:
-        rows = self.db.query("SELECT * FROM live_matches WHERE id = ?", [match_id])
+    def get_live_match_internal(self, match_id: str, *, tx: Any | None = None) -> dict[str, Any] | None:
+        conn = tx if tx is not None else self.db
+        rows = conn.query("SELECT * FROM live_matches WHERE id = ?", [match_id])
         return self._decode_live_match(rows[0]) if rows else None
 
     def list_live_matches_for_owner(self, owner_account_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
@@ -1665,17 +1667,122 @@ class AccountsRepository:
         )
         return [self._decode_live_match(r) for r in rows]
 
-    def list_recent_live_matches(self, realm: str, *, since: int) -> list[dict[str, Any]]:
-        """All owners' matches in a realm started after `since` (for cross-squad replay sharing)."""
-        rows = self.db.query(
-            "SELECT * FROM live_matches WHERE realm = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 500",
-            [realm, since],
-        )
+    def list_recent_live_matches(
+        self, realm: str, *, since: int, until: int | None = None
+    ) -> list[dict[str, Any]]:
+        """All owners' matches in a realm within `[since, until]` (for cross-squad replay sharing)."""
+        if until is not None:
+            rows = self.db.query(
+                """
+                SELECT * FROM live_matches
+                WHERE realm = ? AND started_at >= ? AND started_at <= ?
+                ORDER BY started_at DESC LIMIT 500
+                """,
+                [realm, since, until],
+            )
+        else:
+            rows = self.db.query(
+                "SELECT * FROM live_matches WHERE realm = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 500",
+                [realm, since],
+            )
         return [self._decode_live_match(r) for r in rows]
 
-    def get_replay_results(self, roster_key: str) -> dict[str, Any] | None:
-        rows = self.db.query("SELECT results_json FROM radar_replay_results WHERE roster_key = ?", [roster_key])
+    def get_replay_results(
+        self,
+        roster_key: str,
+        arena_unique_id: int | None = None,
+        *,
+        tx: Any | None = None,
+    ) -> dict[str, Any] | None:
+        conn = tx if tx is not None else self.db
+        if arena_unique_id is not None:
+            rows = conn.query(
+                "SELECT results_json FROM radar_replay_results WHERE roster_key = ? AND arena_unique_id = ?",
+                [roster_key, int(arena_unique_id)],
+            )
+        else:
+            rows = conn.query(
+                """
+                SELECT results_json FROM radar_replay_results
+                WHERE roster_key = ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                [roster_key],
+            )
         return json.loads(rows[0]["results_json"]) if rows else None
+
+    def list_replay_results_for_roster(
+        self,
+        roster_key: str,
+        *,
+        started_at: int,
+        window_seconds: int = 1200,
+    ) -> list[dict[str, Any]]:
+        """All stored replay results matching `roster_key` within `started_at ± window_seconds`."""
+        rows = self.db.query(
+            """
+            SELECT results_json FROM radar_replay_results
+            WHERE roster_key = ?
+              AND match_started_at BETWEEN ? AND ?
+            ORDER BY updated_at DESC
+            """,
+            [roster_key, int(started_at) - int(window_seconds), int(started_at) + int(window_seconds)],
+        )
+        return [json.loads(r["results_json"]) for r in rows]
+
+    def merge_and_save_replay_results(
+        self,
+        roster_key: str,
+        *,
+        realm: str,
+        arena_unique_id: int,
+        match_started_at: int,
+        game_build: int,
+        constants_build: int,
+        incoming: dict[str, Any],
+        merger: Callable[[dict[str, Any] | None, dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Atomically read, merge private earnings, and persist replay results in one SQLite transaction."""
+        now = int(time.time())
+        arena_id = int(arena_unique_id)
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                """
+                SELECT results_json, match_started_at FROM radar_replay_results
+                WHERE roster_key = ? AND arena_unique_id = ?
+                """,
+                [roster_key, arena_id],
+            )
+            existing = json.loads(rows[0]["results_json"]) if rows else None
+            effective_started_at = (
+                int(rows[0]["match_started_at"])
+                if rows and int(rows[0]["match_started_at"]) > 0
+                else int(match_started_at)
+            )
+            merged = merger(existing, incoming)
+            tx.execute(
+                """
+                INSERT INTO radar_replay_results (
+                    roster_key, arena_unique_id, realm, match_started_at, game_build, constants_build,
+                    results_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(roster_key, arena_unique_id) DO UPDATE SET
+                    results_json = excluded.results_json,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    roster_key,
+                    arena_id,
+                    realm,
+                    effective_started_at,
+                    int(game_build),
+                    int(constants_build),
+                    json.dumps(merged, separators=(",", ":")),
+                    now,
+                    now,
+                ],
+            )
+            return merged
 
     def save_replay_results(
         self,
@@ -1686,23 +1793,26 @@ class AccountsRepository:
         game_build: int,
         constants_build: int,
         results: dict[str, Any],
+        match_started_at: int | None = None,
     ) -> None:
         now = int(time.time())
+        started = int(match_started_at) if match_started_at is not None else now
         with self.db.transaction() as tx:
             tx.execute(
                 """
                 INSERT INTO radar_replay_results (
-                    roster_key, realm, arena_unique_id, game_build, constants_build,
+                    roster_key, arena_unique_id, realm, match_started_at, game_build, constants_build,
                     results_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(roster_key) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(roster_key, arena_unique_id) DO UPDATE SET
                     results_json = excluded.results_json,
                     updated_at = excluded.updated_at
                 """,
                 [
                     roster_key,
-                    realm,
                     int(arena_unique_id),
+                    realm,
+                    started,
                     int(game_build),
                     int(constants_build),
                     json.dumps(results, separators=(",", ":")),

@@ -11,7 +11,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -359,12 +359,43 @@ MIGRATION_V5_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_created ON radar_replay_results(created_at)",
 )
 
+MIGRATION_V6_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS radar_replay_results_v6 (
+        roster_key TEXT NOT NULL,
+        arena_unique_id INTEGER NOT NULL DEFAULT 0,
+        realm TEXT NOT NULL,
+        match_started_at INTEGER NOT NULL DEFAULT 0,
+        game_build INTEGER NOT NULL DEFAULT 0,
+        constants_build INTEGER NOT NULL DEFAULT 0,
+        results_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (roster_key, arena_unique_id)
+    )
+    """,
+    """
+    INSERT OR IGNORE INTO radar_replay_results_v6 (
+        roster_key, arena_unique_id, realm, match_started_at, game_build, constants_build,
+        results_json, created_at, updated_at
+    )
+    SELECT roster_key, arena_unique_id, realm, created_at, game_build, constants_build,
+           results_json, created_at, updated_at
+    FROM radar_replay_results
+    """,
+    "DROP TABLE radar_replay_results",
+    "ALTER TABLE radar_replay_results_v6 RENAME TO radar_replay_results",
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_created ON radar_replay_results(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_roster_time ON radar_replay_results(roster_key, match_started_at)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
     3: MIGRATION_V3_SQL,
     4: MIGRATION_V4_SQL,
     5: MIGRATION_V5_SQL,
+    6: MIGRATION_V6_SQL,
 }
 
 

@@ -47,6 +47,70 @@ _BOT_NAME_RE = re.compile(r"^:[^:]+:$")
 # isn't misattributed mid-battle; battle-end watcher & manual button trigger immediately via /finalize.
 POSTGAME_POLL_DELAYS: tuple[int, ...] = (180, 60, 60, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 90, 90, 90, 90, 90, 90, 90)
 POSTGAME_HORIZON_SECONDS = 1860  # 31 minutes max from match start
+REPLAY_MATCH_TIME_WINDOW_SECONDS = 20 * 60  # ±20 minutes for sibling/fallback replay matching
+
+_STAGE2_PREMATCH_FIELDS: tuple[str, ...] = (
+    "account_pr",
+    "ship_battles",
+    "ship_wr",
+    "ship_avg_damage",
+    "ship_pr",
+    "pre_ship_snapshot",
+    "weighted_wr",
+    "predicted_rating",
+    "predicted_tier",
+    "predicted_color",
+    "predicted_confidence",
+    "predicted_breakdown",
+)
+
+_WG_POSTGAME_FIELDS: tuple[str, ...] = (
+    "hidden_profile",
+    "predicted_rating",
+    "predicted_tier",
+    "predicted_confidence",
+    "post_status",
+    "actual_battles_delta",
+    "actual_damage",
+    "actual_frags",
+    "actual_xp",
+    "actual_spotting",
+    "actual_potential",
+    "actual_planes",
+    "actual_survived",
+    "actual_win",
+    "actual_pr",
+    "actual_rating",
+    "actual_tier",
+    "actual_color",
+    "rating_delta",
+    "performance_tag",
+)
+
+
+class MatchNotFoundError(Exception):
+    """Raised when a requested live match does not exist for the owner."""
+
+
+def _player_match_key(p: dict[str, Any]) -> tuple[str, str, int]:
+    return (
+        str(p.get("team") or ""),
+        str(p.get("nickname") or "").lower(),
+        int(p.get("ship_id") or 0),
+    )
+
+
+def _preserve_replay_coverage(
+    new_cov: dict[str, Any], old_cov: dict[str, Any] | None
+) -> dict[str, Any]:
+    if not old_cov or old_cov.get("result_source") != "replay":
+        return new_cov
+    merged = {**new_cov, "result_source": "replay"}
+    if "battle_duration_sec" in old_cov:
+        merged["battle_duration_sec"] = old_cov["battle_duration_sec"]
+    if "replay_arena_unique_id" in old_cov:
+        merged["replay_arena_unique_id"] = old_cov["replay_arena_unique_id"]
+    return merged
 
 
 def normalize_match_bucket(match_group: str) -> tuple[str | None, str | None]:
@@ -69,8 +133,13 @@ def _is_bot_name(name: str) -> bool:
 
 
 def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
-    """Strip internal pre-match snapshot state before sending player rows to clients."""
-    return {k: v for k, v in p.items() if k != "pre_ship_snapshot"}
+    """Strip internal pre-match snapshot state and opponent-only earnings before sending to clients."""
+    is_enemy = p.get("team") != "friendly"
+    return {
+        k: v
+        for k, v in p.items()
+        if k != "pre_ship_snapshot" and not (is_enemy and k in ("earned_xp", "earned_credits"))
+    }
 
 
 def serialize_match_for_client(match_doc: dict[str, Any]) -> dict[str, Any]:
@@ -674,26 +743,72 @@ class RadarService:
             if pop_samples:
                 await asyncio.to_thread(self.accounts.record_ship_population_samples, pop_samples)
 
-            self_clan = next((p.get("clan_tag") for p in players if p.get("is_self")), None)
-            _apply_highlights(players, self_clan)
-            match_doc["summary"] = summarize_teams_and_briefing(players, lang=lang)
-            match_doc["coverage"] = _compute_coverage(players, unsupported_mode=unsupported_mode)
-            match_doc["status"] = "unsupported_mode" if unsupported_mode else "post_pending"
-            await asyncio.to_thread(self.accounts.save_live_match, match_doc)
+            saved_doc = await asyncio.to_thread(
+                self._merge_stage2_and_save,
+                match_id,
+                players,
+                lang=lang,
+                unsupported_mode=unsupported_mode,
+            )
+            if saved_doc is None:
+                return
 
             self.events.publish_to_account(
                 owner_account_id,
-                {"type": "radar.completed", "match": serialize_match_for_client(match_doc)},
+                {"type": "radar.completed", "match": serialize_match_for_client(saved_doc)},
             )
 
             # Schedule server-side Honker post-game resolution job (30-min horizon!)
-            if not unsupported_mode and self.repo.dbm.postgame_queue is not None:
+            has_replay = (saved_doc.get("coverage") or {}).get("result_source") == "replay"
+            if (
+                not unsupported_mode
+                and not has_replay
+                and saved_doc.get("status") not in ("completed", "partial")
+                and self.repo.dbm.postgame_queue is not None
+            ):
                 self.repo.dbm.postgame_queue.enqueue(
                     {"type": "poll_postgame", "match_id": match_id, "attempt": 0, "lang": lang, "single_shot": False},
                     delay=float(POSTGAME_POLL_DELAYS[0]),
                 )
         finally:
             self._active_user_ingests.discard(owner_account_id)
+
+    def _merge_stage2_and_save(
+        self,
+        match_id: str,
+        enriched_players: list[dict[str, Any]],
+        *,
+        lang: str,
+        unsupported_mode: bool,
+    ) -> dict[str, Any] | None:
+        """Re-read latest match inside a write transaction and merge Stage-2 fields without clobbering replay data."""
+        enriched_by_key = {_player_match_key(p): p for p in enriched_players}
+        with self.accounts.db.transaction() as tx:
+            latest = self.accounts.get_live_match_internal(match_id, tx=tx)
+            if latest is None:
+                return None
+            latest_players = latest.get("players") or []
+            for lp in latest_players:
+                src = enriched_by_key.get(_player_match_key(lp))
+                if src is None:
+                    continue
+                for field in _STAGE2_PREMATCH_FIELDS:
+                    if field in src:
+                        lp[field] = src[field]
+
+            old_cov = latest.get("coverage") or {}
+            has_replay = old_cov.get("result_source") == "replay" or any(
+                p.get("post_source") == "replay" for p in latest_players
+            )
+            self_clan = next((p.get("clan_tag") for p in latest_players if p.get("is_self")), None)
+            _apply_highlights(latest_players, self_clan)
+            latest["summary"] = summarize_teams_and_briefing(latest_players, lang=lang)
+            new_cov = _compute_coverage(latest_players, unsupported_mode=unsupported_mode and not has_replay)
+            latest["coverage"] = _preserve_replay_coverage(new_cov, old_cov)
+            if not has_replay and latest.get("status") not in ("completed", "partial"):
+                latest["status"] = "unsupported_mode" if unsupported_mode else "post_pending"
+            self.accounts.save_live_match(latest, tx=tx)
+            return latest
 
     # ------------------------------------------------------------------
     # Replay battle results (exact, all players incl. hidden; shared across squadmates)
@@ -707,10 +822,10 @@ class RadarService:
         results: dict[str, Any],
         lang: str = "zh",
     ) -> dict[str, Any]:
-        """Validate + store an uploaded replay results packet, then apply it to every owner's copy."""
+        """Validate + store an uploaded replay results packet, then apply it to eligible copies."""
         match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id)
         if match_doc is None:
-            raise LookupError("match_not_found")
+            raise MatchNotFoundError("match_not_found")
         build = parse_build(client_version)
         if build is None:
             raise ReplayResultsError("bad_client_version")
@@ -728,53 +843,171 @@ class RadarService:
         if self_p is None or str(self_p.get("nickname") or "").lower() != uploader["name"].lower():
             raise ReplayResultsError("uploader_mismatch")
 
-        merged = merge_results(self.accounts.get_replay_results(key), normalized)
-        await asyncio.to_thread(
-            self.accounts.save_replay_results,
+        account = self.accounts.get_account_by_id(owner_account_id)
+        uploader_db_id = int(normalized["uploader_account_db_id"])
+        is_verified_uploader = False
+        if account is not None:
+            bindings = self.repo.list_bindings(account.binding_owner_id)
+            is_verified_uploader = any(
+                b.realm == realm and int(b.account_id) == uploader_db_id for b in bindings
+            )
+
+        if not is_verified_uploader:
+            logger.info(
+                "Replay upload for match {} from unbound/unverified account {} (WG {}); applying to self only",
+                match_id[:8],
+                owner_account_id[:8],
+                uploader_db_id,
+            )
+            updated_self = await asyncio.to_thread(
+                self._apply_replay_to_match_tx,
+                match_doc["id"],
+                normalized,
+                lang=lang,
+                shared_key=None,
+                preserve_existing_replay_rows=True,
+                is_uploader_doc=True,
+            )
+            if updated_self is None:
+                raise MatchNotFoundError("match_not_found")
+            doc_out, changed = updated_self
+            if changed:
+                self.events.publish_to_account(
+                    doc_out["owner_account_id"],
+                    {"type": "postgame.updated", "match": serialize_match_for_client(doc_out)},
+                )
+            return serialize_match_for_client(doc_out)
+
+        arena_unique_id = int(normalized["arena_unique_id"])
+        uploader_started_at = int(match_doc["started_at"])
+        merged = await asyncio.to_thread(
+            self.accounts.merge_and_save_replay_results,
             key,
             realm=realm,
-            arena_unique_id=int(normalized["arena_unique_id"]),
+            arena_unique_id=arena_unique_id,
+            match_started_at=uploader_started_at,
             game_build=build,
             constants_build=constants_build,
-            results=merged,
+            incoming=normalized,
+            merger=merge_results,
         )
         logger.info(
-            "Replay results stored for match {} (build {}, constants {}, {} players)",
+            "Replay results stored for match {} (arena {}, build {}, constants {}, {} players)",
             match_id[:8],
+            arena_unique_id,
             build,
             constants_build,
             len(normalized["players"]),
         )
 
-        since = int(match_doc["started_at"]) - 6 * 3600
-        siblings = await asyncio.to_thread(self.accounts.list_recent_live_matches, realm, since=since)
-        updated_self = match_doc
+        siblings = await asyncio.to_thread(
+            self.accounts.list_recent_live_matches,
+            realm,
+            since=uploader_started_at - REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            until=uploader_started_at + REPLAY_MATCH_TIME_WINDOW_SECONDS,
+        )
+        updated_self_doc = match_doc
         seen: set[str] = set()
         for doc in [match_doc, *siblings]:
             if doc["id"] in seen or match_roster_key(doc) != key:
                 continue
+            is_self_doc = doc["id"] == match_doc["id"]
+            if (
+                not is_self_doc
+                and abs(int(doc["started_at"]) - uploader_started_at) > REPLAY_MATCH_TIME_WINDOW_SECONDS
+            ):
+                continue
             seen.add(doc["id"])
-            if doc["id"] == match_doc["id"]:
-                doc = match_doc
-            self._apply_and_publish(doc, merged, lang=lang)
-            if doc["id"] == match_doc["id"]:
-                updated_self = doc
-        return serialize_match_for_client(updated_self)
+            res = await asyncio.to_thread(
+                self._apply_replay_to_match_tx,
+                doc["id"],
+                merged,
+                lang=lang,
+                shared_key=(key, arena_unique_id),
+                preserve_existing_replay_rows=False,
+                is_uploader_doc=is_self_doc,
+            )
+            if res is None:
+                continue
+            saved_doc, changed = res
+            if changed:
+                self.events.publish_to_account(
+                    saved_doc["owner_account_id"],
+                    {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
+                )
+            if is_self_doc:
+                updated_self_doc = saved_doc
+        return serialize_match_for_client(updated_self_doc)
 
-    def _apply_and_publish(self, match_doc: dict[str, Any], results: dict[str, Any], *, lang: str) -> None:
-        apply_replay_results(
-            match_doc,
+    def _apply_replay_to_match_tx(
+        self,
+        match_id: str,
+        results: dict[str, Any],
+        *,
+        lang: str,
+        shared_key: tuple[str, int] | None,
+        preserve_existing_replay_rows: bool,
+        is_uploader_doc: bool,
+    ) -> tuple[dict[str, Any], bool] | None:
+        """Atomically re-read match + latest merged replay results, apply, and persist in one transaction."""
+        expected_map = self.repo.get_pr_expected_map()
+        ships_meta = self.repo.get_ships_map()
+        pop_baselines = self.accounts.get_ship_population_baselines()
+        with self.accounts.db.transaction() as tx:
+            latest_doc = self.accounts.get_live_match_internal(match_id, tx=tx)
+            if latest_doc is None:
+                return None
+            effective_results = results
+            if shared_key is not None:
+                latest_stored = self.accounts.get_replay_results(shared_key[0], shared_key[1], tx=tx)
+                if latest_stored is not None:
+                    effective_results = latest_stored
+            arena_uid = int(effective_results.get("arena_unique_id") or 0)
+            existing_arena = (latest_doc.get("coverage") or {}).get("replay_arena_unique_id")
+            if (
+                not is_uploader_doc
+                and existing_arena
+                and arena_uid > 0
+                and int(existing_arena) != arena_uid
+            ):
+                return latest_doc, False
+            changed = apply_replay_results(
+                latest_doc,
+                effective_results,
+                expected_map=expected_map,
+                ships_meta=ships_meta,
+                pop_baselines=pop_baselines,
+                lang=lang,
+                preserve_existing_replay_rows=preserve_existing_replay_rows,
+            )
+            if changed:
+                self.accounts.save_live_match(latest_doc, tx=tx)
+            return latest_doc, changed
+
+    def _apply_and_publish(
+        self,
+        match_doc: dict[str, Any],
+        results: dict[str, Any],
+        *,
+        lang: str,
+        shared_key: tuple[str, int] | None = None,
+    ) -> None:
+        res = self._apply_replay_to_match_tx(
+            match_doc["id"],
             results,
-            expected_map=self.repo.get_pr_expected_map(),
-            ships_meta=self.repo.get_ships_map(),
-            pop_baselines=self.accounts.get_ship_population_baselines(),
             lang=lang,
+            shared_key=shared_key,
+            preserve_existing_replay_rows=False,
+            is_uploader_doc=False,
         )
-        self.accounts.save_live_match(match_doc)
-        self.events.publish_to_account(
-            match_doc["owner_account_id"],
-            {"type": "postgame.updated", "match": serialize_match_for_client(match_doc)},
-        )
+        if res is None:
+            return
+        saved_doc, changed = res
+        if changed:
+            self.events.publish_to_account(
+                saved_doc["owner_account_id"],
+                {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
+            )
 
     def trigger_postgame_check(self, match_id: str, owner_account_id: str, *, lang: str = "zh") -> bool:
         """Enqueue an immediate post-game check (never multiplies existing recurring retry chains).
@@ -855,9 +1088,20 @@ class RadarService:
         if match_doc is None or match_doc.get("status") in ("completed", "partial", "unsupported_mode"):
             return True
         if (match_doc.get("coverage") or {}).get("result_source") != "replay":
-            stored = self.accounts.get_replay_results(match_roster_key(match_doc))
-            if stored is not None:
-                self._apply_and_publish(match_doc, stored, lang=lang)
+            rk = match_roster_key(match_doc)
+            candidates = self.accounts.list_replay_results_for_roster(
+                rk,
+                started_at=int(match_doc["started_at"]),
+                window_seconds=REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            )
+            if len(candidates) == 1:
+                chosen = candidates[0]
+                self._apply_and_publish(
+                    match_doc,
+                    chosen,
+                    lang=lang,
+                    shared_key=(rk, int(chosen.get("arena_unique_id") or 0)),
+                )
                 return True
         if match_doc.get("status") == "live":
             return False
@@ -871,7 +1115,7 @@ class RadarService:
         started_at = int(match_doc["started_at"])
         deadline_at = int(match_doc.get("deadline_at") or (started_at + POSTGAME_HORIZON_SECONDS))
         players = match_doc["players"]
-        changed_any = False
+        updated_keys: set[tuple[str, str, int]] = set()
 
         # Any human still pending without a pre-match snapshot cannot be diffed; resolve honestly.
         for p in players:
@@ -882,7 +1126,7 @@ class RadarService:
                 and (not p.get("account_id") or p.get("pre_ship_snapshot") is None)
             ):
                 p["post_status"] = "unresolved"
-                changed_any = True
+                updated_keys.add(_player_match_key(p))
 
         pending_players = [
             p
@@ -928,7 +1172,7 @@ class RadarService:
                     p["predicted_rating"] = None
                     p["predicted_tier"] = "hidden"
                     p["predicted_confidence"] = "hidden"
-                    changed_any = True
+                    updated_keys.add(_player_match_key(p))
                     continue
 
                 cur_lbt = int(info.get("last_battle_time") or 0)
@@ -937,7 +1181,7 @@ class RadarService:
                     continue
                 if cur_lbt > max_valid_lbt:
                     p["post_status"] = "unresolved"
-                    changed_any = True
+                    updated_keys.add(_player_match_key(p))
                     continue
 
                 # Player finished a battle! Query ONLY this player's single ship_id (bypassing cache!)
@@ -1022,94 +1266,24 @@ class RadarService:
                 p["actual_color"] = rated["color"]
                 p["rating_delta"] = rated["delta"]
                 p["performance_tag"] = rated["performance_tag"]
-                changed_any = True
+                updated_keys.add(_player_match_key(p))
 
-        remaining = [p for p in players if p.get("post_status") == "pending"]
-        expired = now >= deadline_at
-
-        # Infer outcome using account-deduplicated quorum + majority vote with positive winner evidence,
-        # so a single lagged player or a draw (all actual_win=False) never produces a false win/loss.
-        f_roster_aids: set[int] = set()
-        e_roster_aids: set[int] = set()
-        for p in players:
-            aid_raw = p.get("account_id")
-            if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
-                continue
-            aid_int = int(aid_raw)
-            if p.get("team") == "friendly":
-                f_roster_aids.add(aid_int)
-            elif p.get("team") == "enemy":
-                e_roster_aids.add(aid_int)
-
-        # Exclude any account appearing on BOTH teams in the roster before tallying votes or quorum.
-        conflict_aids = f_roster_aids & e_roster_aids
-        public_aids = (f_roster_aids | e_roster_aids) - conflict_aids
-
-        f_votes_by_aid: dict[int, bool] = {}
-        e_votes_by_aid: dict[int, bool] = {}
-        self_exact_win: bool | None = None
-        for p in players:
-            aid_raw = p.get("account_id")
-            if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
-                continue
-            aid_int = int(aid_raw)
-            if aid_int in conflict_aids:
-                continue
-            if p.get("post_status") == "exact" and p.get("actual_win") is not None:
-                won = bool(p["actual_win"])
-                if p.get("is_self"):
-                    self_exact_win = won
-                if p.get("team") == "friendly":
-                    f_votes_by_aid.setdefault(aid_int, won)
-                elif p.get("team") == "enemy":
-                    e_votes_by_aid.setdefault(aid_int, won)
-
-        f_wins = list(f_votes_by_aid.values())
-        e_wins = list(e_votes_by_aid.values())
-        total_public = len(public_aids)
-        total_exact_votes = len(f_wins) + len(e_wins)
-        quorum = min(3, max(1, total_public))
-        can_infer = (not remaining) or expired or (total_exact_votes >= quorum)
-
-        if not can_infer or total_exact_votes == 0:
-            match_doc["outcome"] = "unknown"
-        elif f_wins and e_wins and not any(f_wins) and not any(e_wins):
-            match_doc["outcome"] = "draw"
-        else:
-            win_votes = sum(1 for w in f_wins if w) + sum(1 for w in e_wins if not w)
-            loss_votes = sum(1 for w in f_wins if not w) + sum(1 for w in e_wins if w)
-            # Require positive winner evidence (any(f_wins) for win, any(e_wins) for loss)
-            # so a draw where only one side reported actual_win=False cannot flip to win/loss.
-            if win_votes > loss_votes and any(f_wins) and (win_votes >= 2 * loss_votes or self_exact_win is True):
-                match_doc["outcome"] = "win"
-            elif loss_votes > win_votes and any(e_wins) and (loss_votes >= 2 * win_votes or self_exact_win is False):
-                match_doc["outcome"] = "loss"
-            else:
-                match_doc["outcome"] = "unknown"
-
-        if not remaining:
-            has_unresolved = any(p.get("post_status") == "unresolved" for p in players)
-            match_doc["status"] = "partial" if has_unresolved else "completed"
-            match_doc["ended_at"] = match_doc.get("ended_at") or now
-        elif expired:
-            for p in remaining:
-                p["post_status"] = "unresolved"
-            match_doc["status"] = "partial"
-            match_doc["ended_at"] = match_doc.get("ended_at") or now
-            changed_any = True
-
-        if changed_any or match_doc["status"] in ("completed", "partial"):
-            self_clan = next((p.get("clan_tag") for p in players if p.get("is_self")), None)
-            _apply_highlights(players, self_clan)
-            match_doc["coverage"] = _compute_coverage(players, unsupported_mode=False)
-            match_doc["summary"] = summarize_teams_and_briefing(players, lang=lang)
-            await asyncio.to_thread(self.accounts.save_live_match, match_doc)
+        saved_doc, published, is_terminal = await asyncio.to_thread(
+            self._merge_postgame_and_save,
+            match_id,
+            players,
+            updated_keys,
+            now=now,
+            deadline_at=deadline_at,
+            lang=lang,
+        )
+        if saved_doc is not None and published:
             self.events.publish_to_account(
-                match_doc["owner_account_id"],
-                {"type": "postgame.updated", "match": serialize_match_for_client(match_doc)},
+                saved_doc["owner_account_id"],
+                {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
             )
 
-        if match_doc["status"] in ("completed", "partial") or single_shot:
+        if is_terminal or single_shot:
             return True
 
         # Re-enqueue next recurring attempt driven strictly by deadline_at
@@ -1122,6 +1296,137 @@ class RadarService:
             )
         return False
 
+    def _merge_postgame_and_save(
+        self,
+        match_id: str,
+        polled_players: list[dict[str, Any]],
+        updated_keys: set[tuple[str, str, int]],
+        *,
+        now: int,
+        deadline_at: int,
+        lang: str,
+    ) -> tuple[dict[str, Any] | None, bool, bool]:
+        """Re-read latest match in a write transaction and merge WG poll diffs without clobbering replay rows."""
+        players_by_key = {_player_match_key(p): p for p in polled_players}
+        with self.accounts.db.transaction() as tx:
+            latest = self.accounts.get_live_match_internal(match_id, tx=tx)
+            if latest is None:
+                return None, False, True
+
+            latest_players = latest.get("players") or []
+            old_cov = latest.get("coverage") or {}
+            latest_has_replay = old_cov.get("result_source") == "replay" or any(
+                lp.get("post_source") == "replay" for lp in latest_players
+            )
+
+            merged_any = False
+            for lp in latest_players:
+                pk = _player_match_key(lp)
+                if pk not in updated_keys:
+                    continue
+                if lp.get("post_source") == "replay":
+                    continue
+                if lp.get("post_status") != "pending":
+                    continue
+                src = players_by_key.get(pk)
+                if src is None:
+                    continue
+                for field in _WG_POSTGAME_FIELDS:
+                    if field in src:
+                        lp[field] = src[field]
+                merged_any = True
+
+            if latest_has_replay and not merged_any and latest.get("status") in ("completed", "partial"):
+                return latest, False, True
+
+            remaining = [p for p in latest_players if p.get("post_status") == "pending"]
+            expired = now >= deadline_at
+
+            if not latest_has_replay or latest.get("outcome") in (None, "unknown"):
+                # Infer outcome using account-deduplicated quorum + majority vote with positive winner evidence,
+                # so a single lagged player or a draw (all actual_win=False) never produces a false win/loss.
+                f_roster_aids: set[int] = set()
+                e_roster_aids: set[int] = set()
+                for p in latest_players:
+                    aid_raw = p.get("account_id")
+                    if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
+                        continue
+                    aid_int = int(aid_raw)
+                    if p.get("team") == "friendly":
+                        f_roster_aids.add(aid_int)
+                    elif p.get("team") == "enemy":
+                        e_roster_aids.add(aid_int)
+
+                # Exclude any account appearing on BOTH teams in the roster before tallying votes or quorum.
+                conflict_aids = f_roster_aids & e_roster_aids
+                public_aids = (f_roster_aids | e_roster_aids) - conflict_aids
+
+                f_votes_by_aid: dict[int, bool] = {}
+                e_votes_by_aid: dict[int, bool] = {}
+                self_exact_win: bool | None = None
+                for p in latest_players:
+                    aid_raw = p.get("account_id")
+                    if p.get("is_bot") or p.get("hidden_profile") or not aid_raw:
+                        continue
+                    aid_int = int(aid_raw)
+                    if aid_int in conflict_aids:
+                        continue
+                    if p.get("post_status") == "exact" and p.get("actual_win") is not None:
+                        won = bool(p["actual_win"])
+                        if p.get("is_self"):
+                            self_exact_win = won
+                        if p.get("team") == "friendly":
+                            f_votes_by_aid.setdefault(aid_int, won)
+                        elif p.get("team") == "enemy":
+                            e_votes_by_aid.setdefault(aid_int, won)
+
+                f_wins = list(f_votes_by_aid.values())
+                e_wins = list(e_votes_by_aid.values())
+                total_public = len(public_aids)
+                total_exact_votes = len(f_wins) + len(e_wins)
+                quorum = min(3, max(1, total_public))
+                can_infer = (not remaining) or expired or (total_exact_votes >= quorum)
+
+                if not can_infer or total_exact_votes == 0:
+                    latest["outcome"] = "unknown"
+                elif f_wins and e_wins and not any(f_wins) and not any(e_wins):
+                    latest["outcome"] = "draw"
+                else:
+                    win_votes = sum(1 for w in f_wins if w) + sum(1 for w in e_wins if not w)
+                    loss_votes = sum(1 for w in f_wins if not w) + sum(1 for w in e_wins if w)
+                    # Require positive winner evidence (any(f_wins) for win, any(e_wins) for loss)
+                    # so a draw where only one side reported actual_win=False cannot flip to win/loss.
+                    if win_votes > loss_votes and any(f_wins) and (win_votes >= 2 * loss_votes or self_exact_win is True):
+                        latest["outcome"] = "win"
+                    elif loss_votes > win_votes and any(e_wins) and (loss_votes >= 2 * win_votes or self_exact_win is False):
+                        latest["outcome"] = "loss"
+                    else:
+                        latest["outcome"] = "unknown"
+
+            if not remaining:
+                has_unresolved = any(p.get("post_status") == "unresolved" for p in latest_players)
+                latest["status"] = "partial" if has_unresolved else "completed"
+                latest["ended_at"] = latest.get("ended_at") or now
+            elif expired:
+                for p in remaining:
+                    if p.get("post_source") != "replay":
+                        p["post_status"] = "unresolved"
+                        merged_any = True
+                latest["status"] = "partial"
+                latest["ended_at"] = latest.get("ended_at") or now
+
+            should_save = merged_any or latest.get("status") in ("completed", "partial")
+            if should_save:
+                self_clan = next((p.get("clan_tag") for p in latest_players if p.get("is_self")), None)
+                _apply_highlights(latest_players, self_clan)
+                new_cov = _compute_coverage(latest_players, unsupported_mode=False)
+                latest["coverage"] = _preserve_replay_coverage(new_cov, old_cov)
+                latest["summary"] = summarize_teams_and_briefing(latest_players, lang=lang)
+                self.accounts.save_live_match(latest, tx=tx)
+
+            is_terminal = latest.get("status") in ("completed", "partial") or latest_has_replay
+            return latest, should_save, is_terminal
+
 
 def apply_replay_results(
     match_doc: dict[str, Any],
@@ -1131,8 +1436,17 @@ def apply_replay_results(
     ships_meta: dict[int, ShipMeta],
     pop_baselines: dict[int, dict[str, float]] | None,
     lang: str = "zh",
-) -> None:
-    """Overwrite every matched player's post-game numbers with exact replay values (in place)."""
+    preserve_existing_replay_rows: bool = False,
+) -> bool:
+    """Overwrite matched players' post-game numbers with exact replay values (in place).
+
+    When `preserve_existing_replay_rows` is True (unverified/unbound uploader), never overwrites
+    rows or match-level replay results already populated by another upload.
+    Returns True if `match_doc` was modified.
+    """
+    if preserve_existing_replay_rows and (match_doc.get("coverage") or {}).get("result_source") == "replay":
+        return False
+
     rows = {(str(r["name"]).lower(), int(r["ship_id"])): r for r in results.get("players") or []}
     private = results.get("private") or {}
     winner = results.get("winner_team_id")
@@ -1142,7 +1456,10 @@ def apply_replay_results(
         (rows.get((str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0))) for p in players if p.get("is_self")),
         None,
     )
+    updated_any = False
     for p in players:
+        if preserve_existing_replay_rows and p.get("post_source") == "replay":
+            continue
         row = rows.get((str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0)))
         if row is None:
             continue
@@ -1166,7 +1483,10 @@ def apply_replay_results(
             ships_meta=ships_meta,
             population_baselines=pop_baselines,
         )
-        earn = private.get(str(row["account_db_id"])) or {}
+        same_team = p.get("team") == "friendly" and (
+            self_row is None or int(row["team_id"]) == int(self_row["team_id"])
+        )
+        earn = (private.get(str(row["account_db_id"])) or {}) if same_team else {}
         p.update(
             {
                 "post_status": "exact",
@@ -1196,10 +1516,18 @@ def apply_replay_results(
                 "actual_hits_torpedo": int(row.get("hits_torpedo") or 0),
                 "actual_capture_points": int(row.get("capture_points") or 0),
                 "actual_ribbons": dict(row.get("ribbons") or {}),
-                "earned_xp": earn.get("xp"),
-                "earned_credits": earn.get("credits"),
             }
         )
+        if same_team:
+            p["earned_xp"] = earn.get("xp")
+            p["earned_credits"] = earn.get("credits")
+        else:
+            p.pop("earned_xp", None)
+            p.pop("earned_credits", None)
+        updated_any = True
+
+    if preserve_existing_replay_rows and not updated_any:
+        return False
 
     if winner is None or winner < 0:
         match_doc["outcome"] = "draw" if winner is not None else match_doc.get("outcome", "unknown")
@@ -1211,9 +1539,14 @@ def apply_replay_results(
     match_doc["ended_at"] = match_doc.get("ended_at") or int(time.time())
     self_clan = next((p.get("clan_tag") for p in players if p.get("is_self")), None)
     _apply_highlights(players, self_clan)
-    match_doc["coverage"] = {
+    cov: dict[str, Any] = {
         **_compute_coverage(players, unsupported_mode=False),
         "result_source": "replay",
         "battle_duration_sec": int(results.get("duration_sec") or 0),
     }
+    arena_uid = int(results.get("arena_unique_id") or 0)
+    if arena_uid > 0:
+        cov["replay_arena_unique_id"] = arena_uid
+    match_doc["coverage"] = cov
     match_doc["summary"] = summarize_teams_and_briefing(players, lang=lang)
+    return True

@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field, ValidationError
 
 from wows_bot.api.app import ApiContainer, get_approved_account, get_container
 from wows_bot.config import normalize_realm
 from wows_bot.db.accounts_repo import AppAccount
+from wows_bot.services.radar import MatchNotFoundError, serialize_match_for_client
 from wows_bot.services.replay_results import ReplayResultsError
 
 router = APIRouter(prefix="/radar", tags=["radar"])
+
+MAX_REPLAY_RESULTS_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"non_finite_json:{token}")
 
 
 class VehiclePayload(BaseModel):
@@ -120,9 +128,8 @@ async def get_match_detail(
     match = container.accounts.get_live_match_for_owner(match_id, account.id)
     if match is None:
         raise HTTPException(status_code=404, detail="match_not_found")
-    # Strip internal pre_ship_snapshot dict before returning to client
-    cleaned_players = [{k: v for k, v in p.items() if k != "pre_ship_snapshot"} for p in match["players"]]
-    return {"match": {**match, "players": cleaned_players}}
+    # Strip internal pre_ship_snapshot dict and enemy earnings before returning to client
+    return {"match": serialize_match_for_client(match)}
 
 
 @router.post("/matches/{match_id}/finalize")
@@ -159,16 +166,51 @@ class ReplayResultsRequest(BaseModel):
 @router.post("/matches/{match_id}/replay-results")
 async def upload_replay_results(
     match_id: str,
-    body: ReplayResultsRequest,
+    request: Request,
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
     """Exact end-of-battle results extracted from the uploader's own `.wowsreplay`."""
     if not container.auth.rate_limiter.allow(f"replay_results:{account.id}", limit=20, window_seconds=3600):
         raise HTTPException(status_code=429, detail="replay_results_quota_exceeded")
+
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            if int(raw_cl) > MAX_REPLAY_RESULTS_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="replay_results_too_large")
+        except ValueError:
+            pass
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > MAX_REPLAY_RESULTS_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="replay_results_too_large")
+        buf.extend(chunk)
+
+    try:
+        raw_payload = json.loads(buf.decode("utf-8"), parse_constant=_reject_non_finite_json)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="invalid_replay_results") from exc
+    if not isinstance(raw_payload, dict):
+        raise HTTPException(status_code=422, detail="invalid_replay_results")
+    try:
+        body = ReplayResultsRequest.model_validate(raw_payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="invalid_replay_results") from exc
+
     players = body.results.get("playersPublicInfo")
     if not isinstance(players, dict) or not (1 <= len(players) <= 64):
         raise HTTPException(status_code=422, detail="invalid_replay_results")
+    common_list = body.results.get("commonList")
+    if common_list is not None and not isinstance(common_list, list):
+        raise HTTPException(status_code=422, detail="invalid_replay_results")
+    private_list = body.results.get("privateDataList")
+    if private_list is not None and not isinstance(private_list, list):
+        raise HTTPException(status_code=422, detail="invalid_replay_results")
+
     lang = container.repo.resolve_language(
         user_id=account.binding_owner_id,
         fallback=container.settings.default_language,
@@ -181,7 +223,7 @@ async def upload_replay_results(
             results=body.results,
             lang=lang,
         )
-    except LookupError as exc:
+    except MatchNotFoundError as exc:
         raise HTTPException(status_code=404, detail="match_not_found") from exc
     except ReplayResultsError as exc:
         raise HTTPException(status_code=422, detail=f"replay_results_rejected:{exc}") from exc
