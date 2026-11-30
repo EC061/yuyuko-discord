@@ -1,0 +1,2 @@
+restrict,command="sudo -n /usr/local/sbin/wows-deploy prod" ssh-ed25519 <PUBKEY> github-actions-wows-prod
+restrict,command="sudo -n /usr/local/sbin/wows-deploy staging" ssh-ed25519 <PUBKEY> github-actions-wows-staging

@@ -1,0 +1,1 @@
+wowsdeploy ALL=(root) NOPASSWD: /usr/local/sbin/wows-deploy prod, /usr/local/sbin/wows-deploy staging

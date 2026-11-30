@@ -172,20 +172,23 @@ The bundled `.github/workflows/build-and-deploy.yml` workflow runs on pushes to 
    - `main` → `:latest`, `:sha-<full>`, `:sha-<short>`
    - `dev` → `:dev`, `:sha-<full>`, `:sha-<short>`
    - `v*` tags → `:<tag>` (retags the existing `sha-<full>` manifest without rebuilding when available)
-3. **SSH Deploy** (`deploy` on `main`, `deploy-staging` on `dev`): connects via OpenSSH to the target host and runs `docker compose pull && docker compose up -d --remove-orphans`.
+3. **Restricted SSH Deploy** (`deploy` on `main` in the `production` environment, `deploy-staging` on `dev`): connects via OpenSSH as the restricted `wowsdeploy` user without sending a remote command. The server's `authorized_keys` forces `sudo -n /usr/local/sbin/wows-deploy prod` (prod key) or `sudo -n /usr/local/sbin/wows-deploy staging` (staging key) to pull, restart, and health-check the fixed Compose directory.
 
 ### Configuring or Disabling SSH Deploy in a Fork
 
-- **To disable SSH deploy** (while still building your fork's GHCR images): leave the `VPS_*` repository secrets unset. Both `deploy` and `deploy-staging` detect missing secrets and skip cleanly without failing the workflow.
+- **To disable SSH deploy** (while still building your fork's GHCR images): leave the `VPS_*` secrets/variables unset. Both `deploy` and `deploy-staging` detect missing configuration and skip cleanly without failing the workflow.
 - **To enable SSH deploy on your own server**:
   1. Set `IMAGE=ghcr.io/<your-github-username>/yuyuko-discord` in your server's `.env` (lowercased).
-  2. Add these repository secrets in **Settings → Secrets and variables → Actions**:
-     - `VPS_HOST`: server hostname or IP
-     - `VPS_USER`: SSH login user (must have Docker access or passwordless `sudo`)
-     - `VPS_PORT`: SSH port (optional; defaults to `22`)
-     - `VPS_SSH_KEY`: private SSH key for the deploy user
-     - `VPS_KNOWN_HOSTS`: output of `ssh-keyscan -p <port> <host>` (strict host key checking is enforced)
-     - `VPS_COMPOSE_DIR`: absolute path to the production Compose directory on the server (staging deploy looks for `${VPS_COMPOSE_DIR}-staging`)
+  2. Follow [deploy/server/README.md](../deploy/server/README.md) to provision the locked `wowsdeploy` user, install the root-owned `/usr/local/sbin/wows-deploy` script (with your Compose paths) and `/etc/sudoers.d/wowsdeploy`, and configure `~wowsdeploy/.ssh/authorized_keys` with separate forced-command keys for `prod` and `staging`.
+  3. Configure these GitHub Actions settings in **Settings → Secrets and variables → Actions**:
+     - Repository variable `VPS_DEPLOY_USER`: `wowsdeploy`
+     - Repository secrets:
+       - `VPS_HOST`: server hostname or IP
+       - `VPS_PORT`: SSH port (optional; defaults to `22`)
+       - `VPS_KNOWN_HOSTS`: output of `ssh-keyscan -p <port> <host>` (strict host key checking is enforced)
+       - `VPS_DEPLOY_KEY_STAGING`: private SSH key forced to `wows-deploy staging` (used by `dev`)
+     - **`production` environment secret** (**Settings → Environments → `production`**):
+       - `VPS_DEPLOY_KEY_PROD`: private SSH key forced to `wows-deploy prod` (used only by `main`)
 - **Fork note on hardcoded staging URL**: `.github/workflows/build-windows-client.yml` currently hardcodes `https://wows-dev.edwardcheng.net` for `dev`-branch Windows client builds. Forks that build dev desktop clients should replace that URL in `build-windows-client.yml` with their own staging origin (or a repository variable).
 
 ---
@@ -235,5 +238,5 @@ services:
 
 1. **Production stack**: In **1Panel → Containers → Compose → Create Compose**, paste `docker-compose.yml` (setting `IMAGE=ghcr.io/ec061/yuyuko-discord`, `IMAGE_TAG=latest`, and configuring secrets in 1Panel's environment variables UI). Bind the API to `127.0.0.1:18085`.
 2. **Reverse proxy**: In **1Panel → Websites**, create an HTTPS reverse proxy pointing to `http://127.0.0.1:18085` with OpenResty WebSocket upgrade headers enabled for `/api/v1/ws` and `client_max_body_size 10m;`.
-3. **Optional staging stack**: Create a second Compose project named `wows-gamevox-bot-staging` (matching `${VPS_COMPOSE_DIR}-staging` in `build-and-deploy.yml`) using `IMAGE_TAG=dev`, `DISCORD_ENABLED=false`, `WORKERS_ENABLED=false`, host port `127.0.0.1:18086`, and mounting production's `./data` directory to `/data`. Create a separate HTTPS site proxying to `http://127.0.0.1:18086`.
-4. **CI deploy**: Point `VPS_COMPOSE_DIR` to the production Compose directory managed by 1Panel. Pushes to `main` update production; pushes to `dev` update `wows-gamevox-bot-staging` and verify `http://127.0.0.1:18086/healthz`.
+3. **Optional staging stack**: Create a second Compose project named `wows-gamevox-bot-staging` (matching `STAGING_DIR` in `/usr/local/sbin/wows-deploy`) using `IMAGE_TAG=dev`, `DISCORD_ENABLED=false`, `WORKERS_ENABLED=false`, host port `127.0.0.1:18086`, and mounting production's `./data` directory to `/data`. Create a separate HTTPS site proxying to `http://127.0.0.1:18086`.
+4. **CI deploy**: Provision the restricted `wowsdeploy` user and `/usr/local/sbin/wows-deploy` script per [deploy/server/README.md](../deploy/server/README.md), pointing `PROD_DIR` and `STAGING_DIR` at the 1Panel Compose directories. Pushes to `main` trigger `wows-deploy prod`; pushes to `dev` trigger `wows-deploy staging` and verify `http://127.0.0.1:18086/healthz`.
