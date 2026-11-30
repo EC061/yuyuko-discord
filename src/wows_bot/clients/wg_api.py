@@ -266,7 +266,8 @@ class WGApiClient:
                 err = payload.get("error") or {}
                 code = err.get("code")
                 msg = str(err.get("message") or "unknown")
-                if code == 407 and attempt + 1 < max_retries:
+                # 407 = rate limit; 504 SOURCE_NOT_AVAILABLE = WG backend briefly unreachable.
+                if code in (407, 504) and attempt + 1 < max_retries:
                     await asyncio.sleep(1.0 * (2**attempt))
                     continue
                 raise WGApiError(f"WG API error ({code}) on {realm}:{path}: {msg}")

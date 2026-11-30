@@ -274,3 +274,22 @@ def test_me_subcommand_normalization_and_subscription_status(repo: Repository) -
     )
     assert repo.get_enabled_subscription_channels("na", 1001, guild_id="g1") == ["c1"]
     assert repo.get_enabled_subscription_channels("na", 1001, guild_id="g2") == []
+
+
+@pytest.mark.asyncio
+async def test_wg_api_retries_source_not_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wows_bot.clients import wg_api as wg_mod
+
+    async def _no_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(wg_mod.asyncio, "sleep", _no_sleep)
+    client = wg_mod.WGApiClient("k", rate_per_sec=500.0)
+    url = f"{wg_mod.WG_API_BASES['na']}/ships/stats/"
+    busy = {"status": "error", "error": {"code": 504, "message": "SOURCE_NOT_AVAILABLE"}}
+    with respx.mock:
+        route = respx.get(url__startswith=url).mock(
+            side_effect=[httpx.Response(200, json=busy), httpx.Response(200, json={"status": "ok", "data": {}})]
+        )
+        payload = await client._request_raw("na", "/ships/stats/", {})
+    assert payload["status"] == "ok" and route.call_count == 2
