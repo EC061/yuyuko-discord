@@ -90,7 +90,7 @@ jobs:
       - name: Build Tauri NSIS installer (unsigned side-by-side Dev verification)
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop
         env:
-          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+          WOWS_DEFAULT_SERVER_URL: ${{ github.ref == 'refs/heads/dev' && 'https://wows-dev.edwardcheng.net' || vars.WOWS_DEFAULT_SERVER_URL }}
           WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         run: npx tauri build --bundles nsis
 
@@ -274,7 +274,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          WOWS_DEFAULT_SERVER_URL: ${{ vars.WOWS_DEFAULT_SERVER_URL }}
+          WOWS_DEFAULT_SERVER_URL: ${{ github.ref == 'refs/heads/dev' && 'https://wows-dev.edwardcheng.net' || vars.WOWS_DEFAULT_SERVER_URL }}
           WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         with:
           projectPath: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop

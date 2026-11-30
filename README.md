@@ -52,5 +52,11 @@ Built with:
 4. Start the Compose stack.
 
 ### Automated CI/CD
-- **Backend (`build-and-deploy.yml`)**: Runs `ruff` + `pytest`, builds native `linux/amd64` + `linux/arm64` GHCR images, and deploys via SSH to 1Panel.
+- **Backend (`build-and-deploy.yml`)**: Runs `ruff` + `pytest`, builds native `linux/amd64` + `linux/arm64` GHCR images, and deploys via SSH to 1Panel (`main` → production `:latest`, `dev` → staging `:dev`).
 - **Windows Client (`build-windows-client.yml`)**: Automatically increments the release version (`patch`/`minor`/`major`), syncs `package.json` / `tauri.conf.json` / `Cargo.toml`, runs `vitest` + `cargo test`, builds the Windows NSIS installer (with WebView2 bootstrapper), signs updater artifacts when `TAURI_SIGNING_PRIVATE_KEY` & `TAURI_UPDATER_PUBKEY` are configured, and publishes a GitHub Release with `latest.json` for in-app auto-updates.
+
+### Staging Server
+- **URL**: `https://wows-dev.edwardcheng.net` — auto-deployed on every push to `dev` via `build-and-deploy.yml`.
+- **Database**: Refreshed from a consistent SQLite online backup of production on each staging deploy (keeps existing staging data if production is stopped).
+- **Discord bot**: Disabled (`DISCORD_ENABLED=false`) so staging never competes with the production bot token; only the HTTP/WebSocket API runs.
+- **Dev desktop client**: `dev` Windows builds default to `https://wows-dev.edwardcheng.net`.

@@ -6,7 +6,7 @@
 services:
   wows-discord-bot:
     image: ghcr.io/ec061/yuyuko-discord:${IMAGE_TAG:-latest}
-    container_name: wows-discord-bot
+    container_name: ${CONTAINER_NAME:-wows-discord-bot}
     restart: unless-stopped
     init: true
     shm_size: "512m"

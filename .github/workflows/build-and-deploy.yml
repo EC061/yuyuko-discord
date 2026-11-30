@@ -1,8 +1,8 @@
-name: "main → Deploy server (Docker + VPS)"
+name: "main / dev → Deploy server (prod / staging)"
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "dev"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ env:
 jobs:
   prepare:
     name: Prepare Build Metadata
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -244,6 +244,8 @@ jobs:
           TAG_ARGS=(-t "${IMAGE_REF}:sha-${GITHUB_SHA}" -t "${IMAGE_REF}:sha-${SHORT_SHA}")
           if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             TAG_ARGS+=(-t "${IMAGE_REF}:latest")
+          elif [[ "${GITHUB_REF}" == "refs/heads/dev" ]]; then
+            TAG_ARGS+=(-t "${IMAGE_REF}:dev")
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
             TAG_ARGS+=(-t "${IMAGE_REF}:${TAG_NAME}")
@@ -319,5 +321,136 @@ jobs:
             docker compose pull
             docker compose up -d --remove-orphans
             docker compose ps
+          fi
+          REMOTE
+
+  deploy-staging:
+    name: Deploy Staging to Oracle ARM VPS via SSH
+    needs: merge
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check SSH secrets configured
+        id: check
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_COMPOSE_DIR: ${{ secrets.VPS_COMPOSE_DIR }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_SSH_KEY" ] || [ -z "$VPS_COMPOSE_DIR" ] || [ -z "$VPS_KNOWN_HOSTS" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping staging SSH deploy: configure VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS, VPS_COMPOSE_DIR repo secrets."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy staging via native OpenSSH (1Panel Compose directory)
+        if: steps.check.outputs.ready == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || 22 }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_COMPOSE_DIR: ${{ secrets.VPS_COMPOSE_DIR }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+
+          ssh -i ~/.ssh/deploy_key \
+              -p "${VPS_PORT}" \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile=~/.ssh/known_hosts \
+              -o BatchMode=yes \
+              "${VPS_USER}@${VPS_HOST}" \
+              bash -s -- "${VPS_COMPOSE_DIR}" <<'REMOTE'
+          set -euo pipefail
+          COMPOSE_DIR="$1"
+          STAGING_DIR="${COMPOSE_DIR%/}-dev"
+
+          USE_SUDO=false
+          if sudo -n true 2>/dev/null; then
+            USE_SUDO=true
+          fi
+
+          run_priv() {
+            if [ "${USE_SUDO}" = "true" ]; then
+              sudo -n "$@"
+            else
+              "$@"
+            fi
+          }
+
+          # 1. Prepare staging directory
+          run_priv mkdir -p "${STAGING_DIR}/data"
+
+          # 2. Copy compose file and override hardcoded container_name
+          run_priv cp "${COMPOSE_DIR}/docker-compose.yml" "${STAGING_DIR}/docker-compose.yml"
+          run_priv sed -i -E 's/^([[:space:]]*container_name:[[:space:]]*).*/\1wows-discord-bot-dev/' "${STAGING_DIR}/docker-compose.yml"
+
+          # 3. Build staging .env from production .env without printing any values
+          run_priv bash -c '
+            set -euo pipefail
+            COMPOSE_DIR="$1"
+            STAGING_DIR="$2"
+            test -f "${COMPOSE_DIR}/.env"
+            TMP_ENV="${STAGING_DIR}/.env.tmp"
+            umask 077
+            rc=0
+            grep -vE "^[[:space:]]*(IMAGE_TAG|API_HOST_PORT|API_PUBLIC_URL|DISCORD_ENABLED|DISCORD_OAUTH_REDIRECT_URI|CONTAINER_NAME|LOG_LEVEL)=" "${COMPOSE_DIR}/.env" > "${TMP_ENV}" || rc=$?
+            if [ "$rc" -gt 1 ]; then
+              exit "$rc"
+            fi
+            printf "\n" >> "${TMP_ENV}"
+            printf "%s\n" \
+              "IMAGE_TAG=dev" \
+              "API_HOST_PORT=18086" \
+              "API_PUBLIC_URL=https://wows-dev.edwardcheng.net" \
+              "DISCORD_ENABLED=false" \
+              "DISCORD_OAUTH_REDIRECT_URI=https://wows-dev.edwardcheng.net/api/v1/auth/discord/callback" \
+              "CONTAINER_NAME=wows-discord-bot-dev" \
+              "LOG_LEVEL=DEBUG" >> "${TMP_ENV}"
+            chmod 600 "${TMP_ENV}"
+            mv "${TMP_ENV}" "${STAGING_DIR}/.env"
+          ' _ "${COMPOSE_DIR}" "${STAGING_DIR}"
+
+          # 4. Seed staging DB from a consistent online SQLite backup of production
+          if [ "$(run_priv docker inspect -f '{{.State.Running}}' wows-discord-bot 2>/dev/null || true)" = "true" ]; then
+            run_priv rm -f "${COMPOSE_DIR}/data/.staging-seed.db"
+            run_priv docker exec wows-discord-bot python -c "import sqlite3; s=sqlite3.connect('/data/wows_bot.db'); d=sqlite3.connect('/data/.staging-seed.db'); s.backup(d); d.close(); s.close()"
+            run_priv bash -c 'cd "$1" && docker compose stop || true' _ "${STAGING_DIR}"
+            run_priv bash -c 'rm -f "$1/data/wows_bot.db"*' _ "${STAGING_DIR}"
+            run_priv mv "${COMPOSE_DIR}/data/.staging-seed.db" "${STAGING_DIR}/data/wows_bot.db"
+          else
+            echo "Production container wows-discord-bot is not running; skipping DB seed and keeping existing staging data."
+          fi
+          run_priv chown -R 10001:10001 "${STAGING_DIR}/data"
+
+          # 5. Pull :dev image and start staging container
+          run_priv bash -c 'cd "$1" && docker compose pull && docker compose up -d --remove-orphans && docker compose ps' _ "${STAGING_DIR}"
+
+          # 6. Wait for staging health check (up to 90s)
+          HEALTHY=false
+          DEADLINE=$((SECONDS + 90))
+          while [ "${SECONDS}" -lt "${DEADLINE}" ]; do
+            if HEALTH_RESP=$(curl -fsS --max-time 3 http://127.0.0.1:18086/healthz 2>/dev/null); then
+              echo "Staging health check passed: ${HEALTH_RESP}"
+              HEALTHY=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "${HEALTHY}" != "true" ]; then
+            echo "Staging health check failed after 90s; dumping last 80 log lines:" >&2
+            run_priv bash -c 'cd "$1" && docker compose logs --tail 80' _ "${STAGING_DIR}" >&2 || true
+            exit 1
           fi
           REMOTE
