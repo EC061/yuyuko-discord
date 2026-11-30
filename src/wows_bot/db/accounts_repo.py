@@ -672,6 +672,10 @@ class AccountsRepository:
                 """,
                 [now, app_account_id],
             )
+            tx.execute(
+                "UPDATE app_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ?",
+                [now, app_account_id],
+            )
             self._write_audit_tx(tx, app_account_id, "unlink_discord", {"former_discord_user_id": old_did}, now)
             updated = tx.query("SELECT * FROM app_accounts WHERE id = ?", [app_account_id])
             return _row_to_account(updated[0])

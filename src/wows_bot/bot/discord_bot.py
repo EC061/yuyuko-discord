@@ -158,11 +158,19 @@ class WoWSDiscordBot(discord.Client):
             return self.settings.default_auto_post_channel_id
         return None
 
+    def _is_banned_discord_user(self, user_id: str) -> bool:
+        if self.accounts_repo is None:
+            return False
+        account = self.accounts_repo.get_account_by_discord_id(user_id)
+        return account is not None and not account.is_active
+
     def _should_accept_channel(self, message: discord.Message, first_token: str) -> bool:
-        """Enforce bound-channel restriction when enabled, while allowing admins to rebind."""
-        guild_id = str(message.guild.id) if message.guild else None
-        if not guild_id:
-            return True
+        """Enforce guild-only, default-guild, and bound-channel restrictions."""
+        if message.guild is None:
+            return False
+        guild_id = str(message.guild.id)
+        if self.settings.default_guild_id and guild_id != str(self.settings.default_guild_id):
+            return False
         if not self.settings.restrict_to_bound_channel:
             return True
         bound_channel_id = self._get_bound_channel_id(guild_id)
@@ -213,6 +221,13 @@ class WoWSDiscordBot(discord.Client):
             return
         if self.user is not None and message.author.id == self.user.id:
             return
+        if message.guild is None:
+            return
+        if (
+            self.settings.default_guild_id
+            and str(message.guild.id) != str(self.settings.default_guild_id)
+        ):
+            return
         content = (message.content or "").strip()
         if not content:
             return
@@ -230,8 +245,10 @@ class WoWSDiscordBot(discord.Client):
         if not self._should_accept_channel(message, first_token):
             return
 
-        guild_id = str(message.guild.id) if message.guild else None
+        guild_id = str(message.guild.id)
         user_id = str(message.author.id)
+        if self._is_banned_discord_user(user_id):
+            return
         lang = self.repo.resolve_language(
             user_id=user_id,
             guild_id=guild_id,

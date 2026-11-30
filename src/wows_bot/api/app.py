@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from loguru import logger
 
 from wows_bot.config import Settings
@@ -102,6 +104,89 @@ def get_admin_account(
     return account
 
 
+DEFAULT_MAX_BODY_BYTES = 64 * 1024
+REPLAY_RESULTS_MAX_BODY_BYTES = 4 * 1024 * 1024
+_REPLAY_RESULTS_PATH_RE = re.compile(r"^/api/v1/radar/matches/[^/]+/replay-results/?$")
+
+
+class _RequestBodyTooLarge(HTTPException):
+    """Internal signal raised when a streamed HTTP request body exceeds its byte cap."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=413, detail="request_body_too_large")
+
+
+class RequestBodyLimitMiddleware:
+    """Pure ASGI middleware enforcing global 64 KiB body cap (4 MiB for replay-results)."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        default_max_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        replay_results_max_bytes: int = REPLAY_RESULTS_MAX_BODY_BYTES,
+    ) -> None:
+        self.app = app
+        self.default_max_bytes = default_max_bytes
+        self.replay_results_max_bytes = replay_results_max_bytes
+
+    def _limit_for_scope(self, scope: dict[str, Any]) -> int:
+        method = str(scope.get("method", "")).upper()
+        path = str(scope.get("path", ""))
+        if method == "POST" and _REPLAY_RESULTS_PATH_RE.match(path):
+            return self.replay_results_max_bytes
+        return self.default_max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = self._limit_for_scope(scope)
+        for name, value in scope.get("headers", ()):
+            if name.lower() == b"content-length":
+                try:
+                    content_length = int(value.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    response = JSONResponse({"detail": "invalid_content_length"}, status_code=400)
+                    await response(scope, receive, send)
+                    return
+                if content_length < 0:
+                    response = JSONResponse({"detail": "invalid_content_length"}, status_code=400)
+                    await response(scope, receive, send)
+                    return
+                if content_length > limit:
+                    response = JSONResponse({"detail": "request_body_too_large"}, status_code=413)
+                    await response(scope, receive, send)
+                    return
+
+        received = 0
+        response_started = False
+
+        async def wrapped_receive() -> dict[str, Any]:
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                received += len(chunk)
+                if received > limit:
+                    raise _RequestBodyTooLarge()
+            return message
+
+        async def wrapped_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, wrapped_receive, wrapped_send)
+        except _RequestBodyTooLarge:
+            if not response_started:
+                response = JSONResponse({"detail": "request_body_too_large"}, status_code=413)
+                await response(scope, receive, send)
+
+
 def create_api_app(container: ApiContainer) -> FastAPI:
     app = FastAPI(
         title="水表警察 / WoWS Stats Police API",
@@ -111,6 +196,7 @@ def create_api_app(container: ApiContainer) -> FastAPI:
     )
     app.state.container = container
 
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=container.settings.cors_origin_list,

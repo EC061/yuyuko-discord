@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -464,9 +465,21 @@ class DatabaseManager:
                 src.backup(dst)
             finally:
                 dst.close()
+            os.chmod(backup_path, 0o600)
             logger.info("Created WAL-consistent SQLite backup at {}", backup_path)
+            self._prune_old_backups(keep=5)
         finally:
             src.close()
+
+    def _prune_old_backups(self, *, keep: int = 5) -> None:
+        pattern = f"{self.db_path.stem}.db.v*.bak"
+        backups = [p for p in self.db_path.parent.glob(pattern) if p.is_file()]
+        backups.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        for old_backup in backups[keep:]:
+            try:
+                old_backup.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove old SQLite backup {}: {}", old_backup, exc)
 
     def _run_migrations(self) -> None:
         rows = self.db.query("PRAGMA user_version")

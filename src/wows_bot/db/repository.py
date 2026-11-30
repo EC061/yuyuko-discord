@@ -174,6 +174,27 @@ class Repository:
                 "DELETE FROM match_groups WHERE status IN ('posted', 'finalized') AND created_at < ?",
                 [match_cutoff],
             )
+            tx.execute(
+                """
+                DELETE FROM tracked_accounts
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM user_bindings ub
+                    WHERE ub.realm = tracked_accounts.realm
+                      AND ub.account_id = tracked_accounts.account_id
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM tracked_subscriptions ts
+                    WHERE ts.realm = tracked_accounts.realm
+                      AND ts.account_id = tracked_accounts.account_id
+                      AND ts.enabled = 1
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM app_follows af
+                    WHERE af.realm = tracked_accounts.realm
+                      AND af.account_id = tracked_accounts.account_id
+                )
+                """
+            )
 
     # ------------------------------------------------------------------
     # Guild settings & language resolution
