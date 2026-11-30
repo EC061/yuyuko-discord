@@ -6,6 +6,8 @@ import {
   formatCompactNumber,
   formatCompactBattles,
   formatTier,
+  prColor,
+  showsPrediction,
   sortTeamPlayers,
 } from "./radarMath";
 import type { RadarPlayer } from "../types";
@@ -135,5 +137,25 @@ describe("formatCompactNumber", () => {
     expect(formatCompactNumber(1_408_000)).toBe("1.41M");
     expect(formatCompactNumber(2_256_000)).toBe("2.26M");
     expect(formatCompactNumber(12_300_000)).toBe("12.3M");
+  });
+});
+
+describe("prColor / showsPrediction", () => {
+  it("uses the WoWS Numbers PR scale", () => {
+    expect(prColor(null)).toBe("#64748b");
+    expect(prColor(0)).toBe("#64748b");
+    expect(prColor(500)).toBe("#dc2626");
+    expect(prColor(1100)).toBe("#d48b00");
+    expect(prColor(1740)).toBe("#2b7a0b");
+    expect(prColor(2000)).toBe("#00a699");
+    expect(prColor(3000)).toBe("#8b0dc5");
+  });
+
+  it("never shows a prediction for hidden or unresolved players", () => {
+    expect(showsPrediction({ hidden_profile: false, post_status: "exact", predicted_rating: 6 })).toBe(true);
+    expect(showsPrediction({ hidden_profile: true, post_status: "hidden", predicted_rating: 6 })).toBe(false);
+    expect(showsPrediction({ hidden_profile: false, post_status: "hidden", predicted_rating: 6 })).toBe(false);
+    expect(showsPrediction({ hidden_profile: false, post_status: "unresolved", predicted_rating: 6 })).toBe(false);
+    expect(showsPrediction({ hidden_profile: false, post_status: "pending", predicted_rating: null })).toBe(false);
   });
 });

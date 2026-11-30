@@ -33,6 +33,7 @@ import {
   formatCompactBattles,
   formatCompactNumber,
   formatTier,
+  prColor,
   shipDisplayName,
   sortTeamPlayers,
   winRateColor,
@@ -379,67 +380,71 @@ export const LiveRadarView: React.FC<Props> = ({
 
           const dash = <span className="text-[var(--text-muted)]">–</span>;
 
-          const acctCell = (
-            <div
-              className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
-              style={{ width: `${m.acctW}px`, fontSize: `${m.statFs}px` }}
-              title={
-                p.hidden_profile
-                  ? undefined
-                  : `${zh ? "总场次" : "Battles"}: ${p.account_battles ?? "-"} · PR: ${p.account_pr ?? "-"}`
-              }
-            >
-              {p.hidden_profile ? (
-                dash
-              ) : (
-                <>
-                  <div className="font-bold" style={{ color: winRateColor(p.account_wr) }}>
-                    {p.account_wr !== null ? `${p.account_wr.toFixed(2)}%` : "-"}
-                  </div>
-                  <div className="text-[var(--text-muted)] whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
-                    {formatCompactBattles(p.account_battles)} · {p.account_pr ?? "-"}
-                  </div>
-                </>
-              )}
-            </div>
+          const statCell = (
+            key: "acct" | "ship",
+            wr: number | null,
+            battles: number | null,
+            pr: number | null,
+            title: string | undefined
+          ) => {
+            const noData = key === "ship" && !p.hidden_profile && !battles;
+            return (
+              <div
+                key={key}
+                className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
+                style={{ width: `${key === "acct" ? m.acctW : m.shipW}px`, fontSize: `${m.statFs}px` }}
+                title={title}
+              >
+                {p.hidden_profile ? (
+                  dash
+                ) : noData ? (
+                  <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                    {zh ? "首次" : "New"}
+                  </span>
+                ) : (
+                  <>
+                    <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                      {wr !== null ? `${wr.toFixed(key === "acct" ? 2 : 1)}%` : "-"}
+                    </div>
+                    <div className="whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
+                      <span className="text-[var(--text-muted)]">{formatCompactBattles(battles)}</span>
+                      <span className="text-[var(--text-muted)] opacity-60"> · </span>
+                      <span className="font-semibold" style={{ color: prColor(pr) }}>
+                        {pr ? pr : "-"}
+                      </span>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          };
+
+          const acctCell = statCell(
+            "acct",
+            p.account_wr,
+            p.account_battles,
+            p.account_pr,
+            p.hidden_profile ? undefined : `${zh ? "账号" : "Account"} · ${zh ? "场次" : "Battles"} ${p.account_battles ?? "-"} · PR ${p.account_pr ?? "-"}`
+          );
+          const shipCell = statCell(
+            "ship",
+            p.ship_wr,
+            p.ship_battles,
+            p.ship_pr,
+            p.hidden_profile ? undefined : `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"}`
           );
 
-          const weightedCell = (
+          const dmgCell = (
             <div
               className="text-center font-bold shrink-0 tnum whitespace-nowrap"
-              style={{ width: `${m.wwW}px`, fontSize: `${m.wwFs}px` }}
-            >
-              {p.hidden_profile || p.weighted_wr === null ? (
-                dash
-              ) : (
-                <span style={{ color: winRateColor(p.weighted_wr) }}>{p.weighted_wr.toFixed(1)}%</span>
-              )}
-            </div>
-          );
-
-          const shipCell = (
-            <div
-              className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
-              style={{ width: `${m.shipW}px`, fontSize: `${m.statFs}px` }}
+              style={{ width: `${m.dmgW}px`, fontSize: `${m.statFs}px` }}
               title={
-                p.hidden_profile
+                p.hidden_profile || !p.ship_battles
                   ? undefined
-                  : `${zh ? "单船场次" : "Ship Battles"}: ${p.ship_battles ?? "-"} · ${zh ? "场均" : "Avg DMG"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
+                  : `${zh ? "单船场均伤害" : "Ship avg damage"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
               }
             >
-              {p.hidden_profile ? (
-                dash
-              ) : (
-                <>
-                  <div className="font-bold" style={{ color: winRateColor(p.ship_wr) }}>
-                    {p.ship_wr !== null ? `${p.ship_wr.toFixed(1)}%` : "-"}
-                  </div>
-                  <div className="text-[var(--text-muted)] whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
-                    {formatCompactBattles(p.ship_battles)} ·{" "}
-                    {formatCompactNumber(p.ship_avg_damage)}
-                  </div>
-                </>
-              )}
+              {p.hidden_profile || !p.ship_battles ? dash : formatCompactNumber(p.ship_avg_damage)}
             </div>
           );
 
@@ -456,8 +461,8 @@ export const LiveRadarView: React.FC<Props> = ({
               {mirrored ? (
                 <>
                   {ratingCell}
+                  {dmgCell}
                   {shipCell}
-                  {weightedCell}
                   {acctCell}
                   {playerBlock}
                 </>
@@ -465,8 +470,8 @@ export const LiveRadarView: React.FC<Props> = ({
                 <>
                   {playerBlock}
                   {acctCell}
-                  {weightedCell}
                   {shipCell}
+                  {dmgCell}
                   {ratingCell}
                 </>
               )}
@@ -482,14 +487,14 @@ export const LiveRadarView: React.FC<Props> = ({
     const title =
       side === "friendly" ? (zh ? "友方玩家 / 战舰" : "Ally Player / Ship") : zh ? "敌方玩家 / 战舰" : "Enemy Player / Ship";
     const cells = [
-      <div key="acct" style={{ width: `${m.acctW}px` }} className="text-center shrink-0 whitespace-nowrap">
+      <div key="acct" style={{ width: `${m.acctW}px` }} className="text-center shrink-0 whitespace-nowrap" title={zh ? "胜率 / 场次 · PR" : "WR / battles · PR"}>
         {zh ? "账号" : "Acct"}
       </div>,
-      <div key="ww" style={{ width: `${m.wwW}px` }} className="text-center shrink-0 whitespace-nowrap">
-        {zh ? "加权" : "W.WR"}
-      </div>,
-      <div key="ship" style={{ width: `${m.shipW}px` }} className="text-center shrink-0 whitespace-nowrap">
+      <div key="ship" style={{ width: `${m.shipW}px` }} className="text-center shrink-0 whitespace-nowrap" title={zh ? "胜率 / 场次 · PR" : "WR / battles · PR"}>
         {zh ? "单船" : "Ship"}
+      </div>,
+      <div key="dmg" style={{ width: `${m.dmgW}px` }} className="text-center shrink-0 whitespace-nowrap">
+        {zh ? "场均" : "Avg DMG"}
       </div>,
       <div key="pred" style={{ width: `${m.badgeW}px` }} className="text-center shrink-0 whitespace-nowrap text-[var(--text-primary)]">
         {zh ? "成分" : "Pred"}

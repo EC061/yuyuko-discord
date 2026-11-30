@@ -2,7 +2,7 @@ import React from "react";
 import { Ban, Clock, TrendingDown, TrendingUp, Sparkles } from "lucide-react";
 import { composeComment } from "../lib/postgameComments";
 import { TAG_META, tagsFor, type PlayerTag } from "../lib/postgameTags";
-import { formatCompactNumber, formatTier, shipDisplayName } from "../lib/radarMath";
+import { formatCompactNumber, formatTier, shipDisplayName, showsPrediction } from "../lib/radarMath";
 import type { Lang, RadarPlayer } from "../types";
 
 const HERO_TAGS = new Set(["mvp", "svp"]);
@@ -112,7 +112,7 @@ function SpotlightCard({
               </div>
             )}
             <div className="mt-1 text-[10.5px] tnum text-[var(--text-muted)] whitespace-nowrap">
-              {zh ? "预测" : "pred"} {p.predicted_rating?.toFixed(1) ?? "—"}
+              {zh ? "预测" : "pred"} {showsPrediction(p) ? (p.predicted_rating?.toFixed(1) ?? "—") : "—"}
               {delta !== null && delta !== undefined && (
                 <span
                   className="ml-1 inline-flex items-center gap-0.5 font-bold"
