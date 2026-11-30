@@ -40,7 +40,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -57,7 +57,7 @@ jobs:
           $tconf | ConvertTo-Json -Depth 10 | Set-Content $tauriConfPath -Encoding UTF8
 
       - name: Set up Windows Dev Drive (ReFS)
-        uses: samypr100/setup-dev-drive@v4
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4
         with:
           drive-size: 12GB
           drive-path: ${{ runner.temp }}\dev_drive.vhdx
@@ -67,17 +67,17 @@ jobs:
           env-mapping: |
             CARGO_HOME,{{ DEV_DRIVE }}\.cargo
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: "desktop/package-lock.json"
 
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
           shared-key: windows-tauri
@@ -95,7 +95,7 @@ jobs:
         run: npx tauri build --bundles nsis
 
       - name: Upload Unsigned NSIS Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wows-stats-police-dev-manual-${{ github.run_number }}
           path: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri/target/release/bundle/nsis/*.exe
@@ -111,7 +111,7 @@ jobs:
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -147,7 +147,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -238,7 +238,7 @@ jobs:
           Set-Content $cargoPath $cargoUpdated -Encoding UTF8
 
       - name: Set up Windows Dev Drive (ReFS)
-        uses: samypr100/setup-dev-drive@v4
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4
         with:
           drive-size: 12GB
           drive-path: ${{ runner.temp }}\dev_drive.vhdx
@@ -248,17 +248,17 @@ jobs:
           env-mapping: |
             CARGO_HOME,{{ DEV_DRIVE }}\.cargo
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: "desktop/package-lock.json"
 
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
           shared-key: windows-tauri
@@ -269,7 +269,7 @@ jobs:
         run: npm ci
 
       - name: Build & Publish Side-by-Side Dev Pre-Release
-        uses: tauri-apps/tauri-action@v1
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -310,7 +310,7 @@ jobs:
           }
 
       - name: Upload Dev NSIS Installer Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wows-stats-police-dev-${{ steps.ver.outputs.version }}
           path: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri/target/release/bundle/nsis/*.exe
@@ -320,10 +320,11 @@ jobs:
     name: Windows x64 Signed Release & Auto-Updater
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release != false)
     runs-on: windows-latest
+    environment: production
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -422,7 +423,7 @@ jobs:
           Set-Content $cargoPath $cargoUpdated -Encoding UTF8
 
       - name: Set up Windows Dev Drive (ReFS)
-        uses: samypr100/setup-dev-drive@v4
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4
         with:
           drive-size: 12GB
           drive-path: ${{ runner.temp }}\dev_drive.vhdx
@@ -432,17 +433,17 @@ jobs:
           env-mapping: |
             CARGO_HOME,{{ DEV_DRIVE }}\.cargo
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: "desktop/package-lock.json"
 
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri -> target"
           shared-key: windows-tauri
@@ -467,7 +468,7 @@ jobs:
         run: cargo test --release --features tauri/custom-protocol
 
       - name: Build & Publish Signed Windows Release with Auto-Updater Manifest
-        uses: tauri-apps/tauri-action@v1
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -483,7 +484,7 @@ jobs:
           args: --bundles nsis
 
       - name: Upload NSIS Installer Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wows-stats-police-windows-${{ steps.ver.outputs.version }}
           path: ${{ env.DEV_DRIVE_WORKSPACE }}/desktop/src-tauri/target/release/bundle/nsis/*.exe
