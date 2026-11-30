@@ -156,25 +156,15 @@ jobs:
         id: ver
         shell: pwsh
         env:
-          # Two-step dev signing key rollover controlled by vars.DEV_SIGNING_STAGE:
-          #   - transition: still signed with the release key but trusting the dev key
-          #     (embedding TAURI_DEV_UPDATER_PUBKEY), so installed dev apps can update once;
-          #   - done: signed with the dev key (TAURI_DEV_SIGNING_PRIVATE_KEY).
-          # After 'done' is proven, a follow-up will remove the release-key reference from dev jobs entirely.
-          DEV_SIGNING_STAGE: ${{ vars.DEV_SIGNING_STAGE }}
-          UPDATER_PUBKEY: ${{ ((vars.DEV_SIGNING_STAGE == 'transition' || vars.DEV_SIGNING_STAGE == 'done') && vars.TAURI_DEV_UPDATER_PUBKEY) || (vars.DEV_SIGNING_STAGE != 'transition' && vars.DEV_SIGNING_STAGE != 'done' && (vars.TAURI_UPDATER_PUBKEY || secrets.TAURI_UPDATER_PUBKEY)) || '' }}
-          SIGNING_PRIVATE_KEY: ${{ (vars.DEV_SIGNING_STAGE == 'done' && secrets.TAURI_DEV_SIGNING_PRIVATE_KEY) || (vars.DEV_SIGNING_STAGE != 'done' && secrets.TAURI_SIGNING_PRIVATE_KEY) || '' }}
+          UPDATER_PUBKEY: ${{ vars.TAURI_DEV_UPDATER_PUBKEY }}
+          SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_DEV_SIGNING_PRIVATE_KEY }}
         run: |
-          $stage = if ([string]::IsNullOrWhiteSpace($env:DEV_SIGNING_STAGE)) { "legacy" } else { $env:DEV_SIGNING_STAGE }
-          Write-Host "Dev signing rollover stage: $stage"
           if ([string]::IsNullOrWhiteSpace($env:SIGNING_PRIVATE_KEY)) {
-            $expectedKey = if ($env:DEV_SIGNING_STAGE -eq "done") { "TAURI_DEV_SIGNING_PRIVATE_KEY" } else { "TAURI_SIGNING_PRIVATE_KEY" }
-            Write-Error "$expectedKey secret is required (DEV_SIGNING_STAGE=$stage)."
+            Write-Error "TAURI_DEV_SIGNING_PRIVATE_KEY secret is required for signed dev builds."
             exit 1
           }
           if ([string]::IsNullOrWhiteSpace($env:UPDATER_PUBKEY)) {
-            $expectedPub = if ($env:DEV_SIGNING_STAGE -eq "transition" -or $env:DEV_SIGNING_STAGE -eq "done") { "TAURI_DEV_UPDATER_PUBKEY" } else { "TAURI_UPDATER_PUBKEY" }
-            Write-Error "$expectedPub variable/secret is required (DEV_SIGNING_STAGE=$stage)."
+            Write-Error "TAURI_DEV_UPDATER_PUBKEY variable is required for signed dev builds."
             exit 1
           }
 
@@ -282,12 +272,8 @@ jobs:
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Controlled by vars.DEV_SIGNING_STAGE:
-          #   - transition: still signed with the release key (so installed dev apps can update once);
-          #   - done: signed with the dev key.
-          # After 'done' is proven, a follow-up will remove the release-key reference from dev jobs entirely.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ (vars.DEV_SIGNING_STAGE == 'done' && secrets.TAURI_DEV_SIGNING_PRIVATE_KEY) || (vars.DEV_SIGNING_STAGE != 'done' && secrets.TAURI_SIGNING_PRIVATE_KEY) || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (vars.DEV_SIGNING_STAGE == 'done' && secrets.TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD) || (vars.DEV_SIGNING_STAGE != 'done' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD) || '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_DEV_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD }}
           WOWS_DEFAULT_SERVER_URL: ${{ github.ref == 'refs/heads/dev' && 'https://wows-dev.edwardcheng.net' || vars.WOWS_DEFAULT_SERVER_URL }}
           WOWS_KEYRING_SERVICE: com.ec061.wowsstatspolice.dev
         with:
