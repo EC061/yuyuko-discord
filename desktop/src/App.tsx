@@ -280,7 +280,15 @@ export const App: React.FC = () => {
         setActiveMatch((cur) => (cur && cur.id === matchId ? updated : cur));
         pushLog(zhNow ? "✅ 已从录像载入全部玩家的精确战后数据。" : "✅ Exact post-game stats for all players loaded from replay.");
       } else {
-        pushLog(`⚠️ ${zhNow ? "录像结算未采用" : "Replay results not used"}: ${String((res.body as any)?.detail || `HTTP ${res.status}`)}`);
+        const detail = String((res.body as any)?.detail || `HTTP ${res.status}`);
+        // A bare "Not Found" (not match_not_found) means the server predates the replay endpoint.
+        const reason =
+          res.status === 404 && detail === "Not Found"
+            ? zhNow
+              ? "服务器尚未部署录像结算接口"
+              : "server does not support replay results yet"
+            : detail;
+        pushLog(`⚠️ ${zhNow ? "录像结算未采用" : "Replay results not used"}: ${reason}`);
       }
     },
     [pushLog]
