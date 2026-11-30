@@ -227,8 +227,37 @@ export async function getAppVersion(): Promise<string> {
 export interface AvailableUpdateInfo {
   version: string;
   body: string;
-  install: (onProgress?: (downloaded: number, total: number | null) => void) => Promise<void>;
+  /**
+   * Downloads the update (reporting progress), then hands off to the installer.
+   * `onInstalling` fires once the download is verified, right before the app exits for the silent install.
+   */
+  install: (
+    onProgress?: (downloaded: number, total: number | null) => void,
+    onInstalling?: () => void
+  ) => Promise<void>;
 }
+
+/**
+ * Reveals the main window. It is created hidden (see tauri.conf.json) so it never flashes at the default
+ * position or with an unpainted webview; the window-state plugin restores the saved geometry first.
+ */
+export async function revealMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  const win = getCurrentWindow();
+  if (await win.isVisible()) return;
+  await win.show();
+  await win.setFocus();
+}
+
+/** Flushes the current window geometry to disk so the relaunched app reopens exactly where it was. */
+async function persistWindowGeometry(): Promise<void> {
+  const { saveWindowState, StateFlags } = await import("@tauri-apps/plugin-window-state");
+  await saveWindowState(StateFlags.SIZE | StateFlags.POSITION | StateFlags.MAXIMIZED);
+}
+
+/** Lets React paint the "installing" state before the process exits for the silent install. */
+const nextPaint = () => new Promise<void>((resolve) => window.setTimeout(resolve, 450));
 
 export async function checkForAppUpdate(): Promise<AvailableUpdateInfo | null> {
   if (!isTauriRuntime()) return null;
@@ -238,17 +267,28 @@ export async function checkForAppUpdate(): Promise<AvailableUpdateInfo | null> {
   return {
     version: update.version,
     body: update.body || "",
-    install: async (onProgress) => {
+    install: async (onProgress, onInstalling) => {
       let downloaded = 0;
       let total: number | null = null;
-      await update.downloadAndInstall((event) => {
+      await update.download((event) => {
         if (event.event === "Started") {
           total = event.data.contentLength ?? null;
+          onProgress?.(0, total);
         } else if (event.event === "Progress") {
           downloaded += event.data.chunkLength;
           onProgress?.(downloaded, total);
         }
       });
+      onInstalling?.();
+      try {
+        await persistWindowGeometry();
+      } catch (e) {
+        console.warn("Failed to persist window geometry before update", e);
+      }
+      await nextPaint();
+      // Windows: the installer runs silently (`installMode: "quiet"`), this process exits, and the
+      // installer relaunches the app itself — so `install()` never returns there.
+      await update.install();
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
     },

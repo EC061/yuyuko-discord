@@ -10,8 +10,11 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-is-maximized",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
     "dialog:allow-open",
     "process:allow-restart",
-    "updater:default"
+    "updater:default",
+    "window-state:allow-save-window-state"
   ]
 }

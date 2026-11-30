@@ -3,9 +3,13 @@ import { checkForAppUpdate, getAppVersion, type AvailableUpdateInfo } from "./br
 
 export type UpdatePhase = "idle" | "checking" | "available" | "up_to_date" | "installing" | "error";
 
+/** Sub-stage while `phase === "installing"`: downloading the package, then handing off to the silent installer. */
+export type InstallStage = "downloading" | "restarting";
+
 export interface AppUpdaterState {
   currentVersion: string | null;
   phase: UpdatePhase;
+  installStage: InstallStage | null;
   update: AvailableUpdateInfo | null;
   downloaded: number;
   total: number | null;
@@ -36,6 +40,7 @@ export function formatBytes(n: number): string {
 export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 60 * 1000): AppUpdaterState {
   const [currentVersion, setCurrentVersion] = useState<string | null>(null);
   const [phase, setPhase] = useState<UpdatePhase>("idle");
+  const [installStage, setInstallStage] = useState<InstallStage | null>(null);
   const [update, setUpdate] = useState<AvailableUpdateInfo | null>(null);
   const [downloaded, setDownloaded] = useState(0);
   const [total, setTotal] = useState<number | null>(null);
@@ -115,17 +120,22 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
     if (!update || busyRef.current) return;
     busyRef.current = true;
     setPhase("installing");
+    setInstallStage("downloading");
     setError(null);
     failedInstallVersionRef.current = null;
     setDownloaded(0);
     setTotal(null);
     try {
-      await update.install((d, t) => {
-        setDownloaded(d);
-        setTotal(t);
-      });
-      // On success the process relaunches; nothing more to do here.
+      await update.install(
+        (d, t) => {
+          setDownloaded(d);
+          setTotal(t);
+        },
+        () => setInstallStage("restarting")
+      );
+      // On success the process exits and the installer relaunches it; nothing more to do here.
     } catch (e) {
+      setInstallStage(null);
       failedInstallVersionRef.current = update.version;
       setError(String(e));
       setPhase("error");
@@ -138,6 +148,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
   return {
     currentVersion,
     phase,
+    installStage,
     update,
     downloaded,
     total,
