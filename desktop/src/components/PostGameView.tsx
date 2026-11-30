@@ -1,6 +1,8 @@
 import React, { useMemo } from "react";
-import { Crown, RefreshCw, TrendingUp, TrendingDown, Ban, Info, Clock, Trophy, ArrowRight, ShieldCheck, Swords, Inbox, Users } from "lucide-react";
-import { formatTier, shipDisplayName } from "../lib/radarMath";
+import { RefreshCw, TrendingUp, TrendingDown, Ban, Info, Clock, Trophy, ArrowRight, ShieldCheck, Swords, Inbox } from "lucide-react";
+import { formatCompactNumber, formatTier, shipDisplayName, showsPrediction } from "../lib/radarMath";
+import { computeMatchTags, tagsFor } from "../lib/postgameTags";
+import { SquadSpotlight, TagPill } from "./PostGameSpotlight";
 import type { Lang, LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
 
 interface Props {
@@ -12,7 +14,7 @@ interface Props {
   polling: boolean;
 }
 
-function DeltaBadge({ p, zh, large }: { p: RadarPlayer; zh: boolean; large?: boolean }) {
+function DeltaBadge({ p, zh, large, compact }: { p: RadarPlayer; zh: boolean; large?: boolean; compact?: boolean }) {
   if (p.post_status !== "exact" || p.rating_delta === null) {
     return <span className="text-[11px] text-[var(--text-muted)]">—</span>;
   }
@@ -30,7 +32,9 @@ function DeltaBadge({ p, zh, large }: { p: RadarPlayer; zh: boolean; large?: boo
         {over ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
         Δ{sign}
         {d.toFixed(1)}
-        <span className="ml-0.5 text-[10px] font-semibold">{over ? (zh ? "超常" : "Over") : zh ? "失常" : "Under"}</span>
+        {!compact && (
+          <span className="ml-0.5 text-[10px] font-semibold">{over ? (zh ? "超常" : "Over") : zh ? "失常" : "Under"}</span>
+        )}
       </span>
     );
   }
@@ -96,6 +100,20 @@ function CoverageStrip({ c, zh }: { c: LiveMatch["coverage"]; zh: boolean }) {
   );
 }
 
+/** Compact battle start time for the history rail: "20:12", "昨天 20:12" / "Yday 20:12", or "11-28 20:12". */
+function formatMatchTime(startedAtSec: number, zh: boolean): string {
+  const d = new Date(startedAtSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const dayDiff = Math.round((startOfToday.getTime() - new Date(d).setHours(0, 0, 0, 0)) / 86_400_000);
+  if (dayDiff <= 0) return hm;
+  if (dayDiff === 1) return `${zh ? "昨天" : "Yday"} ${hm}`;
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return d.getFullYear() === startOfToday.getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}-${md}`;
+}
+
 export const PostGameView: React.FC<Props> = ({
   lang,
   match,
@@ -125,6 +143,18 @@ export const PostGameView: React.FC<Props> = ({
       return (b.actual_damage ?? -1) - (a.actual_damage ?? -1);
     });
   }, [match]);
+
+  const tagMap = useMemo(() => computeMatchTags(match?.players || [], match?.outcome || "unknown"), [match]);
+
+  /** You first, then up to two squadmates/guildmates (best resolved first). */
+  const spotlightPlayers = useMemo(() => {
+    const isSoloMode = ["pvp_solo", "rank_solo", "ranked", "rank", "ranked_solo"].includes(
+      (match?.match_group || "").toLowerCase()
+    );
+    const mates = squadPlayers.filter((p) => !p.is_self);
+    const preferred = isSoloMode ? mates : [...mates.filter((p) => p.is_guildmate), ...mates.filter((p) => !p.is_guildmate)];
+    return [...(selfPlayer ? [selfPlayer] : []), ...preferred.slice(0, 2)];
+  }, [squadPlayers, selfPlayer, match]);
 
   const sortPost = (rows: RadarPlayer[]) =>
     [...rows].sort((a, b) => {
@@ -180,7 +210,8 @@ export const PostGameView: React.FC<Props> = ({
             </thead>
             <tbody className="divide-y divide-[var(--border-color)]">
               {rows.map((p, idx) => {
-                const isMvp = p.highlight_tags.includes("mvp");
+                const rowTags = tagsFor(tagMap, p);
+                const isMvp = rowTags.some((t) => t.id === "mvp" || t.id === "svp");
                 const isClanmate = p.highlight_tags.includes("clanmate");
                 const rowStyle: React.CSSProperties = p.is_self
                   ? { boxShadow: "inset 3px 0 0 var(--accent)", background: "var(--accent-soft)" }
@@ -196,7 +227,6 @@ export const PostGameView: React.FC<Props> = ({
                   <tr key={`${p.team}-${p.nickname}-${idx}`} style={rowStyle} className="row-hover">
                     <td className="px-2.5 py-1.5 min-w-[140px]">
                       <div className="flex items-center gap-1 flex-wrap">
-                        {isMvp && <Crown className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warning)" }} />}
                         <span className="font-semibold">
                           {p.clan_tag && <span className="text-[var(--accent-text)]">[{p.clan_tag}] </span>}
                           {p.nickname}
@@ -235,20 +265,27 @@ export const PostGameView: React.FC<Props> = ({
                         </span>{" "}
                         {shipDisplayName(p, lang)}
                       </div>
+                      {rowTags.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {rowTags.slice(0, 3).map((t) => (
+                            <TagPill key={t.id} tag={t} zh={zh} size="sm" />
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td className="px-1.5 py-1.5 text-right tnum font-semibold whitespace-nowrap">
                       {p.actual_damage !== null ? p.actual_damage.toLocaleString() : "-"}
                     </td>
                     <td className="px-1.5 py-1.5 text-right tnum whitespace-nowrap">{p.actual_frags ?? "-"}</td>
                     <td className="px-1.5 py-1.5 text-right tnum text-[var(--text-secondary)] whitespace-nowrap">
-                      {p.actual_spotting !== null ? p.actual_spotting.toLocaleString() : "-"}
+                      {formatCompactNumber(p.actual_spotting)}
                     </td>
                     <td className="px-1.5 py-1.5 text-right tnum text-[var(--text-secondary)] whitespace-nowrap">
-                      {p.actual_potential !== null ? `${Math.round(p.actual_potential / 1000)}k` : "-"}
+                      {formatCompactNumber(p.actual_potential)}
                     </td>
                     <td className="px-1.5 py-1.5 whitespace-nowrap">
                       <div className="flex items-center justify-center gap-1">
-                        <ScoreBadge value={p.predicted_rating} muted />
+                        <ScoreBadge value={showsPrediction(p) ? p.predicted_rating : null} muted />
                         <ArrowRight className="w-3 h-3 text-[var(--text-muted)]" />
                         {p.post_status === "hidden" ? (
                           <span className="inline-flex w-10 justify-center items-center gap-0.5 text-[11px] text-[var(--text-muted)]">
@@ -266,7 +303,7 @@ export const PostGameView: React.FC<Props> = ({
                       </div>
                     </td>
                     <td className="px-1.5 py-1.5 text-center whitespace-nowrap">
-                      <DeltaBadge p={p} zh={zh} />
+                      <DeltaBadge p={p} zh={zh} compact />
                     </td>
                   </tr>
                 );
@@ -353,12 +390,19 @@ export const PostGameView: React.FC<Props> = ({
                     {om.short}
                   </span>
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex justify-between tnum">
-                  <span>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex justify-between gap-2 tnum">
+                  <span className="truncate">
                     {item.realm.toUpperCase()} · {item.match_group}
                   </span>
-                  <span>
-                    {item.coverage.exact_count}/{item.coverage.total_humans} {zh ? "精确" : "exact"}
+                  <span
+                    className="shrink-0"
+                    title={`${new Date(item.started_at * 1000).toLocaleString(zh ? "zh-CN" : "en-US")} · ${
+                      zh
+                        ? `归因 ${item.coverage.exact_count}/${item.coverage.total_humans} 精确`
+                        : `${item.coverage.exact_count}/${item.coverage.total_humans} exact`
+                    }`}
+                  >
+                    {formatMatchTime(item.started_at, zh)}
                   </span>
                 </div>
               </button>
@@ -456,224 +500,23 @@ export const PostGameView: React.FC<Props> = ({
               );
             })()}
 
-            {/* Squad / Guildmates or Personal Highlight Card */}
-            {squadPlayers.length > 1 ? (() => {
-              const predVals = squadPlayers
-                .map((p) => p.predicted_rating)
-                .filter((v): v is number => v !== null);
-              const exactSquad = squadPlayers.filter((p) => p.post_status === "exact");
-              const actVals = exactSquad
-                .map((p) => p.actual_rating)
-                .filter((v): v is number => v !== null);
-              const avgPred = predVals.length > 0 ? predVals.reduce((a, b) => a + b, 0) / predVals.length : null;
-              const avgAct = actVals.length > 0 ? actVals.reduce((a, b) => a + b, 0) / actVals.length : null;
-              const hasDmg = exactSquad.some((p) => p.actual_damage !== null);
-              const totalDmg = exactSquad.reduce((sum, p) => sum + (p.actual_damage ?? 0), 0);
-              const hasFrags = exactSquad.some((p) => p.actual_frags !== null);
-              const totalFrags = exactSquad.reduce((sum, p) => sum + (p.actual_frags ?? 0), 0);
-              const resolvedCount = exactSquad.length;
-              const isSoloMode = ["pvp_solo", "rank_solo", "ranked", "rank", "ranked_solo"].includes(
-                (match.match_group || "").toLowerCase()
-              );
-              const title =
-                !isSoloMode && squadPlayers.length <= 3
+            {/* Squad spotlight: badges + generated match review for you and up to two squadmates */}
+            <SquadSpotlight
+              players={spotlightPlayers}
+              tagMap={tagMap}
+              outcome={match.outcome}
+              matchId={match.id}
+              lang={lang}
+              title={
+                spotlightPlayers.length > 1
                   ? zh
-                    ? `同局车队 / 工会 (${squadPlayers.length} 人)`
-                    : `Squad / Guildmates (${squadPlayers.length})`
+                    ? "车队高光 · 对局评价"
+                    : "Squad Spotlight · Match Review"
                   : zh
-                    ? `同局工会 / 军团 (${squadPlayers.length} 人)`
-                    : `Allied Guild / Clan (${squadPlayers.length})`;
-
-              return (
-                <div
-                  className="card overflow-hidden animate-in"
-                  style={{
-                    borderColor: "color-mix(in srgb, var(--accent) 40%, var(--border-color))",
-                  }}
-                >
-                  <div
-                    className="px-4 py-3 flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-color)]"
-                    style={{
-                      background: "linear-gradient(120deg, var(--accent-soft), var(--bg-surface) 65%)",
-                    }}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Users className="w-4 h-4 shrink-0" style={{ color: "var(--accent-text)" }} />
-                      <span className="text-xs font-extrabold tracking-wide" style={{ color: "var(--accent-text)" }}>
-                        {title}
-                      </span>
-                      <span className="chip tnum text-[var(--text-secondary)] bg-[var(--bg-subtle)]">
-                        {resolvedCount}/{squadPlayers.length} {zh ? "已结算" : "resolved"}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-5 tnum">
-                      <div className="text-center">
-                        <div className="text-[10px] text-[var(--text-muted)]">{zh ? "车队均分" : "Squad Avg"}</div>
-                        <div className="text-sm font-bold flex items-center gap-1.5">
-                          <span className="text-[var(--text-secondary)]">{avgPred !== null ? avgPred.toFixed(1) : "—"}</span>
-                          <ArrowRight className="w-3 h-3 text-[var(--text-muted)]" />
-                          <span style={{ color: "var(--accent-text)" }} className="font-black">
-                            {avgAct !== null ? avgAct.toFixed(2) : "—"}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="text-center">
-                        <div className="text-[10px] text-[var(--text-muted)]">{zh ? "车队总伤" : "Total DMG"}</div>
-                        <div className="text-sm font-bold">{hasDmg ? totalDmg.toLocaleString() : "—"}</div>
-                      </div>
-                      <div className="text-center">
-                        <div className="text-[10px] text-[var(--text-muted)]">{zh ? "车队总击杀" : "Total Frags"}</div>
-                        <div className="text-sm font-bold">
-                          {hasFrags ? (Number.isInteger(totalFrags) ? totalFrags : totalFrags.toFixed(1)) : "—"}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="divide-y divide-[var(--border-color)]">
-                    {squadPlayers.map((p, idx) => {
-                      const isClan = p.highlight_tags.includes("clanmate");
-                      return (
-                        <div
-                          key={`squad-${p.nickname}-${idx}`}
-                          className="px-4 py-2.5 grid grid-cols-12 gap-3 items-center"
-                          style={
-                            p.is_self
-                              ? { boxShadow: "inset 3px 0 0 var(--accent)", background: "var(--accent-soft)" }
-                              : p.is_guildmate
-                                ? { boxShadow: "inset 3px 0 0 #7c3aed", background: "rgba(124, 58, 237, 0.04)" }
-                                : { boxShadow: "inset 3px 0 0 #0ea5e9", background: "rgba(14, 165, 233, 0.04)" }
-                          }
-                        >
-                          <div className="col-span-4 min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-sm font-bold truncate">
-                                {p.clan_tag && <span className="text-[var(--accent-text)]">[{p.clan_tag}] </span>}
-                                {p.nickname}
-                              </span>
-                              {p.is_self && (
-                                <span className="chip" style={{ background: "var(--accent)", color: "var(--accent-fg)" }}>YOU</span>
-                              )}
-                              {p.is_guildmate && (
-                                <span className="chip" style={{ color: "#7c3aed", background: "rgba(124, 58, 237, 0.12)" }}>
-                                  {zh ? "工会" : "Guild"}
-                                </span>
-                              )}
-                              {isClan && (
-                                <span className="chip" style={{ color: "#0284c7", background: "rgba(14, 165, 233, 0.12)" }}>
-                                  {zh ? "军团" : "Clan"}
-                                </span>
-                              )}
-                              {p.post_status === "diluted" && (
-                                <span
-                                  className="chip"
-                                  style={{ color: "var(--warning)", background: "color-mix(in srgb, var(--warning) 14%, transparent)" }}
-                                >
-                                  {p.actual_battles_delta > 1
-                                    ? zh
-                                      ? `${p.actual_battles_delta}局均值`
-                                      : `${p.actual_battles_delta}g avg`
-                                    : zh
-                                      ? "多局稀释"
-                                      : "Diluted"}
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-xs text-[var(--text-secondary)]">
-                              <span className="font-bold tnum" style={{ color: "var(--warning)" }}>
-                                {formatTier(p.ship_tier)}
-                              </span>{" "}
-                              {shipDisplayName(p, lang)}
-                            </div>
-                          </div>
-                          <div className="col-span-3 flex items-center justify-center gap-2">
-                            <ScoreBadge value={p.predicted_rating} muted />
-                            <ArrowRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
-                            {p.actual_rating !== null ? (
-                              <ScoreBadge value={p.actual_rating} color={p.actual_color} />
-                            ) : p.hidden_profile ? (
-                              <span className="text-xs text-[var(--text-muted)] inline-flex items-center gap-0.5">
-                                <Ban className="w-3 h-3" /> {zh ? "隐藏" : "Hidden"}
-                              </span>
-                            ) : p.post_status === "pending" ? (
-                              <span className="text-xs font-semibold text-[var(--accent-text)] inline-flex items-center gap-1">
-                                <Clock className="w-3 h-3 animate-pulse" /> {zh ? "等待" : "Pending"}
-                              </span>
-                            ) : (
-                              <span className="text-xs text-[var(--text-muted)]">N/A</span>
-                            )}
-                          </div>
-                          <div className="col-span-3 text-center tnum">
-                            <div className="text-[10px] text-[var(--text-muted)]">{zh ? "伤害 / 击杀" : "DMG / Frags"}</div>
-                            <div className="text-xs font-bold">
-                              {p.actual_damage?.toLocaleString() ?? "—"} / {p.actual_frags ?? "—"}
-                            </div>
-                          </div>
-                          <div className="col-span-2 text-right">
-                            <DeltaBadge p={p} zh={zh} />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })() : selfPlayer && (
-              <div
-                className="card p-4 grid grid-cols-6 gap-4 items-center animate-in"
-                style={{
-                  borderColor: "color-mix(in srgb, var(--accent) 40%, var(--border-color))",
-                  background: "linear-gradient(120deg, var(--accent-soft), var(--bg-surface) 65%)",
-                }}
-              >
-                <div className="col-span-2 min-w-0">
-                  <div className="section-label" style={{ color: "var(--accent-text)" }}>
-                    {zh ? "你的本场表现" : "Your Performance"}
-                  </div>
-                  <div className="text-base font-bold mt-0.5 truncate">{selfPlayer.nickname}</div>
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    <span className="font-bold" style={{ color: "var(--warning)" }}>
-                      {formatTier(selfPlayer.ship_tier)}
-                    </span>{" "}
-                    {shipDisplayName(selfPlayer, lang)}
-                  </div>
-                </div>
-                <div className="col-span-2 flex items-center justify-center gap-3">
-                  <div className="text-center">
-                    <div className="text-[10px] text-[var(--text-muted)]">{zh ? "预测评分" : "Predicted"}</div>
-                    <div className="text-xl font-bold tnum text-[var(--text-secondary)]">
-                      {selfPlayer.predicted_rating?.toFixed(1) ?? "—"}
-                    </div>
-                  </div>
-                  <ArrowRight className="w-4 h-4 text-[var(--text-muted)]" />
-                  <div className="text-center">
-                    <div className="text-[10px] text-[var(--text-muted)]">{zh ? "实际评分" : "Actual 0-10"}</div>
-                    {selfPlayer.actual_rating !== null ? (
-                      <div
-                        className="mt-0.5 px-3 py-1 rounded-xl text-2xl font-black tnum text-white"
-                        style={{ background: selfPlayer.actual_color || "var(--accent)", textShadow: "0 1px 1px rgba(0,0,0,0.25)" }}
-                      >
-                        {selfPlayer.actual_rating.toFixed(1)}
-                      </div>
-                    ) : (
-                      <div className="text-sm font-semibold text-[var(--accent-text)] flex items-center gap-1 mt-1">
-                        <Clock className="w-3.5 h-3.5 animate-pulse" />
-                        {zh ? "等待中" : "Pending"}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="text-center">
-                  <div className="text-[10px] text-[var(--text-muted)]">{zh ? "伤害 / 击杀" : "DMG / Frags"}</div>
-                  <div className="text-sm font-bold tnum">
-                    {selfPlayer.actual_damage?.toLocaleString() ?? "—"} / {selfPlayer.actual_frags ?? "—"}
-                  </div>
-                </div>
-                <div className="text-center">
-                  <div className="text-[10px] text-[var(--text-muted)] mb-0.5">{zh ? "表现差值 Δ" : "Delta Δ"}</div>
-                  <DeltaBadge p={selfPlayer} zh={zh} large />
-                </div>
-              </div>
-            )}
+                    ? "你的高光 · 对局评价"
+                    : "Your Spotlight · Match Review"
+              }
+            />
 
             {/* Friendly & Enemy Post-Game Scoreboards (Side-by-side on desktop) */}
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5 items-start">

@@ -23,7 +23,7 @@ import { SettingsView } from "./components/SettingsView";
 import { AdminView } from "./components/AdminView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TopDragStrip, WindowControls, useFramelessChrome } from "./components/WindowControls";
-import { UpdateBanner, SidebarUpdateControl } from "./components/UpdateBanner";
+import { UpdatePopup, SidebarUpdateControl } from "./components/UpdatePopup";
 import { ModeToggle, ThemeDots } from "./components/ThemeSwitcher";
 import {
   ThemeContext,
@@ -577,7 +577,7 @@ export const App: React.FC = () => {
         <div className="h-screen flex flex-col overflow-hidden">
           <TopDragStrip />
           <WindowControls lang={lang} />
-          <UpdateBanner lang={lang} updater={updater} />
+          <UpdatePopup lang={lang} updater={updater} />
           <div className="flex-1 min-h-0 overflow-y-auto">
             <AuthScreen
               lang={lang}
@@ -615,7 +615,7 @@ export const App: React.FC = () => {
       <div className="top-stripe shrink-0" />
       <TopDragStrip />
       <WindowControls lang={lang} />
-      <UpdateBanner lang={lang} updater={updater} />
+      <UpdatePopup lang={lang} updater={updater} withSidebar />
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Navigation Rail */}
         <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)] flex flex-col">

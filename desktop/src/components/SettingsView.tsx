@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { ModeToggle, ThemePicker } from "./ThemeSwitcher";
 import { WowsPathNotice } from "./WowsPathNotice";
-import { UpdateProgressBar } from "./UpdateBanner";
+import { UpdateProgressBar } from "./UpdatePopup";
 import { MarkdownNotes } from "./MarkdownNotes";
 import { formatBytes, updateProgressPct, type AppUpdaterState } from "../lib/updater";
 import {
@@ -156,7 +156,7 @@ export const SettingsView: React.FC<Props> = ({
         {/* Appearance */}
         <section className="card p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
-            <SectionTitle icon={<Palette className="w-4 h-4" />} title={zh ? "外观主题" : "Appearance"} subtitle={zh ? "主题与明暗模式会保存在本机" : "Theme & mode are saved on this device"} />
+            <SectionTitle icon={<Palette className="w-4 h-4" />} title={zh ? "外观主题" : "Appearance"} />
             <ModeToggle lang={lang} />
           </div>
           <ThemePicker lang={lang} />

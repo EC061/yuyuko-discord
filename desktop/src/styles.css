@@ -297,6 +297,16 @@ html[data-chrome="frameless"] .chrome-safe-t {
     border-color: transparent;
   }
 
+  /* Compact buttons for the Live Radar action dock (two rows inside an 84px card). */
+  .radar-action {
+    padding: 0 0.6rem;
+    border-radius: 0.5rem;
+    font-size: 11.5px;
+    gap: 0.3rem;
+    min-width: 0;
+    white-space: nowrap;
+  }
+
   .btn-danger {
     color: var(--danger);
     border-color: color-mix(in srgb, var(--danger) 35%, transparent);
@@ -481,6 +491,20 @@ html[data-chrome="frameless"] .chrome-safe-t {
   animation: wsp-slide-in-right 0.2s ease-out both;
 }
 
+@keyframes wsp-pop-up {
+  from {
+    transform: translateY(12px) scale(0.98);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+.update-popup {
+  animation: wsp-pop-up 0.24s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
 @keyframes wsp-sweep {
   to {
     transform: rotate(360deg);
@@ -535,6 +559,7 @@ html[data-chrome="frameless"] .chrome-safe-t {
 @media (prefers-reduced-motion: reduce) {
   .animate-in,
   .drawer-in,
+  .update-popup,
   .radar-sweep,
   .update-overlay,
   .update-overlay-card,
