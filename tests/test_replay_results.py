@@ -9,13 +9,16 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
 
 from wows_bot.api.app import ApiContainer, create_api_app
+from wows_bot.bot.discord_bot import WoWSDiscordBot
 from wows_bot.clients.wg_api import WGApiClient
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Settings
@@ -29,13 +32,16 @@ from wows_bot.db.schema import (
     MIGRATION_V5_SQL,
     DatabaseManager,
 )
+from wows_bot.i18n import I18n
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
 from wows_bot.services.mailer import MailerService
 from wows_bot.services.queries import QueryService
-from wows_bot.services.radar import RadarService, match_roster_key
+from wows_bot.services.radar import RadarService, apply_replay_results, match_roster_key
 from wows_bot.services.replay_results import (
     BUNDLED_DIR,
+    MAX_CONSTANTS_BYTES,
+    MAX_FAILED_CACHE_ENTRIES,
     ReplayConstantsStore,
     ReplayResultsError,
     normalize_results,
@@ -58,7 +64,14 @@ def _constants() -> dict[str, Any]:
 def test_parse_build_variants() -> None:
     assert parse_build("15,10,0,13533378") == BUILD
     assert parse_build("15.10.0.13533378") == BUILD
+    assert parse_build("15,10,0,1000000") == 1_000_000
+    assert parse_build("15,10,0,99999999") == 99_999_999
+    assert parse_build("15,10,0,999999") is None
+    assert parse_build("15,10,0,100000000") is None
+    assert parse_build("15,10,0,-13533378") is None
+    assert parse_build("15,10,0,1_000_000") is None
     assert parse_build("") is None
+    assert parse_build(None) is None
     assert parse_build("abc") is None
 
 
@@ -356,20 +369,24 @@ async def test_forged_or_unbound_uploader_does_not_share_or_overwrite(tmp_path: 
         accounts.save_live_match(m_a)
         accounts.save_live_match(m_b)
 
-        # Unbound uploader can populate their own match doc, but NEVER shares to siblings or DB store.
+        # Unbound uploader can populate their own match doc, but NEVER shares to siblings or DB store
+        # and receives NO private earnings (no verified exclusive binding on match realm).
         out_a = await radar.ingest_replay_results(
             match_id="m_unbound", owner_account_id=unbound_a.id, client_version=CLIENT_VERSION, results=raw
         )
         assert out_a["status"] == "completed"
+        up_a = next(p for p in out_a["players"] if p["nickname"] == uploader["name"])
+        assert "earned_xp" not in up_a
+        assert "earned_credits" not in up_a
         doc_b = accounts.get_live_match_for_owner("m_bound", bound_b.id)
         assert doc_b is not None and doc_b["status"] == "post_pending"
         assert accounts.get_replay_results(match_roster_key(m_a)) is None
 
-        # Verified squadmate B uploads real results -> overwrites unbound A's doc and populates shared store.
+        # Verified squadmate B uploads real results -> populates shared store and B's own doc,
+        # while unbound A's doc is NOT shared to (no exclusive binding on "na").
         raw_b = copy.deepcopy(raw)
         raw_b["accountDBID"] = mate["account_db_id"]
         idx = const["CLIENT_PUBLIC_RESULTS_INDICES"]
-        # Give uploader a known damage in B's genuine replay, then test A trying to overwrite it.
         await radar.ingest_replay_results(
             match_id="m_bound", owner_account_id=bound_b.id, client_version=CLIENT_VERSION, results=raw_b
         )
@@ -467,6 +484,12 @@ async def test_rematch_different_time_or_arena_not_cross_applied(tmp_path: Path)
             realm="na",
             account_id=uploader["account_db_id"],
             nickname=uploader["name"],
+        )
+        repo.bind_account(
+            discord_user_id=owner_b.binding_owner_id,
+            realm="na",
+            account_id=mate["account_db_id"],
+            nickname=mate["name"],
         )
 
         now = int(time.time())
@@ -808,6 +831,12 @@ async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> No
             nickname=uploader["name"],
         )
         container.repo.bind_account(
+            discord_user_id=owner_ally.binding_owner_id,
+            realm="na",
+            account_id=ally["account_db_id"],
+            nickname=ally["name"],
+        )
+        container.repo.bind_account(
             discord_user_id=owner_enemy.binding_owner_id,
             realm="na",
             account_id=enemy["account_db_id"],
@@ -826,18 +855,17 @@ async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> No
                 match_id="m_a", owner_account_id=owner_a.id, client_version=CLIENT_VERSION, results=raw
             )
 
-            # Ally receives uploader's earnings on WS
+            # Verified ally receives uploader's earnings on WS
             ally_ev = ally_q.get_nowait()
             ally_up = next(p for p in ally_ev["match"]["players"] if p["nickname"] == uploader["name"])
             assert (ally_up["earned_xp"], ally_up["earned_credits"]) == (1839, 215810)
 
-            # Enemy receives replay stats on WS, but NO earnings for the opponent!
-            enemy_ev = enemy_q.get_nowait()
-            enemy_up = next(p for p in enemy_ev["match"]["players"] if p["nickname"] == uploader["name"])
-            assert enemy_up["post_source"] == "replay"
-            assert enemy_up["actual_damage"] == uploader["damage"]
-            assert "earned_xp" not in enemy_up
-            assert "earned_credits" not in enemy_up
+            # Enemy does NOT receive uploader's replay on WS or in DB (squadmate-only sharing)
+            assert enemy_q.empty()
+            enemy_doc_before = container.accounts.get_live_match_for_owner("m_enemy", owner_enemy.id)
+            assert enemy_doc_before is not None
+            assert enemy_doc_before["status"] == "post_pending"
+            assert (enemy_doc_before.get("coverage") or {}).get("result_source") != "replay"
 
             # Enemy also gets NO earnings via HTTP GET /matches/{id}
             enemy_token = container.auth.issue_access_token(owner_enemy)
@@ -866,6 +894,14 @@ async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> No
             assert (e_players[enemy["name"]]["earned_xp"], e_players[enemy["name"]]["earned_credits"]) == (1111, 95000)
             assert "earned_xp" not in e_players[uploader["name"]]
             assert "earned_credits" not in e_players[uploader["name"]]
+
+            # Enemy receives WS event for their own upload, still with NO opponent earnings
+            enemy_ev = enemy_q.get_nowait()
+            enemy_up = next(p for p in enemy_ev["match"]["players"] if p["nickname"] == uploader["name"])
+            assert enemy_up["post_source"] == "replay"
+            assert enemy_up["actual_damage"] == uploader["damage"]
+            assert "earned_xp" not in enemy_up
+            assert "earned_credits" not in enemy_up
 
             # Uploader A does NOT see enemy's earnings either
             a_doc = container.accounts.get_live_match_for_owner("m_a", owner_a.id)
@@ -988,3 +1024,357 @@ def test_schema_v5_to_v6_migration_preserves_replay_results(tmp_path: Path) -> N
         assert accounts.get_replay_results("rk1", 99) == {"arena_unique_id": 99}
     finally:
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_exclusive_bindings_api_409_and_discord_bot_rejects(tmp_path: Path) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        owner_1 = container.accounts.create_email_account(
+            email="bind1@example.com", password_hash="h", display_name="B1", is_approved=True, email_verified=True
+        )
+        owner_2 = container.accounts.create_email_account(
+            email="bind2@example.com", password_hash="h", display_name="B2", is_approved=True, email_verified=True
+        )
+        tok1 = container.auth.issue_access_token(owner_1)
+        tok2 = container.auth.issue_access_token(owner_2)
+
+        with respx.mock:
+            respx.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"status": "ok", "data": [{"account_id": 555001, "nickname": "ExclusiveCap"}]},
+                )
+            )
+            # First owner binds -> 200
+            r1 = client.post(
+                "/api/v1/bindings",
+                json={"realm": "na", "nickname": "ExclusiveCap"},
+                headers={"Authorization": f"Bearer {tok1}"},
+            )
+            assert r1.status_code == 200
+
+            # Same owner re-binding own account -> 200
+            r1_again = client.post(
+                "/api/v1/bindings",
+                json={"realm": "na", "nickname": "ExclusiveCap"},
+                headers={"Authorization": f"Bearer {tok1}"},
+            )
+            assert r1_again.status_code == 200
+
+            # Second owner binding the same (realm, account_id) -> 409 account_already_bound
+            r2 = client.post(
+                "/api/v1/bindings",
+                json={"realm": "na", "nickname": "ExclusiveCap"},
+                headers={"Authorization": f"Bearer {tok2}"},
+            )
+            assert r2.status_code == 409
+            assert r2.json()["detail"] == "account_already_bound"
+            assert container.repo.list_bindings(owner_2.binding_owner_id) == []
+
+        # Discord bot `wws bind` path also rejects a different owner with localized zh/en message
+        wg_mock = MagicMock()
+        wg_mock.search_account = AsyncMock(
+            return_value=[{"account_id": 555001, "nickname": "ExclusiveCap"}]
+        )
+        i18n = I18n(container.settings.locales_dir)
+        bot = WoWSDiscordBot(
+            settings=container.settings,
+            repo=container.repo,
+            wg=wg_mock,
+            yuyuko_rank=MagicMock(),
+            renderer=MagicMock(),
+            i18n=i18n,
+        )
+        bot._safe_reply = AsyncMock()  # type: ignore[method-assign]
+
+        msg = MagicMock(spec=discord.Message)
+        msg.guild = None
+        msg.channel = MagicMock()
+        msg.channel.id = 12345
+        msg.author = MagicMock()
+        msg.author.id = 999888777
+
+        await bot._dispatch(msg, "bind na ExclusiveCap", "999888777", None, None, "en")
+        assert container.repo.list_bindings("999888777") == []
+        en_reply = bot._safe_reply.call_args.args[1]
+        assert en_reply == i18n.t("bot.bind_already_bound", lang="en", realm="NA", nickname="ExclusiveCap")
+
+        bot._safe_reply.reset_mock()
+        await bot._dispatch(msg, "bind na ExclusiveCap", "999888777", None, None, "zh")
+        zh_reply = bot._safe_reply.call_args.args[1]
+        assert zh_reply == i18n.t("bot.bind_already_bound", lang="zh", realm="美服", nickname="ExclusiveCap")
+        assert container.repo.list_bindings("999888777") == []
+    finally:
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_bound_uploader_applies_self_only(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "dup_bind.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    radar = RadarService(
+        repo, accounts, WGApiClient("k", rate_per_sec=500.0), EventBus(), constants_cache_dir=tmp_path / "c"
+    )
+    try:
+        raw = _raw()
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        mate = next(r for r in rows if r["team_id"] == uploader["team_id"] and r is not uploader)
+
+        owner_a = accounts.create_email_account(
+            email="dupa@example.com", password_hash="h", display_name="A", is_approved=True, email_verified=True
+        )
+        owner_dup = accounts.create_email_account(
+            email="dupx@example.com", password_hash="h", display_name="X", is_approved=True, email_verified=True
+        )
+        owner_b = accounts.create_email_account(
+            email="dupb@example.com", password_hash="h", display_name="B", is_approved=True, email_verified=True
+        )
+        # Simulate pre-existing duplicate binding in DB for uploader's WG account
+        repo.bind_account(
+            discord_user_id=owner_a.binding_owner_id,
+            realm="na",
+            account_id=uploader["account_db_id"],
+            nickname=uploader["name"],
+        )
+        now = int(time.time())
+        with dbm.db.transaction() as tx:
+            tx.execute(
+                """
+                INSERT INTO user_bindings (
+                    discord_user_id, realm, account_id, nickname, is_default, created_at, updated_at
+                ) VALUES (?, 'na', ?, ?, 1, ?, ?)
+                """,
+                [owner_dup.binding_owner_id, uploader["account_db_id"], uploader["name"], now, now],
+            )
+        repo.bind_account(
+            discord_user_id=owner_b.binding_owner_id,
+            realm="na",
+            account_id=mate["account_db_id"],
+            nickname=mate["name"],
+        )
+
+        m_a = _match_doc(owner_a.id, "m_dup_a", uploader, rows, "")
+        m_b = _match_doc(owner_b.id, "m_dup_b", mate, rows, "")
+        accounts.save_live_match(m_a)
+        accounts.save_live_match(m_b)
+
+        out = await radar.ingest_replay_results(
+            match_id="m_dup_a", owner_account_id=owner_a.id, client_version=CLIENT_VERSION, results=raw
+        )
+        # Self doc updated, but NO earnings (binding is not exclusive)
+        assert out["status"] == "completed"
+        up_self = next(p for p in out["players"] if p["nickname"] == uploader["name"])
+        assert "earned_xp" not in up_self
+        assert "earned_credits" not in up_self
+
+        # Sibling NOT updated and shared store NOT populated
+        doc_b = accounts.get_live_match_for_owner("m_dup_b", owner_b.id)
+        assert doc_b is not None and doc_b["status"] == "post_pending"
+        assert accounts.get_replay_results(match_roster_key(m_a)) is None
+    finally:
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_sibling_sharing_and_postgame_fallback_require_verified_same_team(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "squad_only.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    radar = RadarService(
+        repo, accounts, WGApiClient("k", rate_per_sec=500.0), EventBus(), constants_cache_dir=tmp_path / "c"
+    )
+    try:
+        raw = _raw()
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        mate = next(r for r in rows if r["team_id"] == uploader["team_id"] and r is not uploader)
+        enemy = next(r for r in rows if r["team_id"] != uploader["team_id"])
+
+        owner_a = accounts.create_email_account(
+            email="sq_a@example.com", password_hash="h", display_name="A", is_approved=True, email_verified=True
+        )
+        owner_mate = accounts.create_email_account(
+            email="sq_m@example.com", password_hash="h", display_name="M", is_approved=True, email_verified=True
+        )
+        owner_enemy = accounts.create_email_account(
+            email="sq_e@example.com", password_hash="h", display_name="E", is_approved=True, email_verified=True
+        )
+        owner_unbound = accounts.create_email_account(
+            email="sq_u@example.com", password_hash="h", display_name="U", is_approved=True, email_verified=True
+        )
+
+        repo.bind_account(
+            discord_user_id=owner_a.binding_owner_id,
+            realm="na",
+            account_id=uploader["account_db_id"],
+            nickname=uploader["name"],
+        )
+        repo.bind_account(
+            discord_user_id=owner_mate.binding_owner_id,
+            realm="na",
+            account_id=mate["account_db_id"],
+            nickname=mate["name"],
+        )
+        repo.bind_account(
+            discord_user_id=owner_enemy.binding_owner_id,
+            realm="na",
+            account_id=enemy["account_db_id"],
+            nickname=enemy["name"],
+        )
+
+        now = int(time.time())
+        t0 = now - 600
+        accounts.save_live_match(_match_doc(owner_a.id, "m_a", uploader, rows, "", started_at=t0))
+        accounts.save_live_match(_match_doc(owner_mate.id, "m_mate", mate, rows, "", started_at=t0))
+        # Enemy forges client-supplied team="friendly" / is_self=mate in their match doc — must STILL be rejected!
+        forged_enemy_doc = _match_doc(owner_enemy.id, "m_enemy", mate, rows, "", started_at=t0)
+        accounts.save_live_match(forged_enemy_doc)
+        # Unbound owner also claims mate as is_self — must STILL be rejected!
+        accounts.save_live_match(_match_doc(owner_unbound.id, "m_unbound", mate, rows, "", started_at=t0))
+
+        await radar.ingest_replay_results(
+            match_id="m_a", owner_account_id=owner_a.id, client_version=CLIENT_VERSION, results=raw
+        )
+
+        assert accounts.get_live_match_for_owner("m_mate", owner_mate.id)["status"] == "completed"  # type: ignore[index]
+        assert accounts.get_live_match_for_owner("m_enemy", owner_enemy.id)["status"] == "post_pending"  # type: ignore[index]
+        assert accounts.get_live_match_for_owner("m_unbound", owner_unbound.id)["status"] == "post_pending"  # type: ignore[index]
+
+        # Postgame-poll fallback enforces the same rule:
+        # verified squadmate gets stored results, while enemy & unbound owners do NOT.
+        accounts.save_live_match(_match_doc(owner_mate.id, "m_mate_late", mate, rows, "", started_at=t0 + 60))
+        accounts.save_live_match(_match_doc(owner_enemy.id, "m_enemy_late", mate, rows, "", started_at=t0 + 60))
+        accounts.save_live_match(_match_doc(owner_unbound.id, "m_unbound_late", mate, rows, "", started_at=t0 + 60))
+
+        with respx.mock:
+            respx.get(url__startswith="https://api.worldofwarships.com/").mock(
+                return_value=httpx.Response(200, json={"status": "ok", "data": {}})
+            )
+            await radar.process_postgame_poll("m_mate_late", single_shot=True)
+            await radar.process_postgame_poll("m_enemy_late", single_shot=True)
+            await radar.process_postgame_poll("m_unbound_late", single_shot=True)
+
+        mate_late = accounts.get_live_match_for_owner("m_mate_late", owner_mate.id)
+        enemy_late = accounts.get_live_match_for_owner("m_enemy_late", owner_enemy.id)
+        unbound_late = accounts.get_live_match_for_owner("m_unbound_late", owner_unbound.id)
+        assert mate_late is not None and (mate_late.get("coverage") or {}).get("result_source") == "replay"
+        assert enemy_late is not None and (enemy_late.get("coverage") or {}).get("result_source") != "replay"
+        assert unbound_late is not None and (unbound_late.get("coverage") or {}).get("result_source") != "replay"
+    finally:
+        dbm.close()
+
+
+def test_owner_without_verified_self_row_gets_no_earnings() -> None:
+    raw = _raw()
+    norm = normalize_results(raw, _constants())
+    rows = norm["players"]
+    uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+    enemy = next(r for r in rows if r["team_id"] != uploader["team_id"])
+
+    # Case 1: No is_self row at all (self_row is None) and all players marked team="friendly", no verified binding
+    doc_no_self = _match_doc("owner_x", "m_noself", uploader, rows, "")
+    for p in doc_no_self["players"]:
+        p["is_self"] = False
+        p["team"] = "friendly"
+    changed = apply_replay_results(
+        doc_no_self,
+        norm,
+        expected_map={},
+        ships_meta={},
+        pop_baselines=None,
+        owner_exclusive_account_ids=set(),
+    )
+    assert changed is True
+    for p in doc_no_self["players"]:
+        assert "earned_xp" not in p
+        assert "earned_credits" not in p
+
+    # Case 2: Owner bound to enemy team, but match doc forges team="friendly" on uploader -> still NO earnings for uploader
+    doc_forged = _match_doc("owner_e", "m_forged", uploader, rows, "")
+    for p in doc_forged["players"]:
+        p["team"] = "friendly"
+    apply_replay_results(
+        doc_forged,
+        norm,
+        expected_map={},
+        ships_meta={},
+        pop_baselines=None,
+        owner_exclusive_account_ids={enemy["account_db_id"]},
+    )
+    up_p = next(p for p in doc_forged["players"] if p["nickname"] == uploader["name"])
+    assert "earned_xp" not in up_p
+    assert "earned_credits" not in up_p
+
+
+@pytest.mark.asyncio
+async def test_constants_store_rejects_invalid_oversized_redirect_and_caps_failed_cache(tmp_path: Path) -> None:
+    # 1) Invalid *_INDICES values (negative, >= 4096, bool, non-int, non-dict) and invalid COMMON_RESULTS
+    bad_cases: list[dict[str, Any]] = [
+        {**_constants(), "CLIENT_PUBLIC_RESULTS_INDICES": {**_constants()["CLIENT_PUBLIC_RESULTS_INDICES"], "damage": -1}},
+        {**_constants(), "CLIENT_PUBLIC_RESULTS_INDICES": {**_constants()["CLIENT_PUBLIC_RESULTS_INDICES"], "damage": 4096}},
+        {**_constants(), "CLIENT_PUBLIC_RESULTS_INDICES": {**_constants()["CLIENT_PUBLIC_RESULTS_INDICES"], "damage": True}},
+        {**_constants(), "INIT_ECONOMICS_INDICES": {"credits": "0"}},
+        {**_constants(), "INIT_ECONOMICS_INDICES": [0, 1, 2]},
+        {**_constants(), "COMMON_RESULTS": ["ok", 123]},
+        {**_constants(), "COMMON_RESULTS": {"not": "a list"}},
+    ]
+    for i, bad_payload in enumerate(bad_cases):
+        cache_dir = tmp_path / f"bad_{i}"
+        store = ReplayConstantsStore(cache_dir, base_url="https://constants.test")
+        target_build = BUILD + 10 + i
+        with respx.mock:
+            respx.get(f"https://constants.test/data/versions/{target_build}.json").mock(
+                return_value=httpx.Response(200, json=bad_payload)
+            )
+            respx.get("https://constants.test/manifest.json").mock(return_value=httpx.Response(404))
+            _, used = await store.get(target_build)
+        assert used == BUILD
+        assert not (cache_dir / f"{target_build}.json").exists()
+
+    # 2) Oversized response (> 2 MiB) is rejected and not cached (even without Content-Length)
+    big_dir = tmp_path / "oversized"
+    big_store = ReplayConstantsStore(big_dir, base_url="https://constants.test")
+    big_build = BUILD + 200
+    oversized_body = b'{"pad":"' + (b"a" * (MAX_CONSTANTS_BYTES + 1024)) + b'"}'
+
+    async def _stream_big():
+        chunk = 256 * 1024
+        for off in range(0, len(oversized_body), chunk):
+            yield oversized_body[off : off + chunk]
+
+    with respx.mock:
+        respx.get(f"https://constants.test/data/versions/{big_build}.json").mock(
+            return_value=httpx.Response(200, stream=_stream_big())
+        )
+        respx.get("https://constants.test/manifest.json").mock(return_value=httpx.Response(404))
+        _, used = await big_store.get(big_build)
+    assert used == BUILD
+    assert not (big_dir / f"{big_build}.json").exists()
+
+    # 3) Redirects are NOT followed (follow_redirects=False)
+    redir_dir = tmp_path / "redir"
+    redir_store = ReplayConstantsStore(redir_dir, base_url="https://constants.test")
+    redir_build = BUILD + 300
+    with respx.mock:
+        respx.get(f"https://constants.test/data/versions/{redir_build}.json").mock(
+            return_value=httpx.Response(302, headers={"Location": "https://evil.test/payload.json"})
+        )
+        evil_route = respx.get("https://evil.test/payload.json").mock(
+            return_value=httpx.Response(200, json=_constants())
+        )
+        respx.get("https://constants.test/manifest.json").mock(return_value=httpx.Response(404))
+        _, used = await redir_store.get(redir_build)
+        assert not evil_route.called
+    assert used == BUILD
+    assert not (redir_dir / f"{redir_build}.json").exists()
+
+    # 4) _failed_at is capped at MAX_FAILED_CACHE_ENTRIES (256), evicting oldest entries
+    cap_store = ReplayConstantsStore(tmp_path / "cap", base_url="https://constants.test")
+    for idx in range(MAX_FAILED_CACHE_ENTRIES + 20):
+        cap_store._record_failure(f"data/versions/{BUILD + idx}.json")
+    assert len(cap_store._failed_at) == MAX_FAILED_CACHE_ENTRIES
+    assert f"data/versions/{BUILD}.json" not in cap_store._failed_at
+    assert f"data/versions/{BUILD + MAX_FAILED_CACHE_ENTRIES + 19}.json" in cap_store._failed_at

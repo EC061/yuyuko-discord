@@ -157,6 +157,40 @@ def match_roster_key(match_doc: dict[str, Any]) -> str:
     )
 
 
+def _allowed_uploader_team_ids(
+    results: dict[str, Any], *, uploader_account_db_id: int | None = None
+) -> set[int]:
+    """Return replay `team_id`s of verified uploader(s) for `results`."""
+    if uploader_account_db_id is not None:
+        uploader_ids = {int(uploader_account_db_id)}
+    else:
+        raw_ids = results.get("uploader_account_db_ids")
+        if isinstance(raw_ids, list) and raw_ids:
+            uploader_ids = {int(x) for x in raw_ids}
+        elif results.get("uploader_account_db_id") is not None:
+            uploader_ids = {int(results["uploader_account_db_id"])}
+        else:
+            uploader_ids = set()
+    return {
+        int(r["team_id"])
+        for r in results.get("players") or []
+        if int(r["account_db_id"]) in uploader_ids
+    }
+
+
+def _owner_replay_team_ids(
+    results: dict[str, Any], owner_exclusive_account_ids: set[int] | None
+) -> set[int]:
+    """Return replay `team_id`s of WG accounts exclusively bound to a match doc's owner."""
+    if not owner_exclusive_account_ids:
+        return set()
+    return {
+        int(r["team_id"])
+        for r in results.get("players") or []
+        if int(r["account_db_id"]) in owner_exclusive_account_ids
+    }
+
+
 def _build_correlation_keys(
     *,
     owner_account_id: str,
@@ -845,12 +879,12 @@ class RadarService:
 
         account = self.accounts.get_account_by_id(owner_account_id)
         uploader_db_id = int(normalized["uploader_account_db_id"])
-        is_verified_uploader = False
-        if account is not None:
-            bindings = self.repo.list_bindings(account.binding_owner_id)
-            is_verified_uploader = any(
-                b.realm == realm and int(b.account_id) == uploader_db_id for b in bindings
-            )
+        owner_exclusive_ids = (
+            self.repo.list_exclusive_account_ids(account.binding_owner_id, realm)
+            if account is not None
+            else set()
+        )
+        is_verified_uploader = uploader_db_id in owner_exclusive_ids
 
         if not is_verified_uploader:
             logger.info(
@@ -880,6 +914,9 @@ class RadarService:
 
         arena_unique_id = int(normalized["arena_unique_id"])
         uploader_started_at = int(match_doc["started_at"])
+        uploader_team_ids = _allowed_uploader_team_ids(
+            normalized, uploader_account_db_id=uploader_db_id
+        )
         merged = await asyncio.to_thread(
             self.accounts.merge_and_save_replay_results,
             key,
@@ -926,6 +963,7 @@ class RadarService:
                 shared_key=(key, arena_unique_id),
                 preserve_existing_replay_rows=False,
                 is_uploader_doc=is_self_doc,
+                required_team_ids=None if is_self_doc else uploader_team_ids,
             )
             if res is None:
                 continue
@@ -948,6 +986,7 @@ class RadarService:
         shared_key: tuple[str, int] | None,
         preserve_existing_replay_rows: bool,
         is_uploader_doc: bool,
+        required_team_ids: set[int] | None = None,
     ) -> tuple[dict[str, Any], bool] | None:
         """Atomically re-read match + latest merged replay results, apply, and persist in one transaction."""
         expected_map = self.repo.get_pr_expected_map()
@@ -962,6 +1001,23 @@ class RadarService:
                 latest_stored = self.accounts.get_replay_results(shared_key[0], shared_key[1], tx=tx)
                 if latest_stored is not None:
                     effective_results = latest_stored
+            owner_account = self.accounts.get_account_by_id(latest_doc["owner_account_id"], tx=tx)
+            owner_exclusive_ids = (
+                self.repo.list_exclusive_account_ids(
+                    owner_account.binding_owner_id, str(latest_doc["realm"]), tx=tx
+                )
+                if owner_account is not None
+                else set()
+            )
+            if not is_uploader_doc:
+                allowed_teams = (
+                    required_team_ids
+                    if required_team_ids is not None
+                    else _allowed_uploader_team_ids(effective_results)
+                )
+                owner_teams = _owner_replay_team_ids(effective_results, owner_exclusive_ids)
+                if not (owner_teams & allowed_teams):
+                    return latest_doc, False
             arena_uid = int(effective_results.get("arena_unique_id") or 0)
             existing_arena = (latest_doc.get("coverage") or {}).get("replay_arena_unique_id")
             if (
@@ -979,6 +1035,7 @@ class RadarService:
                 pop_baselines=pop_baselines,
                 lang=lang,
                 preserve_existing_replay_rows=preserve_existing_replay_rows,
+                owner_exclusive_account_ids=owner_exclusive_ids,
             )
             if changed:
                 self.accounts.save_live_match(latest_doc, tx=tx)
@@ -991,7 +1048,8 @@ class RadarService:
         *,
         lang: str,
         shared_key: tuple[str, int] | None = None,
-    ) -> None:
+        required_team_ids: set[int] | None = None,
+    ) -> bool:
         res = self._apply_replay_to_match_tx(
             match_doc["id"],
             results,
@@ -999,15 +1057,17 @@ class RadarService:
             shared_key=shared_key,
             preserve_existing_replay_rows=False,
             is_uploader_doc=False,
+            required_team_ids=required_team_ids,
         )
         if res is None:
-            return
+            return False
         saved_doc, changed = res
         if changed:
             self.events.publish_to_account(
                 saved_doc["owner_account_id"],
                 {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
             )
+        return changed
 
     def trigger_postgame_check(self, match_id: str, owner_account_id: str, *, lang: str = "zh") -> bool:
         """Enqueue an immediate post-game check (never multiplies existing recurring retry chains).
@@ -1096,13 +1156,15 @@ class RadarService:
             )
             if len(candidates) == 1:
                 chosen = candidates[0]
-                self._apply_and_publish(
+                allowed_teams = _allowed_uploader_team_ids(chosen)
+                if allowed_teams and self._apply_and_publish(
                     match_doc,
                     chosen,
                     lang=lang,
                     shared_key=(rk, int(chosen.get("arena_unique_id") or 0)),
-                )
-                return True
+                    required_team_ids=allowed_teams,
+                ):
+                    return True
         if match_doc.get("status") == "live":
             return False
 
@@ -1437,11 +1499,14 @@ def apply_replay_results(
     pop_baselines: dict[int, dict[str, float]] | None,
     lang: str = "zh",
     preserve_existing_replay_rows: bool = False,
+    owner_exclusive_account_ids: set[int] | None = None,
 ) -> bool:
     """Overwrite matched players' post-game numbers with exact replay values (in place).
 
     When `preserve_existing_replay_rows` is True (unverified/unbound uploader), never overwrites
     rows or match-level replay results already populated by another upload.
+    Private earnings are attached only for players on the replay `team_id` of a WG account
+    exclusively bound to the match doc's owner.
     Returns True if `match_doc` was modified.
     """
     if preserve_existing_replay_rows and (match_doc.get("coverage") or {}).get("result_source") == "replay":
@@ -1452,6 +1517,7 @@ def apply_replay_results(
     winner = results.get("winner_team_id")
     players = match_doc.get("players") or []
 
+    verified_owner_team_ids = _owner_replay_team_ids(results, owner_exclusive_account_ids)
     self_row = next(
         (rows.get((str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0))) for p in players if p.get("is_self")),
         None,
@@ -1483,9 +1549,7 @@ def apply_replay_results(
             ships_meta=ships_meta,
             population_baselines=pop_baselines,
         )
-        same_team = p.get("team") == "friendly" and (
-            self_row is None or int(row["team_id"]) == int(self_row["team_id"])
-        )
+        same_team = int(row["team_id"]) in verified_owner_team_ids
         earn = (private.get(str(row["account_db_id"])) or {}) if same_team else {}
         p.update(
             {
@@ -1531,6 +1595,9 @@ def apply_replay_results(
 
     if winner is None or winner < 0:
         match_doc["outcome"] = "draw" if winner is not None else match_doc.get("outcome", "unknown")
+    elif len(verified_owner_team_ids) == 1:
+        owner_tid = next(iter(verified_owner_team_ids))
+        match_doc["outcome"] = "win" if owner_tid == int(winner) else "loss"
     elif self_row is not None:
         match_doc["outcome"] = "win" if int(self_row["team_id"]) == int(winner) else "loss"
     still_pending = any(p.get("post_status") == "pending" for p in players)

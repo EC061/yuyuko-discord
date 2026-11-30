@@ -92,6 +92,7 @@
   },
   "bot": {
     "bind_success": "🛡️ **水表警察 Registered**: Bound **{realm}** player `{nickname}` (AID: `{account_id}`) and enabled tracking.",
+    "bind_already_bound": "Player `{nickname}` on **{realm}** is already bound to another user.",
     "bind_not_found": "Could not find player `{nickname}` on **{realm}**.",
     "bind_missing_args": "Usage: `{prefix} bind <na|eu|asia> <nickname>`",
     "not_bound": "You haven't registered with 水表警察 yet. Use `{prefix} bind <na|eu|asia> <nickname>` first.",

@@ -53,6 +53,11 @@ REQUIRED_PUBLIC_FIELDS = (
     "life_time_sec",
 )
 NEGATIVE_CACHE_SECONDS = 600
+MAX_FAILED_CACHE_ENTRIES = 256
+MAX_CONSTANTS_BYTES = 2 * 1024 * 1024
+MAX_CONSTANTS_INDEX = 4096
+MIN_BUILD_NUMBER = 1_000_000
+MAX_BUILD_NUMBER = 99_999_999
 MAX_MISMATCH_RATIO = 0.2
 
 # Plausible per-player / per-battle bounds to reject forged or corrupted replay payloads.
@@ -118,11 +123,38 @@ def parse_build(client_version: str | None) -> int | None:
     """'15,10,0,13533378' / '15.10.0.13533378' -> 13533378."""
     if not client_version:
         return None
-    parts = [p for p in client_version.replace(".", ",").split(",") if p.strip()]
-    try:
-        return int(parts[-1]) if parts else None
-    except ValueError:
+    parts = [p.strip() for p in client_version.replace(".", ",").split(",") if p.strip()]
+    if not parts or not (parts[-1].isascii() and parts[-1].isdigit()):
         return None
+    build = int(parts[-1])
+    if not (MIN_BUILD_NUMBER <= build <= MAX_BUILD_NUMBER):
+        return None
+    return build
+
+
+def _is_valid_constants(data: Any) -> bool:
+    """Validate untrusted wows-constants JSON before using or caching it."""
+    if not isinstance(data, dict):
+        return False
+    pub = data.get("CLIENT_PUBLIC_RESULTS_INDICES")
+    if not isinstance(pub, dict) or not pub:
+        return False
+    for key, val in data.items():
+        if not isinstance(key, str):
+            return False
+        if key.endswith("_INDICES"):
+            if not isinstance(val, dict):
+                return False
+            for k, v in val.items():
+                if not isinstance(k, str):
+                    return False
+                if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v < MAX_CONSTANTS_INDEX):
+                    return False
+    if "COMMON_RESULTS" in data:
+        common = data["COMMON_RESULTS"]
+        if not isinstance(common, list) or not all(isinstance(x, str) for x in common):
+            return False
+    return True
 
 
 class ReplayConstantsStore:
@@ -143,43 +175,96 @@ class ReplayConstantsStore:
     def _bundled_builds() -> list[int]:
         return sorted(int(p.stem) for p in BUNDLED_DIR.glob("*.json") if p.stem.isdigit())
 
+    def _record_failure(self, path: str) -> None:
+        now = time.time()
+        self._failed_at.pop(path, None)
+        self._failed_at[path] = now
+        while len(self._failed_at) > MAX_FAILED_CACHE_ENTRIES:
+            oldest = min(self._failed_at, key=self._failed_at.__getitem__)
+            self._failed_at.pop(oldest, None)
+
     def _load_file(self, path: Path) -> dict[str, Any] | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        return data if isinstance(data.get("CLIENT_PUBLIC_RESULTS_INDICES"), dict) else None
+        return data if _is_valid_constants(data) else None
 
     async def _fetch_json(self, client: httpx.AsyncClient, path: str) -> Any | None:
         failed = self._failed_at.get(path)
         if failed and time.time() - failed < NEGATIVE_CACHE_SECONDS:
             return None
         try:
-            resp = await client.get(f"{self.base_url}/{path}")
-            if resp.status_code == 200:
-                return resp.json()
-            logger.info("wows-constants {} -> HTTP {}", path, resp.status_code)
-        except (httpx.HTTPError, ValueError) as exc:
+            async with client.stream("GET", f"{self.base_url}/{path}") as resp:
+                if resp.status_code != 200:
+                    logger.info("wows-constants {} -> HTTP {}", path, resp.status_code)
+                    self._record_failure(path)
+                    return None
+                cl = resp.headers.get("content-length")
+                if cl is not None:
+                    try:
+                        if int(cl) > MAX_CONSTANTS_BYTES:
+                            logger.warning(
+                                "wows-constants {} rejected: content-length {} > {}",
+                                path,
+                                cl,
+                                MAX_CONSTANTS_BYTES,
+                            )
+                            self._record_failure(path)
+                            return None
+                    except ValueError:
+                        pass
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > MAX_CONSTANTS_BYTES:
+                        logger.warning(
+                            "wows-constants {} rejected: body exceeded {} bytes",
+                            path,
+                            MAX_CONSTANTS_BYTES,
+                        )
+                        self._record_failure(path)
+                        return None
+                return json.loads(buf.decode("utf-8"))
+        except (httpx.HTTPError, ValueError, UnicodeDecodeError) as exc:
             logger.warning("wows-constants fetch {} failed: {}", path, exc)
-        self._failed_at[path] = time.time()
+        self._record_failure(path)
         return None
 
     async def _fetch_build(self, build: int) -> tuple[dict[str, Any], int] | None:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            data = await self._fetch_json(client, f"data/versions/{build}.json")
-            if isinstance(data, dict):
-                return self._trim(data), build
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            build_path = f"data/versions/{build}.json"
+            data = await self._fetch_json(client, build_path)
+            if data is not None:
+                if _is_valid_constants(data):
+                    return self._trim(data), build
+                logger.warning("wows-constants {} rejected: invalid schema", build_path)
+                self._record_failure(build_path)
             manifest = await self._fetch_json(client, "manifest.json")
             if not isinstance(manifest, dict):
                 return None
-            older = sorted((int(b) for b in manifest if str(b).isdigit() and int(b) <= build), reverse=True)
+            older = sorted(
+                (
+                    int(b)
+                    for b in manifest
+                    if str(b).isascii()
+                    and str(b).isdigit()
+                    and MIN_BUILD_NUMBER <= int(b) <= build
+                    and int(b) <= MAX_BUILD_NUMBER
+                ),
+                reverse=True,
+            )
             for cand in older[:1]:
                 cached = self._mem.get(cand) or self._load_file(self.cache_dir / f"{cand}.json")
                 if cached is not None:
                     return cached, cand
-                data = await self._fetch_json(client, f"data/versions/{cand}.json")
-                if isinstance(data, dict):
-                    return self._trim(data), cand
+                cand_path = f"data/versions/{cand}.json"
+                data = await self._fetch_json(client, cand_path)
+                if data is not None:
+                    if _is_valid_constants(data):
+                        return self._trim(data), cand
+                    logger.warning("wows-constants {} rejected: invalid schema", cand_path)
+                    self._record_failure(cand_path)
         return None
 
     async def get(self, build: int) -> tuple[dict[str, Any], int]:
@@ -199,17 +284,16 @@ class ReplayConstantsStore:
             fetched = await self._fetch_build(build)
             if fetched is not None:
                 data, used = fetched
-                try:
-                    self.cache_dir.mkdir(parents=True, exist_ok=True)
-                    (self.cache_dir / f"{used}.json").write_text(
-                        json.dumps(data, separators=(",", ":")), encoding="utf-8"
-                    )
-                except OSError as exc:
-                    logger.warning("Could not cache wows-constants build {}: {}", used, exc)
-                self._mem[used] = data
-                if used == build:
+                if _is_valid_constants(data):
+                    try:
+                        self.cache_dir.mkdir(parents=True, exist_ok=True)
+                        (self.cache_dir / f"{used}.json").write_text(
+                            json.dumps(data, separators=(",", ":")), encoding="utf-8"
+                        )
+                    except OSError as exc:
+                        logger.warning("Could not cache wows-constants build {}: {}", used, exc)
+                    self._mem[used] = data
                     return data, used
-                return data, used
             # Offline / not published yet: newest bundled list not newer than the build, else newest.
             builds = self._bundled_builds()
             if not builds:
@@ -484,8 +568,20 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
 
 def merge_results(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
     """Squadmates upload the same battle: keep the public rows, union everyone's private earnings."""
+    inc_id = int(incoming["uploader_account_db_id"])
     if existing is None:
-        return incoming
+        out = dict(incoming)
+        out["uploader_account_db_ids"] = [inc_id]
+        return out
     merged = dict(existing)
     merged["private"] = {**(existing.get("private") or {}), **(incoming.get("private") or {})}
+    prev_ids = existing.get("uploader_account_db_ids")
+    if isinstance(prev_ids, list) and prev_ids:
+        ids = {int(x) for x in prev_ids}
+    elif existing.get("uploader_account_db_id") is not None:
+        ids = {int(existing["uploader_account_db_id"])}
+    else:
+        ids = set()
+    ids.add(inc_id)
+    merged["uploader_account_db_ids"] = sorted(ids)
     return merged

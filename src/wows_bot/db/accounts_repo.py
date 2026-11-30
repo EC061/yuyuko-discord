@@ -122,8 +122,9 @@ class AccountsRepository:
     # ------------------------------------------------------------------
     # Accounts CRUD
     # ------------------------------------------------------------------
-    def get_account_by_id(self, account_id: str) -> AppAccount | None:
-        rows = self.db.query("SELECT * FROM app_accounts WHERE id = ?", [account_id])
+    def get_account_by_id(self, account_id: str, *, tx: Any | None = None) -> AppAccount | None:
+        conn = tx if tx is not None else self.db
+        rows = conn.query("SELECT * FROM app_accounts WHERE id = ?", [account_id])
         return _row_to_account(rows[0]) if rows else None
 
     def get_account_by_email(self, email: str) -> AppAccount | None:

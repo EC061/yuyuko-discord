@@ -92,6 +92,7 @@
   },
   "bot": {
     "bind_success": "🛡️ **水表警察已建档**：绑定 **{realm}** 玩家 `{nickname}` (AID: `{account_id}`)，已开启自动战报执勤。",
+    "bind_already_bound": "**{realm}** 玩家 `{nickname}` 已被其他用户绑定。",
     "bind_not_found": "未在 **{realm}** 找到玩家 `{nickname}`，请检查区服与昵称。",
     "bind_missing_args": "用法：`{prefix} bind <na|eu|asia> <游戏昵称>`",
     "not_bound": "你尚未在水表警察建档，请先使用 `{prefix} bind <na|eu|asia> <游戏昵称>`。",
