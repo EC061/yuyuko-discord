@@ -96,6 +96,20 @@ function CoverageStrip({ c, zh }: { c: LiveMatch["coverage"]; zh: boolean }) {
   );
 }
 
+/** Compact battle start time for the history rail: "20:12", "昨天 20:12" / "Yday 20:12", or "11-28 20:12". */
+function formatMatchTime(startedAtSec: number, zh: boolean): string {
+  const d = new Date(startedAtSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const dayDiff = Math.round((startOfToday.getTime() - new Date(d).setHours(0, 0, 0, 0)) / 86_400_000);
+  if (dayDiff <= 0) return hm;
+  if (dayDiff === 1) return `${zh ? "昨天" : "Yday"} ${hm}`;
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return d.getFullYear() === startOfToday.getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}-${md}`;
+}
+
 export const PostGameView: React.FC<Props> = ({
   lang,
   match,
@@ -353,12 +367,19 @@ export const PostGameView: React.FC<Props> = ({
                     {om.short}
                   </span>
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex justify-between tnum">
-                  <span>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex justify-between gap-2 tnum">
+                  <span className="truncate">
                     {item.realm.toUpperCase()} · {item.match_group}
                   </span>
-                  <span>
-                    {item.coverage.exact_count}/{item.coverage.total_humans} {zh ? "精确" : "exact"}
+                  <span
+                    className="shrink-0"
+                    title={`${new Date(item.started_at * 1000).toLocaleString(zh ? "zh-CN" : "en-US")} · ${
+                      zh
+                        ? `归因 ${item.coverage.exact_count}/${item.coverage.total_humans} 精确`
+                        : `${item.coverage.exact_count}/${item.coverage.total_humans} exact`
+                    }`}
+                  >
+                    {formatMatchTime(item.started_at, zh)}
                   </span>
                 </div>
               </button>
