@@ -102,25 +102,33 @@ jobs:
           retention-days: 7
 
   # Fast gate for `dev` pushes so backend-only `dev` commits skip Windows builds without blocking `main` batched releases.
+  # Manual `workflow_dispatch` on `dev` (e.g. `gh workflow run build-windows-client.yml --ref dev`) bypasses the diff and always enables `release-dev`.
   dev-gate:
     name: Check Dev Desktop Changes
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: check
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Manual workflow_dispatch on dev; skipping path diff and building release-dev."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -139,9 +147,12 @@ jobs:
     name: Windows x64 Dev Side-by-Side Pre-Release
     needs: [dev-gate]
     if: |
-      !cancelled() && (
-        (github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.dev-gate.result == 'success' && needs.dev-gate.outputs.should_build == 'true') ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.publish_release != false)
+      !cancelled() &&
+      github.ref == 'refs/heads/dev' &&
+      needs.dev-gate.result == 'success' &&
+      needs.dev-gate.outputs.should_build == 'true' && (
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
       )
     runs-on: windows-latest
     permissions:

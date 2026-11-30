@@ -104,21 +104,36 @@ Edit `desktop/src-tauri/tauri.conf.json` in your fork:
 
 `.github/workflows/build-windows-client.yml` handles three build modes:
 - **Push to `main`** (or manual `workflow_dispatch` on `main`): runs frontend & Rust tests, auto-increments the semantic version (or uses a bumped `desktop/package.json` version), signs the NSIS installer, and publishes a GitHub Release (`vX.Y.Z`) with `latest.json`.
-- **Push to `dev`** (when `desktop/` or the workflow changed): builds a signed **side-by-side Dev pre-release** under the rolling `desktop-dev` release tag (`WoWS Stats Police Dev`, separate identifier and keyring service) with its own `latest.json`.
+- **Push to `dev`** (when `desktop/` or the workflow changed) or **manual `workflow_dispatch` on `dev`**: builds a signed **side-by-side Dev pre-release** under the rolling `desktop-dev` release tag (`WoWS Stats Police Dev`, separate identifier and keyring service) with its own `latest.json`.
 - **Manual unsigned build** (`workflow_dispatch` with `publish_release=false`): produces an unsigned Dev installer as a workflow artifact only.
 
-Configure these in **Settings → Secrets and variables → Actions** on your fork:
+Configure `main` signing keys in **Settings → Environments → `production`** and `dev` signing keys (plus shared variables) at the repository level in **Settings → Secrets and variables → Actions**:
 
-| Name | Type | Required for | Description |
-| --- | --- | --- | --- |
-| `TAURI_SIGNING_PRIVATE_KEY` | **Secret** | Signed `main` releases | Full contents of the production private signing key file (store in the `production` GitHub environment). |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | **Secret** | Signed `main` releases (if encrypted) | Password used when generating the production signing key (store in the `production` GitHub environment; leave empty if generated without a password). |
-| `TAURI_UPDATER_PUBKEY` | **Variable** (or Secret) | Signed `main` releases | Base64 public key from the production `.key.pub`. Injected into `tauri.conf.json` during `main` release builds. |
-| `TAURI_DEV_SIGNING_PRIVATE_KEY` | **Secret** | Signed `dev` pre-releases | Separate private signing key used exclusively for `desktop-dev` builds. |
-| `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD` | **Secret** | Signed `dev` pre-releases (if encrypted) | Password for `TAURI_DEV_SIGNING_PRIVATE_KEY`. |
-| `TAURI_DEV_UPDATER_PUBKEY` | **Variable** | Signed `dev` pre-releases | Base64 public key matching `TAURI_DEV_SIGNING_PRIVATE_KEY`. Embedded into `dev` builds. |
-| `WOWS_DEFAULT_SERVER_URL` | **Variable** | `main` & manual builds | Default `https://` backend URL baked into production Windows installers (e.g. `https://stats.example.com`). |
+| Name | Type | Scope | Required for | Description |
+| --- | --- | --- | --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | **Secret** | `production` environment | Signed `main` releases | Full contents of the production private signing key file. |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | **Secret** | `production` environment | Signed `main` releases (if encrypted) | Password used when generating the production signing key (leave empty if generated without a password). |
+| `TAURI_UPDATER_PUBKEY` | **Variable** | `production` environment | Signed `main` releases | Base64 public key from the production `.key.pub`. Injected into `tauri.conf.json` during `main` release builds. |
+| `TAURI_DEV_SIGNING_PRIVATE_KEY` | **Secret** | Repository | Signed `dev` pre-releases | Separate private signing key used exclusively for `desktop-dev` builds. |
+| `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD` | **Secret** | Repository | Signed `dev` pre-releases (if encrypted) | Password for `TAURI_DEV_SIGNING_PRIVATE_KEY`. |
+| `TAURI_DEV_UPDATER_PUBKEY` | **Variable** | Repository | Signed `dev` pre-releases | Base64 public key matching `TAURI_DEV_SIGNING_PRIVATE_KEY`. Embedded into `dev` builds. |
+| `WOWS_DEFAULT_SERVER_URL` | **Variable** | Repository | `main` & manual builds | Default `https://` backend URL baked into production Windows installers (e.g. `https://stats.example.com`). |
 
-The `dev` channel uses its own signing key (`TAURI_DEV_SIGNING_PRIVATE_KEY`, pubkey `TAURI_DEV_UPDATER_PUBKEY`) and `main` uses the release key (`TAURI_SIGNING_PRIVATE_KEY`, pubkey `TAURI_UPDATER_PUBKEY`).
+The `main` channel's signing secrets (`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and pubkey variable (`TAURI_UPDATER_PUBKEY`) belong in the `production` GitHub environment. The `dev` channel uses the repository-level secrets (`TAURI_DEV_SIGNING_PRIVATE_KEY` / `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD`) and variable (`TAURI_DEV_UPDATER_PUBKEY`).
+
+### Rotating a signing key
+
+The workflow embeds the public key from the channel's pubkey variable and signs the update bundle with the channel's private key secret separately, so rotating a signing key requires no workflow edits:
+
+1. **Generate the new keypair and update the pubkey variable:** generate a new Tauri signing keypair (see Step 1 above), keep an offline backup of the private key and its password (never store them only in GitHub), and set the channel's pubkey variable (`TAURI_UPDATER_PUBKEY` in the `production` environment for `main`, or repo-level `TAURI_DEV_UPDATER_PUBKEY` for `dev`) to the new public key.
+2. **Ship one bridge build:** build and publish one release on that channel. It is still signed with the old private key—so already-installed clients verify and accept it—while embedding the new public key for future updates.
+3. **Swap the signing secret:** once clients have updated to that build, replace the channel's signing private key secret (and password secret, if used) with the new key (`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in `production` for `main`, or repo-level `TAURI_DEV_SIGNING_PRIVATE_KEY` / `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD` for `dev`).
+4. **Ship the next build:** the next build is signed with the new private key and verified against the new public key embedded in step 2.
+
+A `dev` build can be started manually without pushing changes to `desktop/`:
+
+```bash
+gh workflow run build-windows-client.yml --ref dev
+```
 
 **Fork note for `dev` builds:** `.github/workflows/build-windows-client.yml` currently hardcodes `https://wows-dev.edwardcheng.net` for `dev`-branch builds and `com.ec061.wowsstatspolice.dev` as the dev identifier/keyring service. Update those strings in your fork's workflow if you deploy your own staging server and dev installers.
