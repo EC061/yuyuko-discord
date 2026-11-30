@@ -9,6 +9,8 @@ from pathlib import Path
 import honker
 from loguru import logger
 
+# Policy: migrations must be additive/backward-compatible because prod and staging
+# share one DB; older code must keep running on a newer schema.
 SCHEMA_VERSION = 4
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
@@ -422,9 +424,12 @@ class DatabaseManager:
         rows = self.db.query("PRAGMA user_version")
         current = int(rows[0]["user_version"]) if rows else 0
         if current > SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Database schema v{current} is newer than supported v{SCHEMA_VERSION}"
+            logger.warning(
+                "Database schema v{} is newer than supported v{}; continuing without migrating",
+                current,
+                SCHEMA_VERSION,
             )
+            return
         if current == SCHEMA_VERSION:
             return
 
