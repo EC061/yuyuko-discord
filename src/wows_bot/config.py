@@ -66,6 +66,7 @@ class Settings(BaseSettings):
 
     # Discord Bot (native Discord API v10)
     discord_enabled: bool = True
+    workers_enabled: bool = True
     discord_bot_token: str = ""
     default_guild_id: str | None = None
     default_auto_post_channel_id: str | None = None

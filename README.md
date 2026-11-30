@@ -57,6 +57,7 @@ Built with:
 
 ### Staging Server
 - **URL**: `https://wows-dev.edwardcheng.net` — auto-deployed on every push to `dev` via `build-and-deploy.yml`.
-- **Database**: Refreshed from a consistent SQLite online backup of production on each staging deploy (keeps existing staging data if production is stopped).
-- **Discord bot**: Disabled (`DISCORD_ENABLED=false`) so staging never competes with the production bot token; only the HTTP/WebSocket API runs.
+- **Architecture (API-only replica on shared DB)**: Staging mounts and shares the production SQLite WAL database so prod and staging data stay consistent. Production handles all background work while staging serves HTTP/WebSocket API requests only (`DISCORD_ENABLED=false`, `WORKERS_ENABLED=false`). Jobs enqueued by staging API routes into the shared Honker queues are consumed by production's workers.
+- **Schema compatibility policy**: Migrations must be additive and backward-compatible because production and staging share one database; older code logs a warning when opening a newer `PRAGMA user_version` and continues without migrating.
+- **1Panel setup**: Create the staging Compose project manually in **1Panel → Containers → Compose** named `wows-gamevox-bot-staging` (using the `:dev` image, `DISCORD_ENABLED=false`, `WORKERS_ENABLED=false`, and mounting production's data directory). `deploy-staging` pulls and restarts that project on every `dev` push (and skips with a warning if the project does not exist yet).
 - **Dev desktop client**: `dev` Windows builds default to `https://wows-dev.edwardcheng.net`.
