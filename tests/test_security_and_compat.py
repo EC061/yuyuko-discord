@@ -312,3 +312,27 @@ async def test_recent_live_data_is_cached_briefly() -> None:
     qs._recent_live[("na", 7)] = (0.0, [], None)  # expired
     await qs._recent_live_data("na", 7, 0)
     assert wg.get_account_ships_stats.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_recent_live_data_dedupes_and_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from wows_bot.services import queries as q
+
+    monkeypatch.setattr(q, "RECENT_LIVE_MAX_ENTRIES", 3)
+    wg = MagicMock()
+
+    async def slow_ships(*_a: object, **_k: object) -> list[dict[str, int]]:
+        await asyncio.sleep(0.01)
+        return [{"ship_id": 1}]
+
+    wg.get_account_ships_stats = AsyncMock(side_effect=slow_ships)
+    wg.get_account_clan = AsyncMock(return_value=None)
+    qs = q.QueryService(MagicMock(), wg, MagicMock())
+    await asyncio.gather(*(qs._recent_live_data("na", 9, 0) for _ in range(5)))
+    assert wg.get_account_ships_stats.await_count == 1
+    for aid in range(10):
+        await qs._recent_live_data("na", aid, 0)
+    assert len(qs._recent_live) == 3
