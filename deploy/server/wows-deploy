@@ -6,7 +6,7 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 PROD_DIR=/opt/1panel/docker/compose/wows-gamevox-bot
-STAGING_DIR=/opt/1panel/docker/compose/wows-gamevox-bot-staging
+STAGING_DIR=/opt/1panel/docker/compose/wows-discord-bot-staging
 LEGACY_DIR=/opt/1panel/docker/compose/wows-gamevox-bot-dev
 STAGING_PORT=18086
 
@@ -42,7 +42,7 @@ case "${1:-}" in
       echo "Removed legacy staging stack at $LEGACY_DIR"
     fi
     if [ ! -f "$STAGING_DIR/docker-compose.yml" ]; then
-      echo "::warning::Staging compose project not found at $STAGING_DIR; create it in 1Panel (name wows-gamevox-bot-staging). Skipping."
+      echo "::warning::Staging compose project not found at $STAGING_DIR; create it in 1Panel (name wows-discord-bot-staging). Skipping."
       exit 0
     fi
     cd "$STAGING_DIR"

@@ -111,22 +111,14 @@ Configure these in **Settings → Secrets and variables → Actions** on your fo
 
 | Name | Type | Required for | Description |
 | --- | --- | --- | --- |
-| `TAURI_SIGNING_PRIVATE_KEY` | **Secret** | Signed `main` releases (and `dev` during rollover) | Full contents of the production private signing key file. |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | **Secret** | Signed `main` releases (if encrypted) | Password used when generating the production signing key (leave empty if generated without a password). |
+| `TAURI_SIGNING_PRIVATE_KEY` | **Secret** | Signed `main` releases | Full contents of the production private signing key file (store in the `production` GitHub environment). |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | **Secret** | Signed `main` releases (if encrypted) | Password used when generating the production signing key (store in the `production` GitHub environment; leave empty if generated without a password). |
 | `TAURI_UPDATER_PUBKEY` | **Variable** (or Secret) | Signed `main` releases | Base64 public key from the production `.key.pub`. Injected into `tauri.conf.json` during `main` release builds. |
-| `TAURI_DEV_SIGNING_PRIVATE_KEY` | **Secret** | Signed `dev` pre-releases (`DEV_SIGNING_STAGE=done`) | Separate private signing key used exclusively for `desktop-dev` builds. |
+| `TAURI_DEV_SIGNING_PRIVATE_KEY` | **Secret** | Signed `dev` pre-releases | Separate private signing key used exclusively for `desktop-dev` builds. |
 | `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD` | **Secret** | Signed `dev` pre-releases (if encrypted) | Password for `TAURI_DEV_SIGNING_PRIVATE_KEY`. |
-| `TAURI_DEV_UPDATER_PUBKEY` | **Variable** | Signed `dev` pre-releases (`transition` / `done`) | Base64 public key matching `TAURI_DEV_SIGNING_PRIVATE_KEY`. Embedded into `dev` builds when `DEV_SIGNING_STAGE` is `transition` or `done`. |
-| `DEV_SIGNING_STAGE` | **Variable** | Dev signing key rollover | Controls the two-step rollover in `release-dev`: `transition` or `done` (see below). |
+| `TAURI_DEV_UPDATER_PUBKEY` | **Variable** | Signed `dev` pre-releases | Base64 public key matching `TAURI_DEV_SIGNING_PRIVATE_KEY`. Embedded into `dev` builds. |
 | `WOWS_DEFAULT_SERVER_URL` | **Variable** | `main` & manual builds | Default `https://` backend URL baked into production Windows installers (e.g. `https://stats.example.com`). |
 
-#### Dev Signing Key Rollover (`DEV_SIGNING_STAGE`)
-
-To isolate `dev` builds from the production release signing key without breaking auto-updates for already-installed dev clients, `release-dev` uses a two-step rollover controlled by repository variable `DEV_SIGNING_STAGE`:
-
-1. **`transition`**: `release-dev` still signs the update artifacts with the release key (`TAURI_SIGNING_PRIVATE_KEY`), while embedding the new dev public key (`TAURI_DEV_UPDATER_PUBKEY`) in `tauri.conf.json`. Existing dev installs verify this bridge update against the old release pubkey and install a build that now trusts the dev key.
-2. **`done`**: `release-dev` both embeds `TAURI_DEV_UPDATER_PUBKEY` and signs artifacts with `TAURI_DEV_SIGNING_PRIVATE_KEY` / `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD`.
-
-When `DEV_SIGNING_STAGE` is unset (or any other value), `release-dev` falls back to `TAURI_UPDATER_PUBKEY` and `TAURI_SIGNING_PRIVATE_KEY`. Once `done` is proven, a follow-up removes the release-key reference from `dev` jobs entirely; `release-windows` on `main` always uses the production release key.
+The `dev` channel uses its own signing key (`TAURI_DEV_SIGNING_PRIVATE_KEY`, pubkey `TAURI_DEV_UPDATER_PUBKEY`) and `main` uses the release key (`TAURI_SIGNING_PRIVATE_KEY`, pubkey `TAURI_UPDATER_PUBKEY`).
 
 **Fork note for `dev` builds:** `.github/workflows/build-windows-client.yml` currently hardcodes `https://wows-dev.edwardcheng.net` for `dev`-branch builds and `com.ec061.wowsstatspolice.dev` as the dev identifier/keyring service. Update those strings in your fork's workflow if you deploy your own staging server and dev installers.
