@@ -68,8 +68,8 @@ Never commit these values to Git, post them in issues, or bake them into client 
 - **Backend `.env` secrets**: `DISCORD_BOT_TOKEN`, `WG_APPLICATION_ID`, `JWT_SECRET`, `DISCORD_OAUTH_CLIENT_SECRET`, `SMTP_PASSWORD`.
 - **Database backups (`/data/wows_bot.db`)**: contain user emails, Argon2id password hashes, refresh-token hashes, and audit logs. Encrypt backups stored off-host and restrict file permissions.
 - **CI / release secrets**:
-  - `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` — anyone holding the private key can sign malicious desktop updates accepted by existing clients.
-  - `VPS_SSH_KEY` — grants deploy access to your host.
+  - `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (and `TAURI_DEV_SIGNING_PRIVATE_KEY` / `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD` for the `dev` channel) — anyone holding a private key can sign malicious desktop updates accepted by clients trusting that key.
+  - `VPS_DEPLOY_KEY_PROD` (in the `production` environment) and `VPS_DEPLOY_KEY_STAGING` — grant restricted deploy access to the corresponding Compose stack via `wowsdeploy`.
 
 Loguru is configured with `diagnose=False, backtrace=False`, and `httpx` / `httpcore` loggers are clamped to `WARNING` so Wargaming `application_id` query parameters and tokens are not written to stderr logs.
 

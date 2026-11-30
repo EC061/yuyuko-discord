@@ -273,57 +273,40 @@ jobs:
         id: check
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_COMPOSE_DIR: ${{ secrets.VPS_COMPOSE_DIR }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_DEPLOY_KEY_PROD: ${{ secrets.VPS_DEPLOY_KEY_PROD }}
+          VPS_DEPLOY_USER: ${{ vars.VPS_DEPLOY_USER }}
         run: |
-          if [ -z "$VPS_HOST" ] || [ -z "$VPS_SSH_KEY" ] || [ -z "$VPS_COMPOSE_DIR" ] || [ -z "$VPS_KNOWN_HOSTS" ]; then
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_KNOWN_HOSTS" ] || [ -z "$VPS_DEPLOY_KEY_PROD" ] || [ -z "$VPS_DEPLOY_USER" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping SSH deploy: configure VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS, VPS_COMPOSE_DIR repo secrets."
+            echo "Skipping SSH deploy: configure VPS_HOST, VPS_KNOWN_HOSTS, VPS_DEPLOY_KEY_PROD (production environment), and VPS_DEPLOY_USER (repo variable)."
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy via native OpenSSH (1Panel Compose directory)
+      - name: Deploy via restricted SSH user (forced wows-deploy prod)
         if: steps.check.outputs.ready == 'true'
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_PORT: ${{ secrets.VPS_PORT || 22 }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-          VPS_COMPOSE_DIR: ${{ secrets.VPS_COMPOSE_DIR }}
+          VPS_DEPLOY_KEY_PROD: ${{ secrets.VPS_DEPLOY_KEY_PROD }}
+          VPS_DEPLOY_USER: ${{ vars.VPS_DEPLOY_USER }}
         run: |
           set -euo pipefail
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_DEPLOY_KEY_PROD" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
           trap 'rm -f ~/.ssh/deploy_key' EXIT
 
           ssh -i ~/.ssh/deploy_key \
-              -p "${VPS_PORT}" \
+              -p "${VPS_PORT:-22}" \
               -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile=~/.ssh/known_hosts \
               -o BatchMode=yes \
-              "${VPS_USER}@${VPS_HOST}" \
-              bash -s -- "${VPS_COMPOSE_DIR}" <<'REMOTE'
-          set -euo pipefail
-          COMPOSE_DIR="$1"
-          # Pull before recreating container (no `compose down`) for reduced-downtime rollout
-          if sudo -n true 2>/dev/null; then
-            sudo mkdir -p "${COMPOSE_DIR}/data"
-            sudo chown -R 10001:10001 "${COMPOSE_DIR}/data"
-            sudo bash -c 'cd "$1" && docker compose pull && docker compose up -d --remove-orphans && docker compose ps' _ "${COMPOSE_DIR}"
-          else
-            mkdir -p "${COMPOSE_DIR}/data"
-            cd "${COMPOSE_DIR}"
-            docker compose pull
-            docker compose up -d --remove-orphans
-            docker compose ps
-          fi
-          REMOTE
+              "${VPS_DEPLOY_USER}@${VPS_HOST}"
 
   deploy-staging:
     name: Deploy Staging to Oracle ARM VPS via SSH
@@ -337,89 +320,37 @@ jobs:
         id: check
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_COMPOSE_DIR: ${{ secrets.VPS_COMPOSE_DIR }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_DEPLOY_KEY_STAGING: ${{ secrets.VPS_DEPLOY_KEY_STAGING }}
+          VPS_DEPLOY_USER: ${{ vars.VPS_DEPLOY_USER }}
         run: |
-          if [ -z "$VPS_HOST" ] || [ -z "$VPS_SSH_KEY" ] || [ -z "$VPS_COMPOSE_DIR" ] || [ -z "$VPS_KNOWN_HOSTS" ]; then
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_KNOWN_HOSTS" ] || [ -z "$VPS_DEPLOY_KEY_STAGING" ] || [ -z "$VPS_DEPLOY_USER" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping staging SSH deploy: configure VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS, VPS_COMPOSE_DIR repo secrets."
+            echo "Skipping staging SSH deploy: configure VPS_HOST, VPS_KNOWN_HOSTS, VPS_DEPLOY_KEY_STAGING, and VPS_DEPLOY_USER (repo variable)."
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy staging via native OpenSSH (1Panel Compose directory)
+      - name: Deploy staging via restricted SSH user (forced wows-deploy staging)
         if: steps.check.outputs.ready == 'true'
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_PORT: ${{ secrets.VPS_PORT || 22 }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-          VPS_COMPOSE_DIR: ${{ secrets.VPS_COMPOSE_DIR }}
+          VPS_DEPLOY_KEY_STAGING: ${{ secrets.VPS_DEPLOY_KEY_STAGING }}
+          VPS_DEPLOY_USER: ${{ vars.VPS_DEPLOY_USER }}
         run: |
           set -euo pipefail
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_DEPLOY_KEY_STAGING" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
           trap 'rm -f ~/.ssh/deploy_key' EXIT
 
           ssh -i ~/.ssh/deploy_key \
-              -p "${VPS_PORT}" \
+              -p "${VPS_PORT:-22}" \
               -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile=~/.ssh/known_hosts \
               -o BatchMode=yes \
-              "${VPS_USER}@${VPS_HOST}" \
-              bash -s -- "${VPS_COMPOSE_DIR}" <<'REMOTE'
-          set -euo pipefail
-          COMPOSE_DIR="$1"
-          STAGING_DIR="${COMPOSE_DIR%/}-staging"
-          LEGACY_DIR="${COMPOSE_DIR%/}-dev"
-
-          USE_SUDO=false
-          if sudo -n true 2>/dev/null; then
-            USE_SUDO=true
-          fi
-
-          run_priv() {
-            if [ "${USE_SUDO}" = "true" ]; then
-              sudo -n "$@"
-            else
-              "$@"
-            fi
-          }
-
-          # One-time cleanup of legacy auto-generated *-dev snapshot copy
-          if run_priv test -f "${LEGACY_DIR}/docker-compose.yml"; then
-            run_priv bash -c 'cd "$1" && docker compose down --remove-orphans' _ "${LEGACY_DIR}"
-            run_priv rm -rf "${LEGACY_DIR}"
-            echo "Removed legacy staging compose stack and directory: ${LEGACY_DIR}"
-          fi
-
-          if ! run_priv test -f "${STAGING_DIR}/docker-compose.yml"; then
-            echo "::warning::Staging compose project not found at ${STAGING_DIR}; create it in 1Panel (Containers → Compose, name wows-gamevox-bot-staging). Skipping staging deploy."
-            exit 0
-          fi
-
-          # Pull :dev image and update staging container
-          run_priv bash -c 'cd "$1" && docker compose pull && docker compose up -d --remove-orphans' _ "${STAGING_DIR}"
-
-          # Wait for staging health check (up to 90s)
-          HEALTHY=false
-          DEADLINE=$((SECONDS + 90))
-          while [ "${SECONDS}" -lt "${DEADLINE}" ]; do
-            if HEALTH_RESP=$(curl -fsS --max-time 3 http://127.0.0.1:18086/healthz 2>/dev/null); then
-              echo "Staging health check passed: ${HEALTH_RESP}"
-              HEALTHY=true
-              break
-            fi
-            sleep 2
-          done
-          if [ "${HEALTHY}" != "true" ]; then
-            echo "Staging health check failed after 90s; container status:" >&2
-            run_priv bash -c 'cd "$1" && docker compose ps' _ "${STAGING_DIR}" >&2 || true
-            exit 1
-          fi
-          REMOTE
+              "${VPS_DEPLOY_USER}@${VPS_HOST}"
