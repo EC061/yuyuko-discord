@@ -14,7 +14,7 @@ from wows_bot.clients.wg_api import WGApiClient, WGApiError
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Language, Realm, Settings, normalize_realm
 from wows_bot.db.accounts_repo import AccountsRepository
-from wows_bot.db.repository import Repository, ShipMeta
+from wows_bot.db.repository import AccountAlreadyBoundError, Repository, ShipMeta
 from wows_bot.i18n import I18n
 from wows_bot.services.queries import (
     AmbiguousShipError,
@@ -385,14 +385,26 @@ class WoWSDiscordBot(discord.Client):
             real_nick = str(chosen["nickname"])
             auto_ch = self._get_bound_channel_id(guild_id)
 
-            self.repo.bind_account(
-                discord_user_id=user_id,
-                realm=realm,
-                account_id=aid,
-                nickname=real_nick,
-                guild_id=guild_id,
-                auto_post_channel_id=auto_ch if guild_id else None,
-            )
+            try:
+                self.repo.bind_account(
+                    discord_user_id=user_id,
+                    realm=realm,
+                    account_id=aid,
+                    nickname=real_nick,
+                    guild_id=guild_id,
+                    auto_post_channel_id=auto_ch if guild_id else None,
+                )
+            except AccountAlreadyBoundError:
+                await self._safe_reply(
+                    message,
+                    self.i18n.t(
+                        "bot.bind_already_bound",
+                        lang=lang,
+                        realm=self.i18n.t(f"realms.{realm}", lang=lang),
+                        nickname=real_nick,
+                    ),
+                )
+                return
             if self.repo.dbm.poll_queue is not None:
                 self.repo.dbm.poll_queue.enqueue(
                     {"type": "fetch_player_diff", "realm": realm, "account_id": aid, "nickname": real_nick}

@@ -20,7 +20,7 @@ const REPLAY_KEY: [u8; 16] = [
     0x29, 0xB7, 0xC9, 0x09, 0x38, 0x3F, 0x84, 0x88, 0xFA, 0x98, 0xEC, 0x4E, 0x13, 0x19, 0x79, 0xFB,
 ];
 const MAX_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RESULTS_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
