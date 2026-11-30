@@ -17,7 +17,7 @@ from wows_bot.clients.pr_source import PRSourceClient
 from wows_bot.clients.wg_api import WGApiClient, WGApiError, sanitize_wg_icon_url
 from wows_bot.config import Settings
 from wows_bot.db.repository import BattleRecordInput, Repository, ShipMeta
-from wows_bot.db.schema import MIGRATION_V1_SQL, MIGRATION_V2_SQL, DatabaseManager
+from wows_bot.db.schema import MIGRATION_V1_SQL, MIGRATION_V2_SQL, SCHEMA_VERSION, DatabaseManager
 from wows_bot.i18n import I18n
 from wows_bot.main import _run_healthcheck
 from wows_bot.services.poller import PollerService, ShipsStatsLagError
@@ -274,3 +274,26 @@ def test_me_subcommand_normalization_and_subscription_status(repo: Repository) -
     )
     assert repo.get_enabled_subscription_channels("na", 1001, guild_id="g1") == ["c1"]
     assert repo.get_enabled_subscription_channels("na", 1001, guild_id="g2") == []
+
+
+def test_schema_tolerates_newer_user_version(tmp_path: Path) -> None:
+    db_path = tmp_path / "newer_schema.db"
+    dbm = DatabaseManager(db_path, watch_interval_ms=10).open()
+    dbm.close()
+
+    future_version = SCHEMA_VERSION + 1
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(f"PRAGMA user_version = {future_version}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = DatabaseManager(db_path, watch_interval_ms=10).open()
+    try:
+        rows = reopened.db.query("PRAGMA user_version")
+        assert int(rows[0]["user_version"]) == future_version
+        assert reopened.poll_queue is not None
+        assert reopened.postgame_queue is not None
+    finally:
+        reopened.close()
