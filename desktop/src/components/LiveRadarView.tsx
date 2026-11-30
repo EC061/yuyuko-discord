@@ -702,8 +702,8 @@ export const LiveRadarView: React.FC<Props> = ({
                 <div className="font-semibold text-[var(--text-secondary)]">{zh ? "等待战斗开始" : "Waiting for battle"}</div>
                 <div className="max-w-[260px] leading-relaxed">
                   {zh
-                    ? "进入战斗加载界面后将自动监听 tempArenaInfo.json，或点击下方「打开Replay」加载历史录像。"
-                    : "Enter a battle to auto-detect tempArenaInfo.json, or click Open Replay below."}
+                    ? "进入战斗加载界面后将自动监听 tempArenaInfo.json，或点击右下角「录像」加载历史录像。"
+                    : "Enter a battle to auto-detect tempArenaInfo.json, or click Replay in the bottom-right corner."}
                 </div>
               </div>
             )}
@@ -913,9 +913,9 @@ export const LiveRadarView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Bottom Log Table + Action Buttons matching 海猴雷达 */}
-      <div className="shrink-0 grid grid-cols-12 gap-2.5 items-stretch">
-        <div className="card col-span-7 h-[84px] flex flex-col overflow-hidden text-[11px]">
+      {/* Bottom row: activity log under the team tables, action dock under the side panel (same column grid). */}
+      <div className="shrink-0 grid grid-cols-[minmax(0,1fr)_clamp(260px,26%,360px)] gap-2.5 items-stretch">
+        <div className="card h-[84px] min-w-0 flex flex-col overflow-hidden text-[11px]">
           <div className="flex items-center gap-1.5 px-2.5 py-1 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[10.5px] font-semibold text-[var(--text-muted)]">
             <ScrollText className="w-3 h-3" />
             {zh ? "运行日志" : "Activity Log"}
@@ -941,23 +941,30 @@ export const LiveRadarView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="col-span-5 flex items-center justify-end gap-1.5 flex-wrap">
-          <button onClick={onRefresh} disabled={busy} className="btn">
-            <RefreshCw className={`w-3.5 h-3.5 ${busy ? "animate-spin" : ""}`} />
-            {zh ? "刷新" : "Refresh"}
-          </button>
-          <button onClick={onOpenReplay} className="btn">
-            <FolderOpen className="w-3.5 h-3.5" />
-            {zh ? "打开Replay" : "Open Replay"}
-          </button>
-          <button onClick={handleScreenshot} className="btn" title={zh ? "截图保存" : "Save PNG"}>
-            <Camera className="w-3.5 h-3.5" />
-            {zh ? "截图" : "Capture"}
-          </button>
-          <button onClick={onOpenSettings} className="btn px-2.5" title={zh ? "设置" : "Settings"}>
-            <Settings className="w-3.5 h-3.5" />
-          </button>
-          <button onClick={onOpenPostGame} className="btn btn-primary">
+        <div className="card h-[84px] p-2 flex flex-col gap-1.5">
+          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))_auto] gap-1.5 flex-1 min-h-0">
+            <button onClick={onRefresh} disabled={busy} className="btn radar-action" title={zh ? "刷新对局数据" : "Refresh match data"}>
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${busy ? "animate-spin" : ""}`} />
+              <span className="truncate">{zh ? "刷新" : "Refresh"}</span>
+            </button>
+            <button onClick={onOpenReplay} className="btn radar-action" title={zh ? "打开历史录像" : "Open a replay file"}>
+              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{zh ? "录像" : "Replay"}</span>
+            </button>
+            <button onClick={handleScreenshot} className="btn radar-action" title={zh ? "截图保存" : "Save PNG"}>
+              <Camera className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{zh ? "截图" : "Capture"}</span>
+            </button>
+            <button
+              onClick={onOpenSettings}
+              className="btn radar-action w-[30px] !px-0"
+              title={zh ? "设置" : "Settings"}
+              aria-label={zh ? "设置" : "Settings"}
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <button onClick={onOpenPostGame} className="btn btn-primary radar-action w-full flex-1 min-h-0">
             <Trophy className="w-3.5 h-3.5" />
             {zh ? "战后总结" : "Post-Game"}
           </button>

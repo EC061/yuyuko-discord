@@ -11,10 +11,10 @@ export interface AppUpdaterState {
   total: number | null;
   error: string | null;
   lastCheckedAt: number | null;
-  bannerDismissed: boolean;
+  noticeDismissed: boolean;
   check: () => Promise<void>;
   install: () => Promise<void>;
-  dismissBanner: () => void;
+  dismissNotice: () => void;
 }
 
 /** 0–100, or null when the server didn't send Content-Length. */
@@ -30,7 +30,7 @@ export function formatBytes(n: number): string {
 }
 
 /**
- * Owns the whole update lifecycle so the top banner, sidebar button, and Settings card share one state.
+ * Owns the whole update lifecycle so the update pop-up, sidebar button, and Settings card share one state.
  * Checks silently after startup and periodically (every 10 minutes by default) in the background.
  */
 export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 60 * 1000): AppUpdaterState {
@@ -41,7 +41,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
   const [total, setTotal] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [noticeDismissed, setNoticeDismissed] = useState(false);
   const busyRef = useRef(false);
   const seenVersionRef = useRef<string | null>(null);
   const failedInstallVersionRef = useRef<string | null>(null);
@@ -77,7 +77,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
           setError(null);
           setPhase("available");
           if (!silent || isNewerDiscovery) {
-            setBannerDismissed(false);
+            setNoticeDismissed(false);
           }
         }
       } else {
@@ -129,7 +129,7 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
       failedInstallVersionRef.current = update.version;
       setError(String(e));
       setPhase("error");
-      setBannerDismissed(false);
+      setNoticeDismissed(false);
     } finally {
       busyRef.current = false;
     }
@@ -143,9 +143,9 @@ export function useAppUpdater(startupDelayMs = 3000, periodicIntervalMs = 10 * 6
     total,
     error,
     lastCheckedAt,
-    bannerDismissed,
+    noticeDismissed,
     check: () => runCheck(false),
     install,
-    dismissBanner: () => setBannerDismissed(true),
+    dismissNotice: () => setNoticeDismissed(true),
   };
 }

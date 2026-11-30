@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { ModeToggle, ThemePicker } from "./ThemeSwitcher";
 import { WowsPathNotice } from "./WowsPathNotice";
-import { UpdateProgressBar } from "./UpdateBanner";
+import { UpdateProgressBar } from "./UpdatePopup";
 import { MarkdownNotes } from "./MarkdownNotes";
 import { formatBytes, updateProgressPct, type AppUpdaterState } from "../lib/updater";
 import {
