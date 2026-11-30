@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
+import time
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -18,6 +21,9 @@ from wows_bot.services.stats_builder import (
     extract_mode_bucket,
     summarize_mode_across_ships,
 )
+
+RECENT_LIVE_TTL_SECONDS = 60.0
+RECENT_LIVE_MAX_ENTRIES = 256
 
 
 class QueryNotFoundError(LookupError):
@@ -45,7 +51,7 @@ class AmbiguousShipError(LookupError):
 
 
 class QueryService:
-    """Stateless orchestrator over Repository + WG API + Yuyuko Rank returning view dicts."""
+    """Orchestrator over Repository + WG API + Yuyuko Rank returning view dicts (short live-data cache only)."""
 
     def __init__(
         self,
@@ -56,6 +62,13 @@ class QueryService:
         self.repo = repo
         self.wg = wg
         self.yuyuko_rank = yuyuko_rank
+        # Short-lived cache of live WG data for the recent-stats view, so switching 1/3/7/30-day
+        # ranges is instant while a just-finished battle still shows up within a minute.
+        self._recent_live: OrderedDict[
+            tuple[str, int], tuple[float, list[dict[str, Any]], dict[str, Any] | None]
+        ] = OrderedDict()
+        # Concurrent cold-cache requests for the same account share one WG fetch.
+        self._recent_inflight: dict[tuple[str, int], asyncio.Task[Any]] = {}
 
     async def search_player(
         self,
@@ -108,8 +121,10 @@ class QueryService:
         if acc_info.get("hidden_profile"):
             raise HiddenProfileError(nick)
 
-        ships_stats = await self.wg.get_account_ships_stats(realm, account_id, priority=priority)
-        clan = await self.wg.get_account_clan(realm, account_id, priority=priority)
+        ships_stats, clan = await asyncio.gather(
+            self.wg.get_account_ships_stats(realm, account_id, priority=priority),
+            self.wg.get_account_clan(realm, account_id, priority=priority),
+        )
         ships_meta = self.repo.get_ships_map([int(s["ship_id"]) for s in ships_stats if s.get("ship_id")])
         expected_map = self.repo.get_pr_expected_map()
         return build_player_overview(
@@ -195,9 +210,8 @@ class QueryService:
         if baseline is None:
             return None
 
-        raw_ships = await self.wg.get_account_ships_stats(realm, account_id, priority=priority)
+        raw_ships, clan = await self._recent_live_data(realm, account_id, priority)
         cur_snaps = {int(e["ship_id"]): compact_ship_snapshot(e) for e in raw_ships if e.get("ship_id")}
-        clan = await self.wg.get_account_clan(realm, account_id, priority=priority)
         ships_meta = self.repo.get_ships_map(list(cur_snaps.keys()))
         expected_map = self.repo.get_pr_expected_map()
         return build_recent_stats_view(
@@ -213,6 +227,34 @@ class QueryService:
             expected_map=expected_map,
             lang=lang,
         )
+
+    async def _recent_live_data(
+        self, realm: Realm, account_id: int, priority: int
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        key = (realm, account_id)
+        hit = self._recent_live.get(key)
+        if hit is not None and hit[0] > time.monotonic():
+            self._recent_live.move_to_end(key)
+            return hit[1], hit[2]
+        task = self._recent_inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._fetch_recent_live(key, realm, account_id, priority))
+            self._recent_inflight[key] = task
+            task.add_done_callback(lambda _t: self._recent_inflight.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def _fetch_recent_live(
+        self, key: tuple[str, int], realm: Realm, account_id: int, priority: int
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        raw_ships, clan = await asyncio.gather(
+            self.wg.get_account_ships_stats(realm, account_id, priority=priority),
+            self.wg.get_account_clan(realm, account_id, priority=priority),
+        )
+        self._recent_live[key] = (time.monotonic() + RECENT_LIVE_TTL_SECONDS, raw_ships, clan)
+        self._recent_live.move_to_end(key)
+        while len(self._recent_live) > RECENT_LIVE_MAX_ENTRIES:
+            self._recent_live.popitem(last=False)
+        return raw_ships, clan
 
     def get_last_match_group(self, realm: Realm, account_id: int) -> dict[str, Any] | None:
         return self.repo.get_latest_match_group_for_account(realm, account_id)
