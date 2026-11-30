@@ -1,4 +1,4 @@
-name: Upstream & Contract Watcher
+name: "Daily → Check upstream & API changes"
 
 on:
   schedule:

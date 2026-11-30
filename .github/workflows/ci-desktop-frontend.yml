@@ -1,4 +1,4 @@
-name: Desktop Frontend CI
+name: "PR → Desktop UI tests"
 
 on:
   pull_request:

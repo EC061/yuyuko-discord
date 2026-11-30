@@ -1,4 +1,4 @@
-name: Desktop Rust CI
+name: "PR → Desktop Rust tests"
 
 on:
   pull_request:

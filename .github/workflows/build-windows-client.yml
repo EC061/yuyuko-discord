@@ -1,4 +1,4 @@
-name: Build & Release Windows Desktop Client (Tauri v2)
+name: "main / dev → Build & release Windows app"
 
 on:
   push:
