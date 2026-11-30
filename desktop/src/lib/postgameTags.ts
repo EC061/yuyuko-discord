@@ -37,9 +37,25 @@ export const TAG_META: Record<TagId, TagMeta> = {
   underperformer: { zh: "失常", en: "Off Day", descZh: "实际评分大幅低于预测", descEn: "Well below prediction", color: "#f43f5e", emoji: "📉" },
   passenger: { zh: "打酱油", en: "Passenger", descZh: "伤害极低且无击杀", descEn: "Very low damage and no kills", color: "#a16207", emoji: "🧂" },
   sacrifice: { zh: "白给", en: "Donated", descZh: "阵亡且几乎没有产出", descEn: "Sunk with little impact", color: "#78716c", emoji: "🎁" },
+  citadel_king: { zh: "一发入魂", en: "Citadel King", descZh: "全场击穿核心区最多", descEn: "Most citadel hits in the match", color: "#b91c1c", emoji: "🎯" },
+  arsonist: { zh: "火神", en: "Arsonist", descZh: "全场点燃次数最多", descEn: "Set the most fires in the match", color: "#ea580c", emoji: "🔥" },
+  flood_lord: { zh: "水漫金山", en: "Flood Lord", descZh: "全场造成进水最多", descEn: "Caused the most floods in the match", color: "#2563eb", emoji: "🌊" },
+  torpedo_ace: { zh: "雷神", en: "Torpedo Ace", descZh: "全场鱼雷伤害最高", descEn: "Most torpedo damage in the match", color: "#0891b2", emoji: "🐟" },
+  sharpshooter: { zh: "神枪手", en: "Sharpshooter", descZh: "主炮命中率全场最高", descEn: "Best main-battery accuracy in the match", color: "#0d9488", emoji: "🎳" },
+  brawler: { zh: "副炮狂魔", en: "Brawler", descZh: "全场副炮伤害最高", descEn: "Most secondary damage in the match", color: "#9333ea", emoji: "🔫" },
+  cap_king: { zh: "占点王", en: "Cap King", descZh: "全场占点 / 协助占点最多", descEn: "Most captures and capture assists", color: "#16a34a", emoji: "🏁" },
+  iron_wall: { zh: "铁壁", en: "Iron Wall", descZh: "全场承受伤害最多且存活", descEn: "Took the most damage and survived", color: "#475569", emoji: "🧱" },
+  speedrun: { zh: "秒沉", en: "Speedrun", descZh: "开局 3 分钟内被击沉", descEn: "Sunk within the first 3 minutes", color: "#be123c", emoji: "🧨" },
+  pacifist: { zh: "零输出", en: "Pacifist", descZh: "整局没有造成任何伤害", descEn: "Dealt no damage all battle", color: "#57534e", emoji: "🕊️" },
 };
 
 const PLANE_THRESHOLD = 12;
+const MIN_ACCURACY_SHOTS = 40;
+const SPEEDRUN_SECONDS = 180;
+
+const ribbon = (p: RadarPlayer, ...names: string[]) =>
+  names.reduce((sum, n) => sum + (p.actual_ribbons?.[n] ?? 0), 0);
+const dmgOf = (p: RadarPlayer, cat: string) => p.actual_damage_breakdown?.[cat] ?? 0;
 
 function isExact(p: RadarPlayer): boolean {
   return p.post_status === "exact" && p.actual_rating !== null && !p.is_bot;
@@ -109,6 +125,35 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
     if ((p.actual_planes ?? 0) >= PLANE_THRESHOLD) add(p, "sky_shield", 55 + Math.min(10, (p.actual_planes ?? 0) - PLANE_THRESHOLD));
   }
 
+  // Replay-only badges (need ribbons / damage split / time alive).
+  const replay = exact.filter((p) => p.post_source === "replay");
+  if (replay.length > 0) {
+    add(leader(replay, (p) => ribbon(p, "citadel"), 2), "citadel_king", 74);
+    add(leader(replay, (p) => ribbon(p, "burn"), 3), "arsonist", 64);
+    add(leader(replay, (p) => ribbon(p, "flood"), 2), "flood_lord", 64);
+    add(leader(replay, (p) => dmgOf(p, "torpedo"), 15000), "torpedo_ace", 66);
+    add(leader(replay, (p) => dmgOf(p, "secondary"), 10000), "brawler", 62);
+    add(
+      leader(
+        replay.filter((p) => (p.actual_shots_main ?? 0) >= MIN_ACCURACY_SHOTS),
+        (p) => Math.round(((p.actual_hits_main ?? 0) / (p.actual_shots_main || 1)) * 1000),
+        1
+      ),
+      "sharpshooter",
+      61
+    );
+    add(leader(replay, (p) => ribbon(p, "base_capture", "base_capture_assist"), 2), "cap_king", 63);
+    add(leader(replay.filter((p) => p.actual_survived), (p) => p.actual_damage_received ?? 0, 30000), "iron_wall", 57);
+    const duration = Math.max(...replay.map((p) => p.actual_life_time_sec ?? 0));
+    for (const p of replay) {
+      const alive = p.actual_life_time_sec ?? 0;
+      if (p.actual_survived === false && alive > 0 && alive < SPEEDRUN_SECONDS && duration > SPEEDRUN_SECONDS * 2) {
+        add(p, "speedrun", 66);
+      }
+      if ((p.actual_damage ?? 0) === 0) add(p, "pacifist", 62);
+    }
+  }
+
   for (const team of [friendlyRows, enemyRows]) {
     if (team.length === 0) continue;
     const dmgMedian = median(team.map((p) => p.actual_damage ?? 0));
@@ -139,7 +184,7 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
   return out;
 }
 
-const NEGATIVE = new Set<TagId>(["upset", "underperformer", "passenger", "sacrifice"]);
+const NEGATIVE = new Set<TagId>(["upset", "underperformer", "passenger", "sacrifice", "speedrun", "pacifist"]);
 
 export function tagsFor(map: Map<string, PlayerTag[]>, p: RadarPlayer): PlayerTag[] {
   return map.get(keyOf(p)) ?? [];

@@ -183,6 +183,17 @@ export async function parseReplayFile(filePath: string): Promise<ParsedArenaInfo
   throw new Error("Replay file parsing requires the desktop runtime.");
 }
 
+export interface ReplayBattleResults {
+  client_version: string;
+  results: Record<string, unknown>;
+}
+
+/** Exact end-of-battle results from a finished replay; `null` when the replay has none (left early). */
+export async function readReplayBattleResults(filePath: string): Promise<ReplayBattleResults | null> {
+  if (isTauriRuntime()) return tauriInvoke<ReplayBattleResults | null>("read_replay_battle_results", { filePath });
+  return null;
+}
+
 export async function pickDirectoryDialog(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
@@ -202,13 +213,17 @@ export async function pickReplayFileDialog(): Promise<string | null> {
 
 export async function listenWowsEvents(
   onArena: (arena: ParsedArenaInfo) => void,
-  onBattleEnded: (source: string) => void
+  onBattleEnded: (source: string) => void,
+  onReplayFinished?: (replayPath: string) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const un1 = await listen<ParsedArenaInfo>("wows://arena-detected", (ev) => onArena(ev.payload));
   const un2 = await listen<string>("wows://battle-ended", (ev) => onBattleEnded(ev.payload));
-  const un3 = await listen<string>("wows://replay-created", (ev) => onBattleEnded(ev.payload));
+  const un3 = await listen<string>("wows://replay-created", (ev) => {
+    onBattleEnded(ev.payload);
+    onReplayFinished?.(ev.payload);
+  });
   return () => {
     un1();
     un2();

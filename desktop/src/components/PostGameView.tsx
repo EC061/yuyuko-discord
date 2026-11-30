@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import { RefreshCw, TrendingUp, TrendingDown, Ban, Info, Clock, Trophy, ArrowRight, ShieldCheck, Swords, Inbox } from "lucide-react";
 import { formatCompactNumber, formatTier, shipDisplayName, showsPrediction } from "../lib/radarMath";
+import { damageSegments, formatDuration, isReplaySourced } from "../lib/replayStats";
 import { computeMatchTags, tagsFor } from "../lib/postgameTags";
 import { SquadSpotlight, TagPill } from "./PostGameSpotlight";
 import type { Lang, LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
@@ -173,6 +174,8 @@ export const PostGameView: React.FC<Props> = ({
     [match]
   );
 
+  const hasReplay = match?.coverage?.result_source === "replay";
+
   function renderTeamBoard(side: "friendly" | "enemy", rows: RadarPlayer[]) {
     const agg = side === "friendly" ? match?.summary.friendly : match?.summary.enemy;
     const title = side === "friendly" ? (zh ? "友方战后榜单" : "Friendly Post-Game") : zh ? "敌方战后榜单" : "Enemy Post-Game";
@@ -191,9 +194,15 @@ export const PostGameView: React.FC<Props> = ({
               )}
             </span>
           </span>
-          <span className="text-[11px] text-[var(--text-muted)]">
-            {zh ? "预测 → 实际 (0-10) · 差值 Δ" : "Predicted → Actual (0-10) · Δ"}
-          </span>
+          {match?.coverage?.result_source === "replay" && (
+            <span
+              className="chip"
+              style={{ color: "var(--success)", background: "color-mix(in srgb, var(--success) 12%, transparent)" }}
+              title={zh ? "数据来自录像结算，单局精确" : "From replay battle results: exact, single battle"}
+            >
+              {zh ? "录像数据" : "Replay data"}
+            </span>
+          )}
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
@@ -204,6 +213,12 @@ export const PostGameView: React.FC<Props> = ({
                 <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "击杀" : "Frags"}</th>
                 <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "点亮" : "Spot"}</th>
                 <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "潜在" : "Pot"}</th>
+                {hasReplay && (
+                  <>
+                    <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "承伤" : "Taken"}</th>
+                    <th className="text-right font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "存活" : "Alive"}</th>
+                  </>
+                )}
                 <th className="text-center font-semibold px-1.5 py-1.5 whitespace-nowrap">{zh ? "预测 → 实际" : "Pred → Act"}</th>
                 <th className="text-center font-semibold px-1.5 py-1.5 whitespace-nowrap">Δ</th>
               </tr>
@@ -273,7 +288,16 @@ export const PostGameView: React.FC<Props> = ({
                         </div>
                       )}
                     </td>
-                    <td className="px-1.5 py-1.5 text-right tnum font-semibold whitespace-nowrap">
+                    <td
+                      className="px-1.5 py-1.5 text-right tnum font-semibold whitespace-nowrap"
+                      title={
+                        isReplaySourced(p)
+                          ? damageSegments(p)
+                              .map((seg) => `${zh ? seg.zh : seg.en} ${seg.value.toLocaleString()}`)
+                              .join(" · ")
+                          : undefined
+                      }
+                    >
                       {p.actual_damage !== null ? p.actual_damage.toLocaleString() : "-"}
                     </td>
                     <td className="px-1.5 py-1.5 text-right tnum whitespace-nowrap">{p.actual_frags ?? "-"}</td>
@@ -283,6 +307,23 @@ export const PostGameView: React.FC<Props> = ({
                     <td className="px-1.5 py-1.5 text-right tnum text-[var(--text-secondary)] whitespace-nowrap">
                       {formatCompactNumber(p.actual_potential)}
                     </td>
+                    {hasReplay && (
+                      <>
+                        <td className="px-1.5 py-1.5 text-right tnum text-[var(--text-secondary)] whitespace-nowrap">
+                          {isReplaySourced(p) ? formatCompactNumber(p.actual_damage_received) : "-"}
+                        </td>
+                        <td
+                          className="px-1.5 py-1.5 text-right tnum whitespace-nowrap"
+                          style={{ color: p.actual_survived ? "var(--success)" : "var(--text-secondary)" }}
+                        >
+                          {!isReplaySourced(p)
+                            ? "-"
+                            : p.actual_survived
+                              ? "✓"
+                              : formatDuration(p.actual_life_time_sec)}
+                        </td>
+                      </>
+                    )}
                     <td className="px-1.5 py-1.5 whitespace-nowrap">
                       <div className="flex items-center justify-center gap-1">
                         <ScoreBadge value={showsPrediction(p) ? p.predicted_rating : null} muted />

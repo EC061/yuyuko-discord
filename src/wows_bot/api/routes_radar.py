@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from wows_bot.api.app import ApiContainer, get_approved_account, get_container
 from wows_bot.config import normalize_realm
 from wows_bot.db.accounts_repo import AppAccount
+from wows_bot.services.replay_results import ReplayResultsError
 
 router = APIRouter(prefix="/radar", tags=["radar"])
 
@@ -148,3 +149,40 @@ async def trigger_postgame(
     if match is None:
         raise HTTPException(status_code=404, detail="match_not_found")
     return {"queued": queued, "status": match["status"]}
+
+
+class ReplayResultsRequest(BaseModel):
+    client_version: str = Field(min_length=3, max_length=64)
+    results: dict[str, Any]
+
+
+@router.post("/matches/{match_id}/replay-results")
+async def upload_replay_results(
+    match_id: str,
+    body: ReplayResultsRequest,
+    account: AppAccount = Depends(get_approved_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Exact end-of-battle results extracted from the uploader's own `.wowsreplay`."""
+    if not container.auth.rate_limiter.allow(f"replay_results:{account.id}", limit=20, window_seconds=3600):
+        raise HTTPException(status_code=429, detail="replay_results_quota_exceeded")
+    players = body.results.get("playersPublicInfo")
+    if not isinstance(players, dict) or not (1 <= len(players) <= 64):
+        raise HTTPException(status_code=422, detail="invalid_replay_results")
+    lang = container.repo.resolve_language(
+        user_id=account.binding_owner_id,
+        fallback=container.settings.default_language,
+    )
+    try:
+        match = await container.radar.ingest_replay_results(
+            match_id=match_id,
+            owner_account_id=account.id,
+            client_version=body.client_version,
+            results=body.results,
+            lang=lang,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="match_not_found") from exc
+    except ReplayResultsError as exc:
+        raise HTTPException(status_code=422, detail=f"replay_results_rejected:{exc}") from exc
+    return {"match": match}

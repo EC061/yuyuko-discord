@@ -104,7 +104,14 @@ async def run_app(settings: Settings) -> None:
     events = EventBus()
     mailer = MailerService(settings)
     auth = AuthService(settings, accounts_repo, mailer)
-    radar = RadarService(repo, accounts_repo, wg, events, default_guild_id=settings.default_guild_id)
+    radar = RadarService(
+        repo,
+        accounts_repo,
+        wg,
+        events,
+        default_guild_id=settings.default_guild_id,
+        constants_cache_dir=settings.data_dir / "wows_constants",
+    )
     renderer = CardRenderer(settings, i18n)
     poller = PollerService(settings, repo, wg, pr_client)
 

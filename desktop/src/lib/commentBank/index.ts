@@ -12,6 +12,9 @@ import { TAGS_B } from "./tagsB";
 import { TAGS_C } from "./tagsC";
 import { TAGS_D } from "./tagsD";
 import { TAGS_E } from "./tagsE";
+import { TAGS_F } from "./tagsF";
+import { TAGS_G } from "./tagsG";
+import { TAGS_H } from "./tagsH";
 import type { Bucket, Line, Outcome, ShipClass, TagId, Tone } from "./types";
 
 export * from "./types";
@@ -23,7 +26,7 @@ export const OPENERS: Record<Outcome, Record<Bucket, Line[]>> = {
   other: OPENERS_OTHER,
 };
 
-export const TAG_LINES: Partial<Record<TagId, Line[]>> = { ...TAGS_A, ...TAGS_B, ...TAGS_C, ...TAGS_D, ...TAGS_E };
+export const TAG_LINES: Partial<Record<TagId, Line[]>> = { ...TAGS_A, ...TAGS_B, ...TAGS_C, ...TAGS_D, ...TAGS_E, ...TAGS_F, ...TAGS_G, ...TAGS_H };
 
 export const SHIP_LINES: Record<ShipClass, Record<Tone, Line[]>> = {
   Destroyer: SHIP_DESTROYER,

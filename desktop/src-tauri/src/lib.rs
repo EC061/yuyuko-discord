@@ -1,4 +1,5 @@
 mod auth_vault;
+mod replay_results;
 mod wows;
 
 use auth_vault::{ApiResponseEnvelope, AuthVault};
@@ -9,7 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_window_state::StateFlags;
 use wows::{
     auto_detect_wows_dir, inspect_wows_dir, read_arena_file_with_retry, read_replay_header_file,
-    reject_unc_or_device_path, ParsedArenaInfo, ReplayWatcherState, WowsPathStatus,
+    reject_unc_or_device_path, validate_replay_path, ParsedArenaInfo, ReplayWatcherState, WowsPathStatus,
 };
 
 #[tauri::command]
@@ -129,6 +130,27 @@ fn window_state_flags() -> StateFlags {
 /// (e.g. a crash during module load), show the window anyway so the app never appears to "not open".
 const REVEAL_FALLBACK: Duration = Duration::from_secs(5);
 
+/// Exact end-of-battle results from a finished replay (`None` = no results packet).
+/// Retries briefly because WoWS may still be flushing the file when the watcher fires.
+#[tauri::command]
+async fn read_replay_battle_results(file_path: String) -> Result<Option<replay_results::ReplayBattleResults>, String> {
+    let path = validate_replay_path(&file_path)?;
+    for attempt in 0..4 {
+        let p = path.clone();
+        let res = tokio::task::spawn_blocking(move || replay_results::extract_from_file(&p))
+            .await
+            .map_err(|e| format!("Task join failed: {e}"))?;
+        match res {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) | Err(_) if attempt < 3 => {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            }
+            other => return other,
+        }
+    }
+    Ok(None)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -169,6 +191,7 @@ pub fn run() {
             stop_wows_watcher,
             read_current_arena,
             parse_replay_file,
+            read_replay_battle_results,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WoWS Stats Police desktop client");
