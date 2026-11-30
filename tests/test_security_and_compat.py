@@ -17,7 +17,7 @@ from wows_bot.clients.pr_source import PRSourceClient
 from wows_bot.clients.wg_api import WGApiClient, WGApiError, sanitize_wg_icon_url
 from wows_bot.config import Settings
 from wows_bot.db.repository import BattleRecordInput, Repository, ShipMeta
-from wows_bot.db.schema import MIGRATION_V1_SQL, MIGRATION_V2_SQL, DatabaseManager
+from wows_bot.db.schema import MIGRATION_V1_SQL, MIGRATION_V2_SQL, SCHEMA_VERSION, DatabaseManager
 from wows_bot.i18n import I18n
 from wows_bot.main import _run_healthcheck
 from wows_bot.services.poller import PollerService, ShipsStatsLagError
@@ -336,3 +336,96 @@ async def test_recent_live_data_dedupes_and_is_bounded(monkeypatch: pytest.Monke
     for aid in range(10):
         await qs._recent_live_data("na", aid, 0)
     assert len(qs._recent_live) == 3
+
+
+def test_schema_tolerates_newer_user_version(tmp_path: Path) -> None:
+    db_path = tmp_path / "newer_schema.db"
+    dbm = DatabaseManager(db_path, watch_interval_ms=10).open()
+    dbm.close()
+
+    future_version = SCHEMA_VERSION + 1
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(f"PRAGMA user_version = {future_version}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = DatabaseManager(db_path, watch_interval_ms=10).open()
+    try:
+        rows = reopened.db.query("PRAGMA user_version")
+        assert int(rows[0]["user_version"]) == future_version
+        assert reopened.poll_queue is not None
+        assert reopened.postgame_queue is not None
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_workers_disabled_skips_worker_and_reports_healthz(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from wows_bot import main as main_mod
+
+    monkeypatch.setenv("WORKERS_ENABLED", "false")
+    env_settings = Settings(data_dir=tmp_path, db_path=tmp_path / "env_check.db")
+    assert env_settings.workers_enabled is False
+
+    db_path = tmp_path / "api_only.db"
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=db_path,
+        discord_enabled=False,
+        api_enabled=True,
+        workers_enabled=False,
+        jwt_secret="x" * 32,
+    )
+
+    def _forbid_worker(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("WorkerRunner must not be constructed when workers_enabled=False")
+
+    async def _noop_async(_self: object) -> None:
+        return None
+
+    observed_health: dict[str, object] = {}
+
+    async def _fake_serve(self: object) -> None:
+        app = self.config.app  # type: ignore[attr-defined]
+        with TestClient(app) as client:
+            resp = client.get("/healthz")
+            assert resp.status_code == 200
+            observed_health.update(resp.json())
+
+    monkeypatch.setattr(main_mod, "WorkerRunner", _forbid_worker)
+    monkeypatch.setattr(main_mod.CardRenderer, "start", _noop_async)
+    monkeypatch.setattr(main_mod.CardRenderer, "close", _noop_async)
+    monkeypatch.setattr(main_mod.uvicorn.Server, "serve", _fake_serve)
+
+    await main_mod.run_app(settings)
+
+    assert observed_health == {
+        "status": "ok",
+        "db": "ok",
+        "api": "ok",
+        "worker": "disabled",
+        "discord": "disabled",
+    }
+
+    # No heartbeat written when workers are disabled, and healthcheck succeeds even with stale heartbeat
+    conn = sqlite3.connect(str(db_path))
+    try:
+        hb = conn.execute("SELECT value FROM metadata WHERE key = 'heartbeat'").fetchone()
+        assert hb is None
+        conn.execute(
+            "INSERT INTO metadata (key, value, updated_at) VALUES ('heartbeat', 'ok', ?)",
+            (int(time.time()) - 600,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert _run_healthcheck(settings) == 0
+    assert _run_healthcheck(Settings(data_dir=tmp_path, db_path=db_path, workers_enabled=True)) == 1

@@ -374,7 +374,8 @@ jobs:
               bash -s -- "${VPS_COMPOSE_DIR}" <<'REMOTE'
           set -euo pipefail
           COMPOSE_DIR="$1"
-          STAGING_DIR="${COMPOSE_DIR%/}-dev"
+          STAGING_DIR="${COMPOSE_DIR%/}-staging"
+          LEGACY_DIR="${COMPOSE_DIR%/}-dev"
 
           USE_SUDO=false
           if sudo -n true 2>/dev/null; then
@@ -389,55 +390,22 @@ jobs:
             fi
           }
 
-          # 1. Prepare staging directory
-          run_priv mkdir -p "${STAGING_DIR}/data"
-
-          # 2. Copy compose file and override hardcoded container_name
-          run_priv cp "${COMPOSE_DIR}/docker-compose.yml" "${STAGING_DIR}/docker-compose.yml"
-          run_priv sed -i -E 's/^([[:space:]]*container_name:[[:space:]]*).*/\1wows-discord-bot-dev/' "${STAGING_DIR}/docker-compose.yml"
-
-          # 3. Build staging .env from production .env without printing any values
-          run_priv bash -c '
-            set -euo pipefail
-            COMPOSE_DIR="$1"
-            STAGING_DIR="$2"
-            test -f "${COMPOSE_DIR}/.env"
-            TMP_ENV="${STAGING_DIR}/.env.tmp"
-            umask 077
-            rc=0
-            grep -vE "^[[:space:]]*(IMAGE_TAG|API_HOST_PORT|API_PUBLIC_URL|DISCORD_ENABLED|DISCORD_OAUTH_REDIRECT_URI|CONTAINER_NAME|LOG_LEVEL)=" "${COMPOSE_DIR}/.env" > "${TMP_ENV}" || rc=$?
-            if [ "$rc" -gt 1 ]; then
-              exit "$rc"
-            fi
-            printf "\n" >> "${TMP_ENV}"
-            printf "%s\n" \
-              "IMAGE_TAG=dev" \
-              "API_HOST_PORT=18086" \
-              "API_PUBLIC_URL=https://wows-dev.edwardcheng.net" \
-              "DISCORD_ENABLED=false" \
-              "DISCORD_OAUTH_REDIRECT_URI=https://wows-dev.edwardcheng.net/api/v1/auth/discord/callback" \
-              "CONTAINER_NAME=wows-discord-bot-dev" \
-              "LOG_LEVEL=DEBUG" >> "${TMP_ENV}"
-            chmod 600 "${TMP_ENV}"
-            mv "${TMP_ENV}" "${STAGING_DIR}/.env"
-          ' _ "${COMPOSE_DIR}" "${STAGING_DIR}"
-
-          # 4. Seed staging DB from a consistent online SQLite backup of production
-          if [ "$(run_priv docker inspect -f '{{.State.Running}}' wows-discord-bot 2>/dev/null || true)" = "true" ]; then
-            run_priv rm -f "${COMPOSE_DIR}/data/.staging-seed.db"
-            run_priv docker exec wows-discord-bot python -c "import sqlite3; s=sqlite3.connect('/data/wows_bot.db'); d=sqlite3.connect('/data/.staging-seed.db'); s.backup(d); d.close(); s.close()"
-            run_priv bash -c 'cd "$1" && docker compose stop || true' _ "${STAGING_DIR}"
-            run_priv bash -c 'rm -f "$1/data/wows_bot.db"*' _ "${STAGING_DIR}"
-            run_priv mv "${COMPOSE_DIR}/data/.staging-seed.db" "${STAGING_DIR}/data/wows_bot.db"
-          else
-            echo "Production container wows-discord-bot is not running; skipping DB seed and keeping existing staging data."
+          # One-time cleanup of legacy auto-generated *-dev snapshot copy
+          if run_priv test -f "${LEGACY_DIR}/docker-compose.yml"; then
+            run_priv bash -c 'cd "$1" && docker compose down --remove-orphans' _ "${LEGACY_DIR}"
+            run_priv rm -rf "${LEGACY_DIR}"
+            echo "Removed legacy staging compose stack and directory: ${LEGACY_DIR}"
           fi
-          run_priv chown -R 10001:10001 "${STAGING_DIR}/data"
 
-          # 5. Pull :dev image and start staging container
-          run_priv bash -c 'cd "$1" && docker compose pull && docker compose up -d --remove-orphans && docker compose ps' _ "${STAGING_DIR}"
+          if ! run_priv test -f "${STAGING_DIR}/docker-compose.yml"; then
+            echo "::warning::Staging compose project not found at ${STAGING_DIR}; create it in 1Panel (Containers → Compose, name wows-gamevox-bot-staging). Skipping staging deploy."
+            exit 0
+          fi
 
-          # 6. Wait for staging health check (up to 90s)
+          # Pull :dev image and update staging container
+          run_priv bash -c 'cd "$1" && docker compose pull && docker compose up -d --remove-orphans' _ "${STAGING_DIR}"
+
+          # Wait for staging health check (up to 90s)
           HEALTHY=false
           DEADLINE=$((SECONDS + 90))
           while [ "${SECONDS}" -lt "${DEADLINE}" ]; do
