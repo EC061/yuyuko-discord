@@ -514,11 +514,56 @@ html[data-chrome="frameless"] .chrome-safe-t {
   animation: wsp-sweep 2.4s linear infinite;
 }
 
+/* In-app update overlay (replaces the installer's progress window during auto-update). */
+@keyframes wsp-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes wsp-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes wsp-indeterminate {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(310%);
+  }
+}
+.update-overlay {
+  background: color-mix(in srgb, var(--bg-app) 72%, transparent);
+  backdrop-filter: blur(10px) saturate(1.1);
+  animation: wsp-overlay-in 0.2s ease-out both;
+}
+.update-overlay-card {
+  box-shadow:
+    0 24px 60px -12px rgba(2, 6, 23, 0.35),
+    0 0 0 1px color-mix(in srgb, var(--accent) 8%, transparent);
+  animation: wsp-card-in 0.26s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.update-overlay-indeterminate {
+  animation: wsp-indeterminate 1.2s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-in,
   .drawer-in,
   .update-popup,
-  .radar-sweep {
+  .radar-sweep,
+  .update-overlay,
+  .update-overlay-card,
+  .update-overlay-indeterminate {
     animation: none;
   }
 }

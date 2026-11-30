@@ -4,7 +4,9 @@ mod wows;
 use auth_vault::{ApiResponseEnvelope, AuthVault};
 use serde_json::Value;
 use std::path::PathBuf;
-use tauri::{AppHandle, State};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_window_state::StateFlags;
 use wows::{
     auto_detect_wows_dir, inspect_wows_dir, read_arena_file_with_retry, read_replay_header_file,
     reject_unc_or_device_path, ParsedArenaInfo, ReplayWatcherState, WowsPathStatus,
@@ -116,13 +118,41 @@ async fn parse_replay_file(file_path: String) -> Result<ParsedArenaInfo, String>
         .map_err(|e| format!("Task join failed: {e}"))?
 }
 
+/// Window geometry persisted across restarts (and across silent auto-updates). Visibility is deliberately
+/// excluded: the main window starts hidden and the frontend reveals it after its first render, so the
+/// window never flashes at the default position or with an unpainted webview.
+fn window_state_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
+/// Safety net for the hidden-at-startup main window: if the frontend fails before it can reveal itself
+/// (e.g. a crash during module load), show the window anyway so the app never appears to "not open".
+const REVEAL_FALLBACK: Duration = Duration::from_secs(5);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(window_state_flags())
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(REVEAL_FALLBACK).await;
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                });
+            }
+            Ok(())
+        })
         .manage(AuthVault::new())
         .manage(ReplayWatcherState::default())
         .invoke_handler(tauri::generate_handler![
