@@ -1665,6 +1665,52 @@ class AccountsRepository:
         )
         return [self._decode_live_match(r) for r in rows]
 
+    def list_recent_live_matches(self, realm: str, *, since: int) -> list[dict[str, Any]]:
+        """All owners' matches in a realm started after `since` (for cross-squad replay sharing)."""
+        rows = self.db.query(
+            "SELECT * FROM live_matches WHERE realm = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 500",
+            [realm, since],
+        )
+        return [self._decode_live_match(r) for r in rows]
+
+    def get_replay_results(self, roster_key: str) -> dict[str, Any] | None:
+        rows = self.db.query("SELECT results_json FROM radar_replay_results WHERE roster_key = ?", [roster_key])
+        return json.loads(rows[0]["results_json"]) if rows else None
+
+    def save_replay_results(
+        self,
+        roster_key: str,
+        *,
+        realm: str,
+        arena_unique_id: int,
+        game_build: int,
+        constants_build: int,
+        results: dict[str, Any],
+    ) -> None:
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                INSERT INTO radar_replay_results (
+                    roster_key, realm, arena_unique_id, game_build, constants_build,
+                    results_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(roster_key) DO UPDATE SET
+                    results_json = excluded.results_json,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    roster_key,
+                    realm,
+                    int(arena_unique_id),
+                    int(game_build),
+                    int(constants_build),
+                    json.dumps(results, separators=(",", ":")),
+                    now,
+                    now,
+                ],
+            )
+
     def prune_account_tables(self, *, live_match_days: int = 60, name_cache_days: int = 30) -> None:
         now = int(time.time())
         with self.db.transaction() as tx:
@@ -1682,6 +1728,10 @@ class AccountsRepository:
             )
             tx.execute(
                 "DELETE FROM live_matches WHERE created_at < ?",
+                [now - live_match_days * 86400],
+            )
+            tx.execute(
+                "DELETE FROM radar_replay_results WHERE created_at < ?",
                 [now - live_match_days * 86400],
             )
 

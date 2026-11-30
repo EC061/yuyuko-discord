@@ -4,6 +4,8 @@ import { CLOSERS, HIDDEN_LINES, OPENERS, PENDING_LINES, SHIP_LINES, TAG_LINES, M
 const ALL_TAGS: TagId[] = [
   "mvp", "svp", "damage_king", "scout_pro", "reaper", "tank", "sky_shield", "dark_horse",
   "overperformer", "all_rounder", "survivor", "upset", "underperformer", "passenger", "sacrifice",
+  "citadel_king", "arsonist", "flood_lord", "torpedo_ace", "sharpshooter", "brawler", "cap_king", "iron_wall",
+  "speedrun", "pacifist",
 ];
 
 const groups: Array<[string, Line[] | undefined]> = [

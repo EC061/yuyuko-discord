@@ -32,6 +32,16 @@ export type TagId =
   | "upset"
   | "underperformer"
   | "passenger"
-  | "sacrifice";
+  | "sacrifice"
+  | "citadel_king"
+  | "arsonist"
+  | "flood_lord"
+  | "torpedo_ace"
+  | "sharpshooter"
+  | "brawler"
+  | "cap_king"
+  | "iron_wall"
+  | "speedrun"
+  | "pacifist";
 
 export const MIN_VARIANTS = 100;

@@ -73,7 +73,7 @@ export function composeComment(
   const seed = `${matchId}:${p.nickname}`;
   const zh = lang === "zh";
 
-  if (p.hidden_profile || p.post_status === "hidden") {
+  if ((p.hidden_profile && p.post_status !== "exact") || p.post_status === "hidden") {
     return { text: pick(HIDDEN_LINES, seed, lang) ?? (zh ? "战绩已隐藏，深藏功与名。" : "Profile hidden — a mystery at sea."), tone: "neutral" };
   }
   if (p.post_status !== "exact" || p.actual_rating === null) {

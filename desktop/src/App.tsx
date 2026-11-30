@@ -42,6 +42,7 @@ import {
   listenWowsEvents,
   logoutSession,
   parseReplayFile,
+  readReplayBattleResults,
   pickDirectoryDialog,
   pickReplayFileDialog,
   readCurrentArena,
@@ -214,7 +215,8 @@ export const App: React.FC = () => {
   }, [loadAccountAndHistory]);
 
   const ingestArena = useCallback(
-    async (arena: ParsedArenaInfo, forceRefresh = false, skipPostgame = false) => {
+    async (arena: ParsedArenaInfo, forceRefresh = false, skipPostgame = false): Promise<LiveMatch | null> => {
+      let ingested: LiveMatch | null = null;
       setLastArena(arena);
       setRadarBusy(true);
       pushLog(
@@ -236,6 +238,7 @@ export const App: React.FC = () => {
       });
       setRadarBusy(false);
       if (res.ok && res.body?.match) {
+        ingested = res.body.match;
         setActiveMatch(res.body.match);
         pushLog(lang === "zh" ? "阶段一阵容已载入，正在流式补全单船与 0-10 预测评分..." : "Stage-1 roster loaded; streaming ship stats & 0-10 predictions...");
         const mRes = await apiRequest<{ matches: MatchSummaryItem[] }>("GET", "/api/v1/radar/matches?limit=25");
@@ -243,9 +246,47 @@ export const App: React.FC = () => {
       } else {
         pushLog(`❌ ${String((res.body as any)?.detail || `HTTP ${res.status}`)}`);
       }
+      return ingested;
     },
     [realm, lang, pushLog]
   );
+
+  // Exact results for every player (hidden profiles included) straight from the replay; the server
+  // shares them with every squadmate's copy of this match. Falls back to the WG API diff if absent.
+  const uploadReplayResults = useCallback(
+    async (filePath: string, matchId: string) => {
+      const zhNow = latestLangRef.current === "zh";
+      let found;
+      try {
+        found = await readReplayBattleResults(filePath);
+      } catch (e: any) {
+        pushLog(`⚠️ ${zhNow ? "读取录像结算失败" : "Reading replay results failed"}: ${String(e?.message ?? e)}`);
+        return;
+      }
+      if (!found) {
+        pushLog(
+          zhNow
+            ? "录像中没有战斗结算（可能提前退出），继续使用 WG API 战后数据。"
+            : "Replay has no battle results (left early?); using WG API post-game data."
+        );
+        return;
+      }
+      const res = await apiRequest<{ match: LiveMatch }>("POST", `/api/v1/radar/matches/${matchId}/replay-results`, {
+        client_version: found.client_version,
+        results: found.results,
+      });
+      if (res.ok && res.body?.match) {
+        const updated = res.body.match;
+        setActiveMatch((cur) => (cur && cur.id === matchId ? updated : cur));
+        pushLog(zhNow ? "✅ 已从录像载入全部玩家的精确战后数据。" : "✅ Exact post-game stats for all players loaded from replay.");
+      } else {
+        pushLog(`⚠️ ${zhNow ? "录像结算未采用" : "Replay results not used"}: ${String((res.body as any)?.detail || `HTTP ${res.status}`)}`);
+      }
+    },
+    [pushLog]
+  );
+  const latestUploadReplayRef = useRef(uploadReplayResults);
+  latestUploadReplayRef.current = uploadReplayResults;
 
   const handleLogout = useCallback(async () => {
     void stopWowsWatcher();
@@ -397,6 +438,10 @@ export const App: React.FC = () => {
             setTab("postgame");
           }
           void apiRequest("POST", `/api/v1/radar/matches/${cur.id}/finalize`);
+        },
+        (replayPath) => {
+          const cur = activeMatchRef.current;
+          if (cur) void latestUploadReplayRef.current(replayPath, cur.id);
         }
       );
       if (cancelled) {
@@ -480,8 +525,13 @@ export const App: React.FC = () => {
     if (!fp) return;
     try {
       const arena = await parseReplayFile(fp);
-      await ingestArena(arena, false, true);
-      setTab("radar");
+      const match = await ingestArena(arena, false, true);
+      if (match) {
+        await uploadReplayResults(fp, match.id);
+        setTab("postgame");
+      } else {
+        setTab("radar");
+      }
     } catch (e: any) {
       pushLog(`❌ Replay parse failed: ${String(e)}`);
     }

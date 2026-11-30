@@ -3,6 +3,7 @@ import { Ban, Clock, TrendingDown, TrendingUp, Sparkles } from "lucide-react";
 import { composeComment } from "../lib/postgameComments";
 import { TAG_META, tagsFor, type PlayerTag } from "../lib/postgameTags";
 import { formatCompactNumber, formatTier, shipDisplayName, showsPrediction } from "../lib/radarMath";
+import { damageSegments, formatDuration, isReplaySourced, mainAccuracy, topRibbons } from "../lib/replayStats";
 import type { Lang, RadarPlayer } from "../types";
 
 const HERO_TAGS = new Set(["mvp", "svp"]);
@@ -65,6 +66,10 @@ function SpotlightCard({
     comment.tone === "positive" ? "var(--success)" : comment.tone === "negative" ? "var(--danger)" : "var(--accent)";
   const ratingColor = p.actual_color || "var(--accent)";
   const delta = exact ? p.rating_delta : null;
+  const replay = exact && isReplaySourced(p);
+  const segments = replay ? damageSegments(p) : [];
+  const ribbons = replay ? topRibbons(p) : [];
+  const accuracy = replay ? mainAccuracy(p, 10) : null;
 
   return (
     <div
@@ -140,11 +145,69 @@ function SpotlightCard({
 
         {/* Compact stats */}
         {exact && (
-          <div className="grid grid-cols-4 gap-2 px-2.5 py-2 rounded-lg bg-[var(--bg-subtle)]">
+          <div className="grid grid-cols-4 gap-x-2 gap-y-1.5 px-2.5 py-2 rounded-lg bg-[var(--bg-subtle)]">
             <MiniStat label={zh ? "伤害" : "DMG"} value={formatCompactNumber(p.actual_damage)} />
             <MiniStat label={zh ? "击杀" : "Kills"} value={String(p.actual_frags ?? "-")} />
             <MiniStat label={zh ? "点亮" : "Spot"} value={formatCompactNumber(p.actual_spotting)} />
             <MiniStat label={zh ? "潜在" : "Tank"} value={formatCompactNumber(p.actual_potential)} />
+            {replay && (
+              <>
+                <MiniStat label={zh ? "承伤" : "Taken"} value={formatCompactNumber(p.actual_damage_received)} />
+                <MiniStat
+                  label={zh ? "存活" : "Alive"}
+                  value={p.actual_survived ? (zh ? "存活" : "Survived") : formatDuration(p.actual_life_time_sec)}
+                />
+                <MiniStat label={zh ? "命中率" : "Accuracy"} value={accuracy !== null ? `${accuracy}%` : "-"} />
+                <MiniStat label={zh ? "经验" : "XP"} value={formatCompactNumber(p.earned_xp ?? p.actual_xp)} />
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Damage by type (replay only) */}
+        {replay && segments.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="flex h-2 rounded-full overflow-hidden bg-[var(--bg-subtle)]">
+              {segments.map((seg) => (
+                <div
+                  key={seg.id}
+                  style={{ width: `${seg.pct}%`, background: seg.color }}
+                  title={`${zh ? seg.zh : seg.en} ${seg.value.toLocaleString()} (${seg.pct.toFixed(0)}%)`}
+                />
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10.5px] tnum text-[var(--text-secondary)]">
+              {segments.map((seg) => (
+                <span key={seg.id} className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span className="w-1.5 h-1.5 rounded-full" style={{ background: seg.color }} />
+                  {zh ? seg.zh : seg.en} {formatCompactNumber(seg.value)}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Ribbons + earnings (replay only) */}
+        {replay && (ribbons.length > 0 || p.earned_credits != null) && (
+          <div className="flex flex-wrap gap-1">
+            {ribbons.map((r) => (
+              <span
+                key={r.id}
+                className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-md text-[10.5px] font-semibold bg-[var(--bg-subtle)] text-[var(--text-secondary)] whitespace-nowrap"
+              >
+                {zh ? r.zh : r.en}
+                <span className="tnum font-bold text-[var(--text-primary)]">×{r.count}</span>
+              </span>
+            ))}
+            {p.earned_credits != null && (
+              <span
+                className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-md text-[10.5px] font-semibold whitespace-nowrap"
+                style={{ color: "var(--warning)", background: "color-mix(in srgb, var(--warning) 12%, transparent)" }}
+                title={zh ? "基础银币收入（未计维护费与加成）" : "Base credits earned (before service costs and boosts)"}
+              >
+                {zh ? "银币" : "Credits"} <span className="tnum font-bold">{formatCompactNumber(p.earned_credits)}</span>
+              </span>
+            )}
           </div>
         )}
       </div>

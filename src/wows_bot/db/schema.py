@@ -9,7 +9,7 @@ from pathlib import Path
 import honker
 from loguru import logger
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -341,11 +341,28 @@ MIGRATION_V4_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_live_matches_corr ON live_matches(correlation_key, started_at DESC)",
 )
 
+MIGRATION_V5_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS radar_replay_results (
+        roster_key TEXT PRIMARY KEY,
+        realm TEXT NOT NULL,
+        arena_unique_id INTEGER NOT NULL DEFAULT 0,
+        game_build INTEGER NOT NULL DEFAULT 0,
+        constants_build INTEGER NOT NULL DEFAULT 0,
+        results_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_created ON radar_replay_results(created_at)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
     3: MIGRATION_V3_SQL,
     4: MIGRATION_V4_SQL,
+    5: MIGRATION_V5_SQL,
 }
 
 

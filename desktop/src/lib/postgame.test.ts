@@ -136,3 +136,58 @@ describe("composeComment", () => {
     expect(ratingBucket(1)).toBe("bad");
   });
 });
+
+describe("replay-sourced badges", () => {
+  const rp = (o: Partial<RadarPlayer>) =>
+    exact({
+      post_source: "replay",
+      actual_rating: 5,
+      actual_damage: 50000,
+      actual_frags: 0,
+      actual_life_time_sec: 771,
+      actual_ribbons: {},
+      actual_damage_breakdown: { ap: 50000 },
+      actual_shots_main: 50,
+      actual_hits_main: 15,
+      actual_damage_received: 20000,
+      ...o,
+    });
+
+  it("awards ribbon, damage-type and accuracy leaders", () => {
+    const players = [
+      rp({ nickname: "Cit", actual_ribbons: { citadel: 4, burn: 1 } }),
+      rp({ nickname: "Fire", actual_ribbons: { burn: 7, base_capture: 2, base_capture_assist: 1 } }),
+      rp({ nickname: "Torp", actual_damage_breakdown: { torpedo: 60000, he: 5000 }, actual_ribbons: { flood: 3 } }),
+      rp({ nickname: "Sec", actual_damage_breakdown: { ap: 30000, secondary: 25000 } }),
+      rp({ nickname: "Aim", actual_shots_main: 100, actual_hits_main: 60 }),
+      rp({ nickname: "Wall", actual_damage_received: 150000, actual_survived: true }),
+      rp({ team: "enemy", nickname: "Early", actual_survived: false, actual_life_time_sec: 95 }),
+      rp({ team: "enemy", nickname: "Zero", actual_damage: 0, actual_damage_breakdown: {}, actual_shots_main: 0 }),
+    ];
+    const tags = computeMatchTags(players, "win");
+    const ids = (name: string) => tagsFor(tags, players.find((p) => p.nickname === name)!).map((t) => t.id);
+    expect(ids("Cit")).toContain("citadel_king");
+    expect(ids("Fire")).toContain("arsonist");
+    expect(ids("Fire")).toContain("cap_king");
+    expect(ids("Torp")).toContain("torpedo_ace");
+    expect(ids("Torp")).toContain("flood_lord");
+    expect(ids("Sec")).toContain("brawler");
+    expect(ids("Aim")).toContain("sharpshooter");
+    expect(ids("Wall")).toContain("iron_wall");
+    expect(ids("Early")).toContain("speedrun");
+    expect(ids("Zero")).toContain("pacifist");
+  });
+
+  it("never awards replay badges to WG-API rows", () => {
+    const players = [exact({ nickname: "Api", actual_rating: 6, actual_damage: 0, actual_ribbons: { citadel: 9 } })];
+    const ids = tagsFor(computeMatchTags(players, "win"), players[0]).map((t) => t.id);
+    expect(ids).not.toContain("citadel_king");
+    expect(ids).not.toContain("pacifist");
+  });
+
+  it("hidden players with replay data get a real review", () => {
+    const p = rp({ nickname: "Ghost", hidden_profile: true, predicted_rating: null, actual_rating: 7.8 });
+    const c = composeComment(p, [], "win", "m1", "zh");
+    expect(c.tone).not.toBe("neutral");
+  });
+});
