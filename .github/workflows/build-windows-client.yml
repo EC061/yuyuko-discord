@@ -23,9 +23,12 @@ on:
 permissions:
   contents: read
 
+# `main` releases are serialized workflow-wide. `dev` runs are NOT cancelled here: a backend-only
+# `dev` push would otherwise cancel an in-flight desktop build and then skip building itself.
+# The `release-dev` job carries its own concurrency group instead (see below).
 concurrency:
-  group: windows-client-${{ github.ref == 'refs/heads/main' && 'release' || github.ref_name }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
+  group: windows-client-${{ github.ref == 'refs/heads/main' && 'release' || format('{0}-{1}', github.ref_name, github.run_id) }}
+  cancel-in-progress: false
 
 env:
   # Keep in sync with desktop/src-tauri/rust-toolchain.toml and .github/workflows/ci-desktop-rust.yml
@@ -154,6 +157,12 @@ jobs:
         github.event_name == 'push' ||
         (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
       )
+    # Only runs that actually build a dev pre-release share this group, so a newer dev build supersedes
+    # an older one, while skipped (backend-only) runs never cancel anything. Serializing this job also
+    # keeps the per-version `-dev.<n>` counter (read from the published latest.json) race-free.
+    concurrency:
+      group: windows-client-dev-release
+      cancel-in-progress: true
     runs-on: windows-latest
     permissions:
       contents: write
@@ -203,7 +212,7 @@ jobs:
 
           # Derive the per-base dev counter from the currently published rolling `desktop-dev` latest.json
           # before build/publish overwrites it or post-publish cleanup prunes old assets.
-          # Workflow-level `concurrency` serializes dev runs with `cancel-in-progress`; a cancelled run
+          # The `release-dev` job concurrency group serializes dev builds with `cancel-in-progress`; a cancelled run
           # never publishes, so reading latest.json here is race-free and reusing an unpublished number is safe.
           $publishedVer = $null
           $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("desktop-dev-latest-" + [Guid]::NewGuid().ToString('N'))
