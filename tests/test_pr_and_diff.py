@@ -340,7 +340,7 @@ def _avg_dd(**kw: Any) -> dict[str, Any]:
         "frags_delta": 1,
         "spotting_delta": 36000,
         "potential_delta": 430000,
-        "capture_points": 60.0,
+        "capture_points": 36.0,
         "life_time_sec": 546,
     }
     base.update(kw)
@@ -542,3 +542,28 @@ def test_compute_career_impact_pr() -> None:
     assert compute_career_impact_pr(replay_impact_prs=[], api_impact_prs=[], ship_norm_pr=1234.0)["impact_pr"] == 1234
     big = compute_career_impact_pr(replay_impact_prs=[(2000.0, 1.0)] * 270, api_impact_prs=[], ship_norm_pr=1000.0)
     assert big["provisional"] is False and big["impact_pr"] == 1900
+
+
+def test_tiny_expected_frags_does_not_overflow_and_falls_back() -> None:
+    from wows_bot.clients.pr_source import PRSourceClient
+
+    parsed = PRSourceClient._parse_payload(
+        {"data": {"1": {"average_damage_dealt": 50000, "average_frags": 1e-310, "win_rate": 50.0}}}
+    )
+    assert parsed == {}
+
+    tiny = ExpectedShipValues(ship_id=DD, average_damage=42000.0, average_frags=1e-310, win_rate=50.0)
+    assert calculate_pr_single_ship(1, 30000, 1, 1, tiny) == 0.0
+    out = _avg_dd(expected_map={DD: tiny})
+    assert out["expected_source"] != "wows_numbers_exact"
+    assert out["actual_classic_pr"] >= 0
+
+
+def test_tier_a_requires_min_lobby_count_and_verified_xp() -> None:
+    small_ctx = {**_LOBBY, "valid_xp_count": 1}
+    out_small = _avg_dd(match_xp_context=small_ctx)
+    assert out_small["signal_tier"] == "api_exact"
+
+    unverified_ctx = {**_LOBBY, "xp_verified": False}
+    out_unverified = _avg_dd(match_xp_context=unverified_ctx)
+    assert out_unverified["signal_tier"] == "api_exact"

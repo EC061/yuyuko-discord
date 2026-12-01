@@ -239,3 +239,50 @@ def test_save_live_match_updates_rating_model_version(dbm: DatabaseManager) -> N
     accounts.save_live_match(match)
     accounts.save_live_match({**match, "rating_model_version": "v2"})
     assert accounts.get_live_match_internal("match")["rating_model_version"] == "v2"
+
+
+def test_pr_snapshot_dedups_unchanged_hash_and_prunes_old_snapshots(dbm: DatabaseManager) -> None:
+    repo = Repository(dbm)
+    vals = {1: ExpectedShipValues(1, 50000.0, 0.8, 50.0)}
+    first = repo.upsert_pr_expected_snapshot(vals, content_hash="same_hash", fetched_at=100)
+    assert first["activated"] is True
+    second = repo.upsert_pr_expected_snapshot(vals, content_hash="same_hash", fetched_at=200)
+    assert second["activated"] is False and second["reason"] == "unchanged_hash"
+    assert dbm.db.query("SELECT COUNT(*) AS n FROM pr_baseline_snapshots")[0]["n"] == 1
+    assert repo.get_pr_baseline_meta()["fetched_at"] == 200
+
+    for i in range(8):
+        repo.upsert_pr_expected_snapshot(vals, content_hash=f"hash_{i}", fetched_at=300 + i)
+    assert dbm.db.query("SELECT COUNT(*) AS n FROM pr_baseline_snapshots")[0]["n"] <= 6
+
+
+def test_rating_baselines_resist_single_account_poisoning(dbm: DatabaseManager) -> None:
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    poison_rows = [
+        {
+            "realm": "na",
+            "roster_key": f"rk_{i}",
+            "arena_unique_id": 1000 + i,
+            "account_id": 99999,  # single account trying to poison baseline
+            "model_version": "v2",
+            "played_at": 100 + i,
+            "ship_id": 777,
+            "ship_type": "Destroyer",
+            "tier": 10,
+            "mode": "pvp",
+            "signal_tier": "replay_verified",
+            "actual_raw_xp": 4900,
+            "actual_base_xp": 4900,
+            "actual_impact_pr": 3000,
+            "actual_classic_pr": 1000,
+            "actual_rating_v2": 9.8,
+            "lobby_median_raw_xp": 900.0,
+            "short_game": False,
+            "is_afk": False,
+        }
+        for i in range(40)
+    ]
+    accounts.upsert_player_match_scores(poison_rows)
+    res = repo.recompute_rating_baselines_from_scores(min_ship_samples=30, min_class_samples=50)
+    assert res["metric_count"] == 0

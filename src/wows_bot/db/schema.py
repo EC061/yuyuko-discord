@@ -474,9 +474,12 @@ MIGRATION_V7_SQL: tuple[str, ...] = (
     """,
     """
     INSERT INTO pr_baseline_snapshots (source, fetched_at, content_hash, ship_count, is_active)
-    SELECT 'wows_numbers', MAX(updated_at), 'legacy_migrated', COUNT(*), 1
-    FROM pr_expected_values
-    HAVING COUNT(*) > 0 AND NOT EXISTS (
+    SELECT 'wows_numbers', agg.fetched_at, 'legacy_migrated', agg.ship_count, 1
+    FROM (
+        SELECT MAX(updated_at) AS fetched_at, COUNT(*) AS ship_count
+        FROM pr_expected_values
+    ) AS agg
+    WHERE agg.ship_count > 0 AND NOT EXISTS (
         SELECT 1 FROM pr_baseline_snapshots
         WHERE source = 'wows_numbers' AND realm_scope = 'global' AND mode = 'pvp'
     )

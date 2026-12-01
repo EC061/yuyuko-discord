@@ -191,15 +191,15 @@ function RowPrMicroLine({ p, zh, prFocus }: { p: RadarPlayer; zh: boolean; prFoc
         }`;
     return (
       <div
-        className="text-[9.5px] leading-tight tnum whitespace-nowrap flex items-center justify-center gap-1"
+        className="text-[9.5px] leading-tight tnum max-w-full flex flex-wrap items-center justify-center gap-x-1 gap-y-0"
         title={tip}
         data-testid="row-pr-micro"
       >
-        <span className="font-bold" style={{ color: prColor(firstVal) }}>
+        <span className="font-bold whitespace-nowrap" style={{ color: prColor(firstVal) }}>
           {firstTag} {firstVal.toLocaleString()}
         </span>
         {!same && (
-          <span className="text-[var(--text-muted)]">
+          <span className="text-[var(--text-muted)] whitespace-nowrap">
             · {secondTag} {secondVal.toLocaleString()}
           </span>
         )}
@@ -488,7 +488,15 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang, prFocus, onSelect
             return (
               <div
                 key={key}
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelectPlayer(p)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectPlayer(p);
+                  }
+                }}
                 title={zh ? "点击查看评分因子明细" : "Click to inspect score breakdown"}
                 style={rowStyle}
                 className={`grid ${wideCols} items-center gap-x-1 px-2.5 py-1.5 row-hover cursor-pointer min-w-0`}
@@ -595,7 +603,15 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang, prFocus, onSelect
             return (
               <div
                 key={key}
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelectPlayer(p)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectPlayer(p);
+                  }
+                }}
                 title={zh ? "点击查看评分因子明细" : "Click to inspect score breakdown"}
                 style={rowStyle}
                 className={`grid ${mediumCols} items-center gap-x-1.5 px-2.5 py-1.5 row-hover cursor-pointer min-w-0`}

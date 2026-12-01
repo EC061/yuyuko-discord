@@ -42,7 +42,8 @@
       {% set r_ship_norm = view.summary.ship_norm_pr if view.summary.ship_norm_pr is defined and view.summary.ship_norm_pr else None %}
       {% set r_primary_pr = r_ship_norm if r_ship_norm else view.summary.pr %}
       {% set r_pr_col = (r_ship_norm | pr_color) if r_ship_norm else view.summary.pr_color %}
-      {% set r_rating = view.summary.impact_rating if view.summary.impact_rating is defined and view.summary.impact_rating is not none else (r_primary_pr | rating_from_pr(view.summary.win_rate)) %}
+      {% set r_pr_tier = (view.summary.ship_norm_pr_tier_key if view.summary.ship_norm_pr_tier_key is defined and view.summary.ship_norm_pr_tier_key else (r_ship_norm | pr_tier_key)) if r_ship_norm else view.summary.pr_tier_key %}
+      {% set r_rating = view.summary.impact_rating if view.summary.impact_rating is defined and view.summary.impact_rating is not none else (r_primary_pr | rating_from_pr) %}
       {% set r_rating_col = view.summary.impact_rating_color | default(r_rating | rating_color) %}
       <div class="pr-hero" style="--pr-color: {{ r_pr_col }};">
         <div class="pr-hero-left">
@@ -53,7 +54,7 @@
           <div class="pr-score-big">{{ r_primary_pr | intcomma }}</div>
           <div class="pr-meta">
             <span class="pr-tier-badge">
-              {{ t("cards.ship_norm_pr") if r_ship_norm else t("cards.classic_pr") }} · {{ t("pr_ratings." + view.summary.pr_tier_key) }}
+              {{ t("cards.ship_norm_pr") if r_ship_norm else t("cards.classic_pr") }} · {{ t("pr_ratings." + r_pr_tier) }}
             </span>
             <span class="pr-next-hint">
               {% if r_ship_norm %}

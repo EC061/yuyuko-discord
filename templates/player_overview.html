@@ -41,7 +41,8 @@
       {% set ship_norm_pr = view.pvp.ship_norm_pr if view.pvp.ship_norm_pr is defined and view.pvp.ship_norm_pr else None %}
       {% set pr_val = ship_norm_pr if ship_norm_pr else view.pvp.pr %}
       {% set pr_col = (view.pvp.ship_norm_pr_color if view.pvp.ship_norm_pr_color is defined and view.pvp.ship_norm_pr_color else (pr_val | pr_color)) if ship_norm_pr else view.pvp.pr_color %}
-      {% set rating_val = view.pvp.impact_rating if view.pvp.impact_rating is defined and view.pvp.impact_rating is not none else (pr_val | rating_from_pr(view.pvp.win_rate)) %}
+      {% set pr_tier = (view.pvp.ship_norm_pr_tier_key if view.pvp.ship_norm_pr_tier_key is defined and view.pvp.ship_norm_pr_tier_key else (ship_norm_pr | pr_tier_key)) if ship_norm_pr else view.pvp.pr_tier_key %}
+      {% set rating_val = view.pvp.impact_rating if view.pvp.impact_rating is defined and view.pvp.impact_rating is not none else (pr_val | rating_from_pr) %}
       {% set rating_col = view.pvp.impact_rating_color if view.pvp.impact_rating_color is defined and view.pvp.impact_rating_color else (rating_val | rating_color) %}
       <div class="pr-hero" style="--pr-color: {{ pr_col }};">
         <div class="pr-hero-left">
@@ -52,7 +53,7 @@
           <div class="pr-score-big">{{ pr_val | intcomma }}</div>
           <div class="pr-meta">
             <span class="pr-tier-badge">
-              {{ t("cards.ship_norm_pr") if ship_norm_pr else t("cards.classic_pr") }} · {{ t("pr_ratings." + view.pvp.pr_tier_key) }}
+              {{ t("cards.ship_norm_pr") if ship_norm_pr else t("cards.classic_pr") }} · {{ t("pr_ratings." + pr_tier) }}
             </span>
             <span class="pr-next-hint">
               {% if ship_norm_pr %}
@@ -132,14 +133,15 @@
               {% for key, m in view.modes.items() %}
               {% if m.battles > 0 %}
               {% set m_pr = m.ship_norm_pr if m.ship_norm_pr is defined and m.ship_norm_pr else m.pr %}
-              {% set m_rating = m.impact_rating if m.impact_rating is defined and m.impact_rating is not none else (m_pr | rating_from_pr(m.win_rate)) %}
+              {% set m_pr_col = (m.ship_norm_pr_color if m.ship_norm_pr_color is defined and m.ship_norm_pr_color else (m_pr | pr_color)) if (m.ship_norm_pr is defined and m.ship_norm_pr) else m.pr_color %}
+              {% set m_rating = m.impact_rating if m.impact_rating is defined and m.impact_rating is not none else (m_pr | rating_from_pr) %}
               <tr>
                 <td><strong>{{ t("battle_types." + key) }}</strong></td>
                 <td class="num">{{ m.battles | intcomma }}</td>
                 <td class="num" style="color:{{ m.win_rate_color }};font-weight:800;">{{ m.win_rate }}%</td>
                 <td class="num">{{ m.avg_damage | intcomma }}</td>
                 <td class="num"><span class="rating-chip-sm" style="background:{{ m.impact_rating_color | default(m_rating | rating_color) }};">{{ "%.1f" | format(m_rating) }}</span></td>
-                <td class="num"><span class="pr-chip" style="background:{{ m.pr_color }};">{{ m_pr }}</span></td>
+                <td class="num"><span class="pr-chip" style="background:{{ m_pr_col }};">{{ m_pr }}</span></td>
               </tr>
               {% endif %}
               {% endfor %}
@@ -166,7 +168,8 @@
               {% set cls_colors = {'Battleship': '#dc2626', 'Cruiser': '#d97706', 'Destroyer': '#059669', 'AirCarrier': '#7c3aed', 'Submarine': '#0284c7'} %}
               {% for c in view.class_summary %}
               {% set c_pr = c.ship_norm_pr if c.ship_norm_pr is defined and c.ship_norm_pr else c.pr %}
-              {% set c_rating = c.impact_rating if c.impact_rating is defined and c.impact_rating is not none else (c_pr | rating_from_pr(c.win_rate)) %}
+              {% set c_pr_col = (c.ship_norm_pr_color if c.ship_norm_pr_color is defined and c.ship_norm_pr_color else (c_pr | pr_color)) if (c.ship_norm_pr is defined and c.ship_norm_pr) else c.pr_color %}
+              {% set c_rating = c.impact_rating if c.impact_rating is defined and c.impact_rating is not none else (c_pr | rating_from_pr) %}
               <tr>
                 <td>
                   <span class="class-tag">
@@ -178,7 +181,7 @@
                 <td class="num" style="color:{{ c.win_rate_color }};font-weight:800;">{{ c.win_rate }}%</td>
                 <td class="num"><span class="rating-chip-sm" style="background:{{ c.impact_rating_color | default(c_rating | rating_color) }};">{{ "%.1f" | format(c_rating) }}</span></td>
                 <td class="num">
-                  <span class="pr-chip" style="background:{{ c.pr_color }};">{{ c_pr }}</span>
+                  <span class="pr-chip" style="background:{{ c_pr_col }};">{{ c_pr }}</span>
                   {% if c.ship_norm_pr is defined and c.ship_norm_pr and c.ship_norm_pr != c.pr %}
                   <div style="font-size:10px;color:#64748b;margin-top:2px;">WN {{ c.pr }}</div>
                   {% endif %}

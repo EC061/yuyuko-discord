@@ -321,13 +321,17 @@ def build_ship_stats(
         ships_meta=ships_meta,
         population_baselines=population_baselines,
     )
-    impact = classify_pr(rated["impact_pr"] or 0)
-    rating = pr_to_rating(impact.value)
+    has_impact = rated["impact_pr"] is not None
+    impact = classify_pr(rated["impact_pr"]) if has_impact else None
+    rating = rated["impact_rating"] if rated.get("impact_rating") is not None else (
+        pr_to_rating(impact.value) if impact is not None and impact.value > 0 else None
+    )
     pvp.update(
         pr_int=pvp["pr"],
         ship_norm_pr=round(result.ship_norm_pr),
-        impact_pr=impact.value,
-        impact_pr_color=impact.color,
+        impact_pr=impact.value if impact is not None else None,
+        impact_pr_color=impact.color if impact is not None else "#64748b",
+        impact_pr_tier_key=impact.tier_key if impact is not None else pvp["pr_tier_key"],
         impact_rating=rating,
         impact_rating_color=classify_rating(rating)[1],
         expected_source=rated["expected_source"],
@@ -339,6 +343,7 @@ def build_ship_stats(
         },
         "max_damage": bucket["max_damage_dealt"],
         "max_frags": bucket["max_frags_battle"],
+        "expected_source": rated["expected_source"],
         "pr_provenance": _pr_provenance(result, baseline_meta),
     }
 

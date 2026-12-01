@@ -1392,30 +1392,41 @@ class Repository:
             raise ValueError("PR baseline must contain expected ship values")
         for ship_id, value in values.items():
             if not (
-                math.isfinite(value.average_damage) and value.average_damage > 0
-                and math.isfinite(value.average_frags) and value.average_frags >= 0
-                and 0 < value.win_rate <= 100
+                math.isfinite(value.average_damage) and value.average_damage >= 1.0
+                and math.isfinite(value.average_frags) and value.average_frags >= 0.01
+                and math.isfinite(value.win_rate) and 0 < value.win_rate <= 100
             ):
                 raise ValueError(f"Invalid PR baseline values for ship {ship_id}")
 
         fetched_at = int(time.time()) if fetched_at is None else fetched_at
         scope = [source, realm_scope, mode]
         with self.db.transaction() as tx:
-            remote = tx.query(
+            active_rows = tx.query(
                 """
-                SELECT id, ship_count FROM pr_baseline_snapshots
-                WHERE source = ? AND realm_scope = ? AND mode = ?
-                  AND is_active = 1 AND is_fallback = 0
+                SELECT id, ship_count, is_fallback, content_hash FROM pr_baseline_snapshots
+                WHERE source = ? AND realm_scope = ? AND mode = ? AND is_active = 1
                 ORDER BY id DESC LIMIT 1
                 """,
                 scope,
             )
-            if remote:
-                existing = remote[0]
-                if is_fallback:
-                    return {"activated": False, "reason": "kept_existing_remote", "snapshot_id": existing["id"]}
-                if existing["ship_count"] > 100 and 2 * len(values) < existing["ship_count"]:
-                    return {"activated": False, "reason": "ship_count_regression", "snapshot_id": existing["id"]}
+            if active_rows:
+                active = active_rows[0]
+                if not active["is_fallback"]:
+                    if is_fallback:
+                        return {"activated": False, "reason": "kept_existing_remote", "snapshot_id": active["id"]}
+                    if active["ship_count"] > 100 and 2 * len(values) < active["ship_count"]:
+                        return {"activated": False, "reason": "ship_count_regression", "snapshot_id": active["id"]}
+                if (
+                    content_hash
+                    and active["content_hash"] == content_hash
+                    and bool(active["is_fallback"]) == bool(is_fallback)
+                    and int(active["ship_count"]) == len(values)
+                ):
+                    tx.execute(
+                        "UPDATE pr_baseline_snapshots SET fetched_at = ? WHERE id = ?",
+                        [fetched_at, active["id"]],
+                    )
+                    return {"activated": False, "reason": "unchanged_hash", "snapshot_id": active["id"]}
 
             tx.execute(
                 """
@@ -1451,6 +1462,18 @@ class Repository:
                     """,
                     [fetched_at, snapshot_id],
                 )
+            # Prune old inactive snapshots beyond the last 5 to prevent unbounded table growth.
+            stale = tx.query(
+                """
+                SELECT id FROM pr_baseline_snapshots
+                WHERE source = ? AND realm_scope = ? AND mode = ? AND is_active = 0
+                ORDER BY id DESC LIMIT -1 OFFSET 5
+                """,
+                scope,
+            )
+            for row in stale:
+                tx.execute("DELETE FROM pr_baseline_ships WHERE snapshot_id = ?", [row["id"]])
+                tx.execute("DELETE FROM pr_baseline_snapshots WHERE id = ?", [row["id"]])
         return {"activated": True, "reason": "activated", "snapshot_id": snapshot_id}
 
     def get_pr_baseline_meta(
@@ -1472,9 +1495,12 @@ class Repository:
             return None
         legacy = self.db.query(
             """
-            SELECT MAX(updated_at) AS fetched_at, COUNT(*) AS ship_count
-            FROM pr_expected_values
-            HAVING COUNT(*) > 0 AND NOT EXISTS (
+            SELECT agg.fetched_at, agg.ship_count
+            FROM (
+                SELECT MAX(updated_at) AS fetched_at, COUNT(*) AS ship_count
+                FROM pr_expected_values
+            ) AS agg
+            WHERE agg.ship_count > 0 AND NOT EXISTS (
                 SELECT 1 FROM pr_baseline_snapshots
                 WHERE source = 'wows_numbers' AND realm_scope = 'global' AND mode = 'pvp'
             )
@@ -1538,7 +1564,7 @@ class Repository:
         rows = self.db.query(
             """
             WITH verified AS (
-                SELECT realm, roster_key, arena_unique_id, ship_id, ship_type, tier,
+                SELECT realm, roster_key, arena_unique_id, account_id, ship_id, ship_type, tier,
                        actual_raw_xp, lobby_median_raw_xp,
                        ROW_NUMBER() OVER (
                            PARTITION BY realm, account_id, arena_unique_id,
@@ -1554,32 +1580,65 @@ class Repository:
             [model_version, mode],
         )
         arenas: set[tuple[str, int | str]] = set()
-        cohorts: dict[tuple[str, str], list[tuple[float, tuple[str, int | str]]]] = defaultdict(list)
+        cohorts: dict[tuple[str, str], list[tuple[float, tuple[str, int | str], int]]] = defaultdict(list)
+        ship_ct: dict[int, tuple[str, int]] = {}
         for row in rows:
             arena = (row["realm"], row["arena_unique_id"] or row["roster_key"])
-            xp = row["actual_raw_xp"]
+            xp = float(row["actual_raw_xp"])
             ship_type = row["ship_type"]
+            acct_id = int(row["account_id"] or 0)
             arenas.add(arena)
-            cohorts[(f"ship:{row['ship_id']}", "raw_xp")].append((xp, arena))
+            cohorts[(f"ship:{row['ship_id']}", "raw_xp")].append((xp, arena, acct_id))
             if ship_type and row["tier"] > 0:
-                cohorts[(f"class_tier:{ship_type}:{row['tier']}", "raw_xp")].append((xp, arena))
+                ship_ct[int(row["ship_id"])] = (ship_type, int(row["tier"]))
+                cohorts[(f"class_tier:{ship_type}:{row['tier']}", "raw_xp")].append((xp, arena, acct_id))
             lobby_xp = row["lobby_median_raw_xp"]
             if ship_type and lobby_xp is not None and lobby_xp > 0 and math.isfinite(lobby_xp):
-                cohorts[(f"class_k:{ship_type}", "k_class")].append((xp / lobby_xp, arena))
+                cohorts[(f"class_k:{ship_type}", "k_class")].append((xp / lobby_xp, arena, acct_id))
+
+        # Compute class_tier medians first so ship medians can be clamped against poisoned outliers.
+        ct_medians: dict[tuple[str, int], float] = {}
+        for (cohort, metric), samples in cohorts.items():
+            if metric == "raw_xp" and cohort.startswith("class_tier:") and len(samples) >= min_class_samples:
+                _, _, rest = cohort.partition(":")
+                st, _, tier_s = rest.rpartition(":")
+                ct_medians[(st, int(tier_s))] = statistics.median([v for v, _, _ in samples])
 
         metrics = []
         for (cohort, metric), samples in cohorts.items():
             minimum = min_ship_samples if cohort.startswith("ship:") else min_class_samples
             if len(samples) < minimum:
                 continue
-            values = [value for value, _ in samples]
-            median = statistics.median(values)
+            # Require arena diversity and cap any single account's share to resist baseline poisoning.
+            distinct_arenas = len({arena for _, arena, _ in samples})
+            min_arenas = max(1, min(10, minimum // 3))
+            if distinct_arenas < min_arenas:
+                continue
+            per_acct_cap = max(5, minimum // 3)
+            acct_counts: dict[int, int] = defaultdict(int)
+            capped_vals: list[float] = []
+            for value, _arena, acct_id in samples:
+                if acct_counts[acct_id] >= per_acct_cap:
+                    continue
+                acct_counts[acct_id] += 1
+                capped_vals.append(value)
+            if len(capped_vals) < minimum:
+                continue
+            median_val = statistics.median(capped_vals)
             if metric == "k_class":
-                median = max(0.75, min(1.35, median))
-            quartiles = statistics.quantiles(values, method="inclusive") if len(values) > 1 else (0, 0, 0)
+                median_val = max(0.75, min(1.35, median_val))
+            elif metric == "raw_xp" and cohort.startswith("ship:"):
+                sid = int(cohort.partition(":")[2])
+                ct_key = ship_ct.get(sid)
+                if ct_key and ct_key in ct_medians:
+                    ref = ct_medians[ct_key]
+                    median_val = max(0.55 * ref, min(1.65 * ref, median_val))
+                else:
+                    median_val = max(250.0, min(2200.0, median_val))
+            quartiles = statistics.quantiles(capped_vals, method="inclusive") if len(capped_vals) > 1 else (0, 0, 0)
             metrics.append(
-                (cohort, metric, len(samples), len({arena for _, arena in samples}),
-                 median, statistics.fmean(values), quartiles[2] - quartiles[0])
+                (cohort, metric, len(capped_vals), distinct_arenas,
+                 median_val, statistics.fmean(capped_vals), quartiles[2] - quartiles[0])
             )
 
         if not metrics:
@@ -1616,6 +1675,17 @@ class Repository:
                     """,
                     [snapshot_id, mode, *metric_row],
                 )
+            stale = tx.query(
+                """
+                SELECT id FROM rating_baseline_snapshots
+                WHERE model_version = ? AND is_active = 0
+                ORDER BY id DESC LIMIT -1 OFFSET 5
+                """,
+                [model_version],
+            )
+            for row in stale:
+                tx.execute("DELETE FROM rating_baseline_metrics WHERE snapshot_id = ?", [row["id"]])
+                tx.execute("DELETE FROM rating_baseline_snapshots WHERE id = ?", [row["id"]])
         return {"snapshot_id": snapshot_id, "sample_arenas": len(arenas), "metric_count": len(metrics)}
 
     def get_local_ship_leaderboard(self, realm: Realm, ship_id: int, limit: int = 15) -> list[dict[str, Any]]:

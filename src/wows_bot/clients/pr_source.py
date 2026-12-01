@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,10 +75,20 @@ class PRSourceClient:
         for sid_str, val in data.items():
             if not isinstance(val, dict):
                 continue
-            avg_dmg = float(val.get("average_damage_dealt") or 0.0)
-            avg_frags = float(val.get("average_frags") or 0.0)
-            win_rate = float(val.get("win_rate") or 0.0)
-            if avg_dmg > 0 and win_rate > 0:
+            try:
+                avg_dmg = float(val.get("average_damage_dealt") or 0.0)
+                avg_frags = float(val.get("average_frags") or 0.0)
+                win_rate = float(val.get("win_rate") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if (
+                math.isfinite(avg_dmg)
+                and math.isfinite(avg_frags)
+                and math.isfinite(win_rate)
+                and avg_dmg >= 100.0
+                and avg_frags >= 0.01
+                and 1.0 <= win_rate <= 99.0
+            ):
                 result[int(sid_str)] = ExpectedShipValues(
                     ship_id=int(sid_str),
                     average_damage=avg_dmg,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -138,22 +139,38 @@ def _pr_from_totals(
     exp_frags: float,
     exp_wins: float,
 ) -> float:
-    if exp_dmg <= 0 or exp_frags <= 0 or exp_wins <= 0:
+    if (
+        not (math.isfinite(exp_dmg) and math.isfinite(exp_frags) and math.isfinite(exp_wins))
+        or exp_dmg < 1.0
+        or exp_frags < 0.01
+        or exp_wins <= 0.0
+    ):
         return 0.0
 
     r_dmg = act_dmg / exp_dmg
     r_frags = act_frags / exp_frags
     r_wins = act_wins / exp_wins
+    if not (math.isfinite(r_dmg) and math.isfinite(r_frags) and math.isfinite(r_wins)):
+        return 0.0
 
     n_dmg = max(0.0, (r_dmg - 0.4) / (1.0 - 0.4))
     n_frags = max(0.0, (r_frags - 0.1) / (1.0 - 0.1))
     n_wins = max(0.0, (r_wins - 0.7) / (1.0 - 0.7))
 
-    return 700.0 * n_dmg + 300.0 * n_frags + 150.0 * n_wins
+    val = 700.0 * n_dmg + 300.0 * n_frags + 150.0 * n_wins
+    return val if math.isfinite(val) else 0.0
 
 
 def _valid_expected(exp: ExpectedShipValues | None) -> bool:
-    return exp is not None and exp.average_damage > 0 and exp.average_frags > 0 and exp.win_rate > 0
+    return (
+        exp is not None
+        and math.isfinite(exp.average_damage)
+        and math.isfinite(exp.average_frags)
+        and math.isfinite(exp.win_rate)
+        and exp.average_damage >= 1.0
+        and exp.average_frags >= 0.01
+        and 0.0 < exp.win_rate <= 100.0
+    )
 
 
 def _normalize_pr_ratios(r_dmg: float, r_frags: float, r_wins: float) -> float:

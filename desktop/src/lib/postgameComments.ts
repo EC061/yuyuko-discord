@@ -57,7 +57,7 @@ export function ratingBucket(rating: number): Bucket {
 }
 
 function fill(text: string, p: RadarPlayer, lang: Lang): string {
-  const bxpVal = p.actual_base_xp ?? p.actual_breakdown?.base_xp ?? p.actual_xp ?? 0;
+  const bxpVal = p.actual_base_xp ?? (p.post_source === "replay" ? p.actual_xp : null) ?? 0;
   return text
     .split("{ship}")
     .join(shipDisplayName(p, lang))

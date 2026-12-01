@@ -220,6 +220,8 @@ export interface RadarPlayer {
   actual_impact_pr?: number | null;
   actual_rating: number | null;
   actual_tier: string | null;
+  actual_tier_key?: string | null;
+  actual_confidence?: string | null;
   actual_color: string | null;
   rating_delta: number | null;
   performance_tag: "overperformer" | "underperformer" | "as_expected" | null;

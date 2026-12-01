@@ -227,3 +227,38 @@ def test_v2_dual_rating_and_pr_templates_and_locale_parity() -> None:
     assert "980" in solo_en
     assert "Base XP" in solo_en
     assert "480,000" in solo_en
+
+
+def test_legacy_minimal_overview_without_win_rate_renders_cleanly() -> None:
+    settings = Settings()
+    i18n = I18n(settings.locales_dir, default_lang="en")
+    renderer = CardRenderer(settings, i18n)
+    minimal = {
+        "view": {
+            "nickname": "LegacyPlayer",
+            "clan_tag": "",
+            "realm": "na",
+            "account_id": 42,
+            "pvp": {
+                "battles": 100,
+                "pr": 1500,
+                "pr_color": "#42a800",
+                "pr_tier_key": "good",
+                "pr_next": 50,
+                "avg_damage": 65000,
+                "avg_frags": 0.9,
+                "avg_xp": 1800,
+                "avg_planes": 2.0,
+                "kd": 1.4,
+                "hit_ratio": 31.0,
+                "survival_rate": 41.0,
+                "win_rate_color": "#42a800",
+            },
+            "modes": {},
+            "class_summary": [],
+            "top_ships": [],
+        }
+    }
+    html = renderer.render_html("player_overview.html", minimal, lang="en")
+    assert "LegacyPlayer" in html
+    assert "1,500" in html

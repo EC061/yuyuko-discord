@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import Environment, FileSystemLoader, Undefined, select_autoescape
 from loguru import logger
 from playwright.async_api import Browser, Playwright, Route, async_playwright
 from playwright.async_api import Error as PlaywrightError
@@ -69,15 +69,30 @@ class CardRenderer:
             loader=FileSystemLoader(str(settings.templates_dir)),
             autoescape=select_autoescape(["html", "xml"]),
         )
-        self._jinja.filters["intcomma"] = lambda v: f"{int(round(float(v or 0))):,}"
-        self._jinja.filters["roman"] = lambda t: ROMAN_TIERS.get(int(t or 0), str(t or ""))
-        self._jinja.filters["pr_color"] = lambda v: classify_pr(float(v or 0)).color
-        self._jinja.filters["rating_from_pr"] = lambda v, wr=None: (
-            round(0.70 * pr_to_rating(float(v)) + 0.30 * wr_to_rating(float(wr)), 1)
-            if (v and float(v) > 0 and wr is not None and float(wr) > 0)
-            else (round(pr_to_rating(float(v)), 1) if (v and float(v) > 0) else 0.0)
-        )
-        self._jinja.filters["rating_color"] = lambda s: classify_rating(float(s) if s is not None else None)[1]
+        def _safe_float(v: Any) -> float | None:
+            if v is None or isinstance(v, Undefined):
+                return None
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return f
+
+        def _rating_from_pr_filter(v: Any, wr: Any = None) -> float:
+            pr_f = _safe_float(v)
+            if pr_f is None or pr_f <= 0:
+                return 0.0
+            wr_f = _safe_float(wr)
+            if wr_f is not None and wr_f > 0:
+                return round(0.70 * pr_to_rating(pr_f) + 0.30 * wr_to_rating(wr_f), 1)
+            return round(pr_to_rating(pr_f), 1)
+
+        self._jinja.filters["intcomma"] = lambda v: f"{int(round(_safe_float(v) or 0)):,}"
+        self._jinja.filters["roman"] = lambda t: ROMAN_TIERS.get(int(_safe_float(t) or 0), str(t or ""))
+        self._jinja.filters["pr_color"] = lambda v: classify_pr(_safe_float(v) or 0).color
+        self._jinja.filters["pr_tier_key"] = lambda v: classify_pr(_safe_float(v) or 0).tier_key
+        self._jinja.filters["rating_from_pr"] = _rating_from_pr_filter
+        self._jinja.filters["rating_color"] = lambda s: classify_rating(_safe_float(s))[1]
 
     def is_healthy(self) -> bool:
         return self._browser is not None and self._browser.is_connected()
@@ -204,13 +219,13 @@ class CardRenderer:
             classic_raw = float(rec.get("classic_pr") or rec.get("pr_value") or 0)
             pr_info = classify_pr(classic_raw)
             raw_impact_pr = rec.get("impact_pr")
-            impact_pr_info = classify_pr(float(raw_impact_pr)) if raw_impact_pr is not None and float(raw_impact_pr) > 0 else None
+            impact_pr_info = classify_pr(float(raw_impact_pr)) if raw_impact_pr is not None else None
 
             raw_impact_rating = rec.get("impact_rating")
             if raw_impact_rating is not None:
                 eff_rating = round(float(raw_impact_rating), 1)
             else:
-                base_pr_for_rating = float(raw_impact_pr) if (raw_impact_pr is not None and float(raw_impact_pr) > 0) else classic_raw
+                base_pr_for_rating = float(raw_impact_pr) if raw_impact_pr is not None else classic_raw
                 eff_rating = round(pr_to_rating(base_pr_for_rating), 1) if base_pr_for_rating > 0 else None
             eff_rating_color = rec.get("impact_rating_color") or (classify_rating(eff_rating)[1] if eff_rating is not None else "#64748b")
 

@@ -1903,6 +1903,9 @@ class RadarService:
                     p["predicted_rating"] = None
                     p["predicted_tier"] = "hidden"
                     p["predicted_confidence"] = "hidden"
+                    purge = getattr(self.accounts, "delete_player_match_scores", None)
+                    if callable(purge):
+                        purge(realm, aid)
                     updated_keys.add(_player_match_key(p))
                     continue
 
@@ -1963,6 +1966,11 @@ class RadarService:
 
                 status = "exact" if is_exact else "diluted"
 
+                wg_obj = {
+                    field: max(0, cur_bucket[field] - pre_bucket[field]) / b_delta
+                    for field in ("capture_points", "dropped_capture_points")
+                    if field in cur_bucket and field in pre_bucket
+                }
                 rated = rate_actual_match_v2(
                     post_source="wg_api",
                     survived=bool(surv_d) if b_delta == 1 else None,
@@ -1981,11 +1989,7 @@ class RadarService:
                     expected_map=expected_map,
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
-                    **{
-                        field: max(0, cur_bucket[field] - pre_bucket[field]) / b_delta
-                        for field in ("capture_points", "dropped_capture_points")
-                        if field in cur_bucket and field in pre_bucket
-                    },
+                    **wg_obj,
                 )
 
                 p["post_source"] = "wg_api"
@@ -2001,6 +2005,10 @@ class RadarService:
                 p["actual_planes"] = round(planes_d / b_delta, 1) if b_delta > 1 else planes_d
                 p["actual_survived"] = bool(surv_d > 0) if b_delta == 1 else None
                 p["actual_win"] = bool(wins_d > 0) if b_delta == 1 else None
+                if "capture_points" in wg_obj:
+                    p["actual_capture_points"] = int(round(wg_obj["capture_points"]))
+                if "dropped_capture_points" in wg_obj:
+                    p["actual_dropped_capture_points"] = int(round(wg_obj["dropped_capture_points"]))
                 p.update({field: rated[key] for field, key in _ACTUAL_RATING_FIELDS.items()})
                 updated_keys.add(_player_match_key(p))
 
@@ -2014,6 +2022,43 @@ class RadarService:
             lang=lang,
         )
         if saved_doc is not None and published:
+            upsert = getattr(self.accounts, "upsert_player_match_scores", None)
+            if callable(upsert):
+                api_score_rows = [
+                    {
+                        "realm": realm,
+                        "roster_key": match_roster_key(saved_doc),
+                        "arena_unique_id": 0,
+                        "account_id": int(sp["account_id"]),
+                        "model_version": RATING_V2_MODEL_VERSION,
+                        "played_at": int(saved_doc["started_at"]),
+                        "ship_id": int(sp["ship_id"]),
+                        "ship_type": str(sp.get("ship_type") or ""),
+                        "tier": int(sp.get("ship_tier") or 0),
+                        "mode": stats_bucket,
+                        "signal_tier": "api_exact",
+                        "actual_raw_xp": None,
+                        "actual_base_xp": None,
+                        "actual_impact_pr": sp.get("actual_impact_pr"),
+                        "actual_classic_pr": sp.get("actual_classic_pr"),
+                        "actual_rating_v2": sp.get("actual_rating"),
+                        "lobby_median_raw_xp": None,
+                        "short_game": False,
+                        "is_afk": False,
+                        "snapshot_id": None,
+                    }
+                    for sp in saved_doc.get("players") or []
+                    if _player_match_key(sp) in updated_keys
+                    and sp.get("post_source") == "wg_api"
+                    and sp.get("post_status") == "exact"
+                    and sp.get("signal_tier") == "api_exact"
+                    and not sp.get("hidden_profile")
+                    and not sp.get("is_bot")
+                    and sp.get("account_id")
+                    and sp.get("actual_impact_pr") is not None
+                ]
+                if api_score_rows:
+                    await asyncio.to_thread(upsert, api_score_rows)
             self.events.publish_to_account(
                 saved_doc["owner_account_id"],
                 {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
@@ -2206,9 +2251,13 @@ def apply_replay_results(
     replay_players = results.get("players") or []
     rows = {(str(r["name"]).lower(), int(r["ship_id"])): r for r in replay_players}
     duration_sec = int(results.get("duration_sec") or 0)
-    context = match_xp_context if match_xp_context is not None else compute_match_xp_context(
-        replay_players, ships_meta=ships_meta, duration_sec=duration_sec
+    context = dict(
+        match_xp_context
+        if match_xp_context is not None
+        else compute_match_xp_context(replay_players, ships_meta=ships_meta, duration_sec=duration_sec)
     )
+    if "xp_verified" in results:
+        context["xp_verified"] = bool(results["xp_verified"])
     baselines = rating_baselines or {}
     arena_uid = int(results.get("arena_unique_id") or 0)
     score_identity = {}

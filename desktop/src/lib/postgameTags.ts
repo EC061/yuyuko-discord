@@ -184,10 +184,14 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
     }
   }
 
-  // XP Ace across players with verified Base XP (replay or v2 `actual_base_xp`)
-  const bxpRows = exact.filter((p) => playerBaseXp(p) !== null);
+  // XP Ace across players with verified win-normalized raw XP (fallback Base XP on legacy replays)
+  const rawOrBxp = (p: RadarPlayer): number | null => {
+    if (typeof p.actual_raw_xp === "number" && p.actual_raw_xp > 0) return p.actual_raw_xp;
+    return playerBaseXp(p);
+  };
+  const bxpRows = exact.filter((p) => rawOrBxp(p) !== null);
   if (bxpRows.length > 0) {
-    add(leader(bxpRows, (p) => playerBaseXp(p), 400), "xp_ace", 84);
+    add(leader(bxpRows, rawOrBxp, 400), "xp_ace", 84);
   }
   // Also allow Zone Warden if non-replay v2 rows carry explicit capture/defense points
   if (replay.length === 0) {
@@ -246,14 +250,16 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
         add(p, "unsung_carry", 76);
       }
 
-      // VIP Hunter (`high_value_hunter`): elite Base XP / Impact PR efficiency on priority targets
+      // VIP Hunter (`high_value_hunter`): replay-verified Base XP / Impact PR efficiency on priority targets
+      const isReplayVerified = p.post_source === "replay" || p.signal_tier === "replay_verified";
       const impactPr = p.actual_impact_pr ?? p.actual_breakdown?.impact_pr ?? null;
       const classicPr = p.actual_classic_pr ?? p.actual_breakdown?.classic_pr ?? p.actual_pr ?? null;
       const prJump =
-        typeof impactPr === "number" && typeof classicPr === "number" && classicPr > 0 ? impactPr - classicPr : 0;
+        typeof impactPr === "number" && typeof classicPr === "number" && classicPr >= 0 ? impactPr - classicPr : 0;
       if (
-        (prJump >= 300 && (frags >= 1 || isTop3TeamBxp)) ||
-        (isTop3TeamBxp && frags >= 2 && dmgMedian > 0 && dmg <= dmgMedian * 1.05 && ratingVal >= 6.8)
+        isReplayVerified &&
+        ((prJump >= 300 && (frags >= 1 || isTop3TeamBxp)) ||
+          (isTop3TeamBxp && frags >= 2 && dmgMedian > 0 && dmg <= dmgMedian * 1.05 && ratingVal >= 6.8))
       ) {
         add(p, "high_value_hunter", 73);
       }

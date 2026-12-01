@@ -7,7 +7,6 @@ import random
 import time
 from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
-from sys import maxsize
 from typing import Any
 
 from wows_bot.clients.wg_api import PRIORITY_DISCORD, WGApiClient
@@ -249,9 +248,12 @@ class QueryService:
     ) -> list[dict[str, Any]]:
         tracked = self.repo.get_tracked_account(realm, account_id)
         if tracked and tracked.hidden_profile:
+            purge = getattr(self.accounts, "delete_player_match_scores", None)
+            if callable(purge):
+                purge(realm, account_id)
             return []
         return self.accounts.get_player_match_scores(
-            realm, account_id, since_ts=since_ts, limit=maxsize,
+            realm, account_id, since_ts=since_ts, limit=200,
         )
 
     def _attach_replay_impact(

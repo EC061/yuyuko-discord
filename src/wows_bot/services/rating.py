@@ -157,6 +157,18 @@ def resolve_expected_values(
     return expected, source != EXPECTED_SOURCE_EXACT
 
 
+def _is_valid_expected(ev: ExpectedShipValues | None) -> bool:
+    return (
+        ev is not None
+        and math.isfinite(ev.average_damage)
+        and math.isfinite(ev.average_frags)
+        and math.isfinite(ev.win_rate)
+        and ev.average_damage >= 1.0
+        and ev.average_frags >= 0.01
+        and 0.0 < ev.win_rate <= 100.0
+    )
+
+
 def resolve_expected_values_detailed(
     ship_id: int,
     *,
@@ -167,14 +179,14 @@ def resolve_expected_values_detailed(
 ) -> tuple[ExpectedShipValues, str]:
     """Return (ExpectedShipValues, source); source is one of the EXPECTED_SOURCE_* constants."""
     exact = expected_map.get(ship_id)
-    if exact is not None and exact.average_damage > 0 and exact.average_frags > 0:
+    if _is_valid_expected(exact):
         return exact, EXPECTED_SOURCE_EXACT
 
     # Fallback 1: median across ships of the same (tier, ship_type)
     same_ct: list[ExpectedShipValues] = []
     same_t: list[ExpectedShipValues] = []
     for sid, ev in expected_map.items():
-        if ev.average_damage <= 0 or ev.average_frags <= 0:
+        if not _is_valid_expected(ev):
             continue
         meta = ships_meta.get(sid)
         if not meta:
@@ -560,11 +572,11 @@ _V2_CLASS_WEIGHTS: dict[str, tuple[float, ...]] = {
 }
 # Expected per-battle objective units ((capture/60) + (defense/40)) by class.
 _V2_OBJECTIVE_BASELINES: dict[str, float] = {
-    "Destroyer": 1.0,
-    "Cruiser": 0.45,
-    "Battleship": 0.30,
+    "Destroyer": 0.60,
+    "Cruiser": 0.25,
+    "Battleship": 0.10,
     "AirCarrier": 0.25,
-    "Submarine": 0.60,
+    "Submarine": 0.30,
 }
 # Class XP multiplier vs the lobby median (neutral until empirical baselines calibrate it).
 _V2_XP_CLASS_K: dict[str, float] = {
@@ -578,6 +590,7 @@ V2_FALLBACK_XP_WEIGHT = 0.55
 V2_REFERENCE_DURATION_SEC = 840.0
 V2_SHORT_GAME_SEC = 360
 V2_MIN_LOBBY_MEDIAN_XP = 100.0
+V2_MIN_LOBBY_VALID_XP_COUNT = 4
 V2_EMPIRICAL_MIN_SAMPLES = 30
 AFK_MAX_RAW_XP = 150
 AFK_MAX_LIFE_SEC = 90
@@ -739,6 +752,8 @@ def rate_actual_match_v2(
     )
     ctx = match_xp_context or {}
     lobby_median = ctx.get("lobby_median_raw_xp")
+    valid_xp_count = ctx.get("valid_xp_count")
+    xp_verified = ctx.get("xp_verified")
     dur = int(duration_sec or 0)
     short_game = bool(ctx.get("short_game")) or (0 < dur < V2_SHORT_GAME_SEC)
 
@@ -749,6 +764,8 @@ def rate_actual_match_v2(
         and raw_xp > 0
         and lobby_median is not None
         and float(lobby_median) >= V2_MIN_LOBBY_MEDIAN_XP
+        and (valid_xp_count is None or int(valid_xp_count) >= V2_MIN_LOBBY_VALID_XP_COUNT)
+        and (xp_verified is not False)
     )
 
     # Per-battle values (exact rows have b == 1; diluted API rows average over the delta).

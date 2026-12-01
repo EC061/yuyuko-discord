@@ -609,6 +609,16 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
     if uploader <= 0 or not any(p["account_db_id"] == uploader for p in players):
         raise ReplayResultsError("uploader_not_in_roster")
 
+    priv_flags = _private_status_flags(raw, constants)
+    if priv_flags["is_afk"] or priv_flags["is_leaver"]:
+        for p in players:
+            if p["account_db_id"] == uploader:
+                if priv_flags["is_afk"]:
+                    p["is_afk"] = True
+                if priv_flags["is_leaver"]:
+                    p["is_leaver"] = True
+                break
+
     raw_arena_id = raw.get("arenaUniqueID")
     if raw_arena_id is None:
         raw_arena_id = common.get("arena_id")
@@ -633,6 +643,9 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         **{name: _opt_context_int(common, name) for name in _COMMON_CONTEXT_INT_FIELDS},
         "team_objectives": team_objectives,
     }
+    xp_verified = _verify_xp_multiplier(
+        players, winner_team_id=winner_team_id, game_mode=battle_context.get("game_mode")
+    )
 
     return {
         "normalization_version": NORMALIZATION_VERSION,
@@ -645,7 +658,47 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         "private": {str(uploader): _private_earnings(raw, constants)},
         "damage_mismatches": mismatched,
         "battle_context": battle_context,
+        "xp_verified": xp_verified,
     }
+
+
+def _private_status_flags(raw: dict[str, Any], constants: dict[str, Any]) -> dict[str, bool]:
+    out = {"is_afk": False, "is_leaver": False}
+    pdl = raw.get("privateDataList")
+    pidx = constants.get("PLAYER_PRIVATE_RESULTS_INDICES") or {}
+    if not isinstance(pdl, list):
+        return out
+    for key in ("is_afk", "is_leaver"):
+        idx = pidx.get(key)
+        if isinstance(idx, int) and 0 <= idx < len(pdl) and bool(pdl[idx]):
+            out[key] = True
+    return out
+
+
+def _verify_xp_multiplier(
+    players: list[dict[str, Any]],
+    *,
+    winner_team_id: int | None,
+    game_mode: int | None,
+) -> bool:
+    """Verify scoreboard exp vs raw_exp follows WoWS 1.0x loss / 1.5x win multiplier in Random/PvP."""
+    with_raw = [p for p in players if p.get("raw_xp") is not None and int(p.get("raw_xp") or 0) > 0]
+    if len(with_raw) < 4:
+        return False
+    if winner_team_id is None or winner_team_id < 0 or game_mode not in (None, 7):
+        return True
+    mismatches = 0
+    for p in with_raw:
+        xp = int(p.get("xp") or 0)
+        raw_xp = int(p.get("raw_xp") or 0)
+        if xp == 0 and (p.get("is_afk") or p.get("is_leaver")):
+            continue
+        is_winner = int(p.get("team_id") or -1) == int(winner_team_id)
+        expected_xp = raw_xp * 1.5 if is_winner else float(raw_xp)
+        slack = max(3.0, expected_xp * 0.03)
+        if abs(xp - expected_xp) > slack:
+            mismatches += 1
+    return mismatches <= max(1, int(len(with_raw) * 0.15))
 
 
 def canonical_public_fingerprint(normalized: dict[str, Any]) -> str:

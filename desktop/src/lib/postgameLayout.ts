@@ -178,9 +178,10 @@ export interface RowPrPair {
 export function resolveRowPrPair(p: RadarPlayer): RowPrPair {
   const rawImpact = p.actual_impact_pr ?? p.actual_breakdown?.impact_pr ?? null;
   const rawClassic = p.actual_classic_pr ?? p.actual_breakdown?.classic_pr ?? p.actual_pr ?? null;
-  const impactPr = typeof rawImpact === "number" && Number.isFinite(rawImpact) && rawImpact > 0 ? Math.round(rawImpact) : null;
+  const impactPr =
+    typeof rawImpact === "number" && Number.isFinite(rawImpact) && rawImpact >= 0 ? Math.round(rawImpact) : null;
   const classicPr =
-    typeof rawClassic === "number" && Number.isFinite(rawClassic) && rawClassic > 0 ? Math.round(rawClassic) : null;
+    typeof rawClassic === "number" && Number.isFinite(rawClassic) && rawClassic >= 0 ? Math.round(rawClassic) : null;
   const divergence = impactPr !== null && classicPr !== null ? impactPr - classicPr : null;
   return {
     impactPr,

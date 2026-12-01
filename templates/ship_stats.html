@@ -42,11 +42,13 @@
         </div>
       </div>
 
-      {% set s_impact_pr = view.pvp.impact_pr if view.pvp.impact_pr is defined and view.pvp.impact_pr else (view.impact_pr if view.impact_pr is defined and view.impact_pr else None) %}
-      {% set s_primary_pr = s_impact_pr if s_impact_pr else view.pvp.pr %}
-      {% set s_pr_col = (s_impact_pr | pr_color) if s_impact_pr else view.pvp.pr_color %}
-      {% set s_rating = view.pvp.impact_rating if view.pvp.impact_rating is defined and view.pvp.impact_rating is not none else (view.impact_rating if view.impact_rating is defined and view.impact_rating is not none else (s_primary_pr | rating_from_pr(view.pvp.win_rate))) %}
+      {% set s_impact_pr = view.pvp.impact_pr if view.pvp.impact_pr is defined and view.pvp.impact_pr is not none else (view.impact_pr if view.impact_pr is defined and view.impact_pr is not none else None) %}
+      {% set s_primary_pr = s_impact_pr if s_impact_pr is not none else view.pvp.pr %}
+      {% set s_pr_col = (s_impact_pr | pr_color) if s_impact_pr is not none else view.pvp.pr_color %}
+      {% set s_pr_tier = (view.pvp.impact_pr_tier_key if view.pvp.impact_pr_tier_key is defined and view.pvp.impact_pr_tier_key else (s_impact_pr | pr_tier_key)) if s_impact_pr is not none else view.pvp.pr_tier_key %}
+      {% set s_rating = view.pvp.impact_rating if view.pvp.impact_rating is defined and view.pvp.impact_rating is not none else (view.impact_rating if view.impact_rating is defined and view.impact_rating is not none else (s_primary_pr | rating_from_pr)) %}
       {% set s_rating_col = view.pvp.impact_rating_color | default(view.impact_rating_color | default(s_rating | rating_color)) %}
+      {% set s_exp_source = view.expected_source if view.expected_source is defined and view.expected_source else (view.pvp.expected_source if view.pvp.expected_source is defined and view.pvp.expected_source else None) %}
       <div class="pr-hero" style="--pr-color: {{ s_pr_col }};">
         <div class="pr-hero-left">
           <div class="rating-pill" style="--rating-color: {{ s_rating_col }};">
@@ -56,10 +58,10 @@
           <div class="pr-score-big">{{ s_primary_pr | intcomma }}</div>
           <div class="pr-meta">
             <span class="pr-tier-badge">
-              {{ t("cards.impact_pr") if s_impact_pr else t("cards.classic_pr") }} · {{ t("pr_ratings." + view.pvp.pr_tier_key) }}
+              {{ t("cards.impact_pr") if s_impact_pr is not none else t("cards.classic_pr") }} · {{ t("pr_ratings." + s_pr_tier) }}
             </span>
             <span class="pr-next-hint">
-              {% if s_impact_pr %}
+              {% if s_impact_pr is not none %}
                 {{ t("cards.classic_pr") }}: <strong>{{ view.pvp.pr | intcomma }}</strong> ·
               {% endif %}
               {{ view.ship_tier | roman }} {{ view.ship_name }}
@@ -67,7 +69,7 @@
           </div>
         </div>
         <div class="meta-line">
-          {% if view.expected_source is defined and view.expected_source and view.expected_source != "wows_numbers_exact" %}
+          {% if s_exp_source and s_exp_source != "wows_numbers_exact" %}
             <span class="signal-pill signal-pill-diluted">{{ t("cards.baseline_fallback") }}</span>
           {% else %}
             {{ t("cards.pr") }} · {{ t("battle_types.pvp") }}
@@ -140,7 +142,7 @@
       <div class="footer">
         <span class="footer-brand">{{ t("cards.brand_name") }} · {{ t("cards.footer_generated") }}</span>
         <span>
-          {% if view.expected_source is defined and view.expected_source and view.expected_source != "wows_numbers_exact" %}
+          {% if s_exp_source and s_exp_source != "wows_numbers_exact" %}
             {{ t("cards.baseline_fallback") }}
           {% else %}
             {{ t("cards.baseline_exact") }}
