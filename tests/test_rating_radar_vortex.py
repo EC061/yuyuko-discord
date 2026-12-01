@@ -1026,3 +1026,601 @@ async def test_partial_rescue_never_strands_rejects_later_battles_and_guards_dra
     finally:
         await wg.aclose()
         dbm.close()
+
+
+def _make_ship_payload(ship_id: int, *, battles: int = 40) -> list[dict[str, object]]:
+    return [
+        {
+            "ship_id": ship_id,
+            "pvp": {
+                "battles": battles,
+                "wins": int(battles * 0.6),
+                "survived_battles": int(battles * 0.5),
+                "damage_dealt": battles * 135_000,
+                "frags": int(battles * 1.2),
+                "xp": battles * 2000,
+                "damage_scouting": battles * 22_000,
+                "art_agro": battles * 1_250_000,
+                "torpedo_agro": battles * 100_000,
+                "planes_killed": battles * 3,
+            },
+        }
+    ]
+
+
+def _seed_retry_env(tmp_path: Path, name: str):
+    dbm = DatabaseManager(tmp_path / f"{name}.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    wg = WGApiClient("test_key", rate_per_sec=500.0)
+    events = EventBus()
+    radar = RadarService(repo, accounts, wg, events)
+    repo.upsert_ships(
+        [
+            ShipMeta(4178523856, "Satsuma", "萨摩", 11, "Battleship", "japan", False, True, "", "", ""),
+            ShipMeta(4178524144, "Maine", "缅因", 11, "Battleship", "usa", False, True, "", "", ""),
+        ]
+    )
+    repo.upsert_pr_expected(
+        {
+            4178523856: ExpectedShipValues(4178523856, 110000.0, 0.85, 51.0),
+            4178524144: ExpectedShipValues(4178524144, 105000.0, 0.82, 50.5),
+        }
+    )
+    owner = accounts.create_email_account(
+        email=f"{name}@example.com", password_hash="h", display_name="U", is_approved=True, email_verified=True
+    )
+    return dbm, repo, accounts, wg, events, radar, owner
+
+
+@pytest.mark.asyncio
+async def test_radar_stage2_retries_twice_then_succeeds_and_enqueues_postgame_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "retry_twice")
+    sleep_calls: list[float] = []
+
+    async def _fast_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    enqueued: list[dict[str, object]] = []
+    fake_queue = MagicMock()
+    fake_queue.enqueue.side_effect = lambda payload, delay=0.0: enqueued.append(payload)
+    dbm.postgame_queue = fake_queue
+
+    pop_sample_calls: list[list[dict[str, float | int]]] = []
+    orig_record = accounts.record_ship_population_samples
+
+    def _spy_record(samples: list[dict[str, float | int]]) -> None:
+        pop_sample_calls.append(list(samples))
+        orig_record(samples)
+
+    monkeypatch.setattr(accounts, "record_ship_population_samples", _spy_record)
+
+    attempts = 0
+    retry_gate = asyncio.Event()
+    first_pass_done = asyncio.Event()
+
+    async def _fake_ships_stats(realm: str, account_id: int, **_kwargs: object) -> list[dict[str, object]]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise WGApiError("WG API error (504) on na:/ships/stats/: SOURCE_NOT_AVAILABLE")
+        await retry_gate.wait()
+        if attempts == 2:
+            raise WGApiError("WG API error (504) on na:/ships/stats/: SOURCE_NOT_AVAILABLE")
+        return _make_ship_payload(4178523856, battles=40)
+
+    monkeypatch.setattr(wg, "get_account_ships_stats", _fake_ships_stats)
+    started = int(time.time()) - 60
+
+    try:
+        async with events.subscribe(owner.id) as sub:
+            with respx.mock:
+                respx.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={"status": "ok", "data": [{"account_id": 1001, "nickname": "FlakyPlayer"}]},
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": {
+                                "1001": {
+                                    "account_id": 1001,
+                                    "nickname": "FlakyPlayer",
+                                    "hidden_profile": False,
+                                    "last_battle_time": started - 3600,
+                                    "statistics": {"pvp": {"battles": 2000, "wins": 1100}},
+                                }
+                            },
+                        },
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/clans/accountinfo/").mock(
+                    return_value=httpx.Response(200, json={"status": "ok", "data": {"1001": None}})
+                )
+
+                match = await radar.ingest_live_match(
+                    owner_account_id=owner.id,
+                    realm="na",
+                    map_name="spaces/15_NE_north",
+                    map_display_name="North",
+                    match_group="pvp",
+                    game_logic="Domination",
+                    started_at=started,
+                    vehicles=[{"name": "FlakyPlayer", "ship_id": 4178523856, "relation": 0}],
+                    lang="zh",
+                )
+
+            # Wait until first pass publishes radar.completed; ingest lock must already be released
+            collected: list[dict[str, object]] = []
+            while True:
+                ev = await asyncio.wait_for(sub.get(), timeout=2.0)
+                collected.append(ev)
+                if ev["type"] == "radar.completed":
+                    first_pass_done.set()
+                    break
+
+            assert first_pass_done.is_set()
+            # Give the event loop a tick for _run_stage2's finally block
+            await asyncio.sleep(0)
+            assert owner.id not in radar._active_user_ingests
+            assert len(enqueued) == 1
+
+            # Now let retries proceed
+            retry_gate.set()
+            while radar._bg_tasks:
+                await asyncio.gather(*list(radar._bg_tasks))
+
+            while not sub.empty():
+                collected.append(sub.get_nowait())
+
+        resolved_events = [e["player"] for e in collected if e["type"] == "radar.player_resolved"]
+        completed_events = [e["match"] for e in collected if e["type"] == "radar.completed"]
+
+        # Two retrying events (after 1st pass fail + 1st retry fail), then one "ok" event
+        assert [p["stats_status"] for p in resolved_events] == ["retrying", "retrying", "ok"]
+        assert isinstance(resolved_events[0]["stats_retry_at"], int)
+        assert isinstance(resolved_events[1]["stats_retry_at"], int)
+        assert resolved_events[2]["stats_retry_at"] is None
+        assert resolved_events[2]["ship_battles"] == 40
+        assert resolved_events[2]["predicted_rating"] is not None
+
+        # radar.completed published twice (first pass + final recovery merge); postgame enqueued once
+        assert len(completed_events) == 2
+        assert completed_events[0]["players"][0]["stats_status"] == "retrying"
+        assert completed_events[1]["players"][0]["stats_status"] == "ok"
+        assert len(enqueued) == 1
+
+        # Exponential backoff sleeps: 2s, 4s
+        assert sleep_calls == [2.0, 4.0]
+
+        # Persisted in DB and pop sample recorded exactly once
+        saved = accounts.get_live_match_for_owner(match["id"], owner.id)
+        assert saved is not None
+        p = saved["players"][0]
+        assert p["stats_status"] == "ok"
+        assert p["stats_retry_at"] is None
+        assert p["ship_battles"] == 40
+        assert p["account_pr"] > 0
+        assert sum(len(batch) for batch in pop_sample_calls) == 1
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_radar_stage2_independent_player_retries_do_not_block_each_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "retry_indep")
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    calls_by_aid: dict[int, int] = {1001: 0, 2002: 0}
+    release_slow_player = asyncio.Event()
+
+    async def _fake_ships_stats(realm: str, account_id: int, **_kwargs: object) -> list[dict[str, object]]:
+        calls_by_aid[account_id] += 1
+        if calls_by_aid[account_id] == 1:
+            raise WGApiError("WG API error (504) on na:/ships/stats/: SOURCE_NOT_AVAILABLE")
+        if account_id == 1001:
+            return _make_ship_payload(4178523856, battles=55)
+        await release_slow_player.wait()
+        return _make_ship_payload(4178524144, battles=30)
+
+    monkeypatch.setattr(wg, "get_account_ships_stats", _fake_ships_stats)
+    started = int(time.time()) - 60
+
+    try:
+        async with events.subscribe(owner.id) as sub:
+            with respx.mock:
+                respx.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": [
+                                {"account_id": 1001, "nickname": "FastRecover"},
+                                {"account_id": 2002, "nickname": "SlowRecover"},
+                            ],
+                        },
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": {
+                                "1001": {
+                                    "account_id": 1001,
+                                    "nickname": "FastRecover",
+                                    "hidden_profile": False,
+                                    "last_battle_time": started - 3600,
+                                    "statistics": {"pvp": {"battles": 1800, "wins": 1000}},
+                                },
+                                "2002": {
+                                    "account_id": 2002,
+                                    "nickname": "SlowRecover",
+                                    "hidden_profile": False,
+                                    "last_battle_time": started - 3600,
+                                    "statistics": {"pvp": {"battles": 1500, "wins": 750}},
+                                },
+                            },
+                        },
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/clans/accountinfo/").mock(
+                    return_value=httpx.Response(
+                        200, json={"status": "ok", "data": {"1001": None, "2002": None}}
+                    )
+                )
+
+                match = await radar.ingest_live_match(
+                    owner_account_id=owner.id,
+                    realm="na",
+                    map_name="spaces/15_NE_north",
+                    map_display_name="North",
+                    match_group="pvp",
+                    game_logic="Domination",
+                    started_at=started,
+                    vehicles=[
+                        {"name": "FastRecover", "ship_id": 4178523856, "relation": 0},
+                        {"name": "SlowRecover", "ship_id": 4178524144, "relation": 2},
+                    ],
+                    lang="zh",
+                )
+
+            # FastRecover must resolve to "ok" BEFORE SlowRecover is even unblocked
+            saw_fast_ok = False
+            while not saw_fast_ok:
+                ev = await asyncio.wait_for(sub.get(), timeout=2.0)
+                if (
+                    ev["type"] == "radar.player_resolved"
+                    and ev["player"]["nickname"] == "FastRecover"
+                    and ev["player"]["stats_status"] == "ok"
+                ):
+                    saw_fast_ok = True
+
+            assert not release_slow_player.is_set()
+            assert calls_by_aid[1001] == 2
+
+            # Now unblock SlowRecover and wait for all retry + debounce tasks to finish
+            release_slow_player.set()
+            while radar._bg_tasks:
+                await asyncio.gather(*list(radar._bg_tasks))
+
+        saved = accounts.get_live_match_for_owner(match["id"], owner.id)
+        assert saved is not None
+        by_name = {p["nickname"]: p for p in saved["players"]}
+        assert by_name["FastRecover"]["stats_status"] == "ok"
+        assert by_name["FastRecover"]["ship_battles"] == 55
+        assert by_name["SlowRecover"]["stats_status"] == "ok"
+        assert by_name["SlowRecover"]["ship_battles"] == 30
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_radar_stage2_retry_exhausted_marks_unavailable_and_stops_on_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "retry_unavail")
+    sleep_calls: list[float] = []
+
+    async def _fast_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    async def _always_504(_realm: str, _aid: int, **_kwargs: object) -> list[dict[str, object]]:
+        raise WGApiError("WG API error (504) on na:/ships/stats/: SOURCE_NOT_AVAILABLE")
+
+    monkeypatch.setattr(wg, "get_account_ships_stats", _always_504)
+    started = int(time.time()) - 60
+
+    try:
+        async with events.subscribe(owner.id) as sub:
+            with respx.mock:
+                respx.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={"status": "ok", "data": [{"account_id": 1001, "nickname": "OutagePlayer"}]},
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": {
+                                "1001": {
+                                    "account_id": 1001,
+                                    "nickname": "OutagePlayer",
+                                    "hidden_profile": False,
+                                    "last_battle_time": started - 3600,
+                                    "statistics": {"pvp": {"battles": 2000, "wins": 1050}},
+                                }
+                            },
+                        },
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/clans/accountinfo/").mock(
+                    return_value=httpx.Response(200, json={"status": "ok", "data": {"1001": None}})
+                )
+
+                match = await radar.ingest_live_match(
+                    owner_account_id=owner.id,
+                    realm="na",
+                    map_name="spaces/15_NE_north",
+                    map_display_name="North",
+                    match_group="pvp",
+                    game_logic="Domination",
+                    started_at=started,
+                    vehicles=[{"name": "OutagePlayer", "ship_id": 4178523856, "relation": 0}],
+                    lang="zh",
+                )
+
+            while radar._bg_tasks:
+                await asyncio.gather(*list(radar._bg_tasks))
+
+            collected: list[dict[str, object]] = []
+            while not sub.empty():
+                collected.append(sub.get_nowait())
+
+        # Cumulative wait stays <= 210s (~3.5m) with 2, 4, 8, 16, 32, 64, 64s backoff
+        assert sleep_calls == [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 64.0]
+        assert sum(sleep_calls) <= radar_mod.STAGE2_RETRY_MAX_CUMULATIVE_SECONDS
+
+        completed_events = [e["match"] for e in collected if e["type"] == "radar.completed"]
+        assert len(completed_events) == 2
+        assert completed_events[0]["players"][0]["stats_status"] == "retrying"
+        assert completed_events[1]["players"][0]["stats_status"] == "unavailable"
+        assert completed_events[1]["players"][0]["stats_retry_at"] is None
+        assert completed_events[1]["players"][0]["ship_battles"] is None
+
+        saved = accounts.get_live_match_for_owner(match["id"], owner.id)
+        assert saved is not None
+        assert saved["players"][0]["stats_status"] == "unavailable"
+        assert saved["players"][0]["stats_retry_at"] is None
+        assert saved["players"][0]["ship_battles"] is None
+
+        # --- Early stop when match becomes "completed" mid-retry ---
+        wg_calls = 0
+        sleep_gate = asyncio.Event()
+        entered_sleep = asyncio.Event()
+
+        async def _gated_sleep(_s: float) -> None:
+            entered_sleep.set()
+            await sleep_gate.wait()
+
+        async def _counting_504(_realm: str, _aid: int, **_kwargs: object) -> list[dict[str, object]]:
+            nonlocal wg_calls
+            wg_calls += 1
+            raise WGApiError("WG API error (504) on na:/ships/stats/: SOURCE_NOT_AVAILABLE")
+
+        monkeypatch.setattr(radar, "_sleep", _gated_sleep)
+        monkeypatch.setattr(wg, "get_account_ships_stats", _counting_504)
+
+        async with events.subscribe(owner.id) as sub2:
+            with respx.mock:
+                respx.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={"status": "ok", "data": [{"account_id": 1001, "nickname": "OutagePlayer"}]},
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": {
+                                "1001": {
+                                    "account_id": 1001,
+                                    "nickname": "OutagePlayer",
+                                    "hidden_profile": False,
+                                    "last_battle_time": started - 3600,
+                                    "statistics": {"pvp": {"battles": 2000, "wins": 1050}},
+                                }
+                            },
+                        },
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/clans/accountinfo/").mock(
+                    return_value=httpx.Response(200, json={"status": "ok", "data": {"1001": None}})
+                )
+
+                match2 = await radar.ingest_live_match(
+                    owner_account_id=owner.id,
+                    realm="na",
+                    map_name="spaces/15_NE_north",
+                    map_display_name="North",
+                    match_group="pvp",
+                    game_logic="Domination",
+                    started_at=started + 600,
+                    vehicles=[{"name": "OutagePlayer", "ship_id": 4178523856, "relation": 0}],
+                    lang="zh",
+                )
+
+            await asyncio.wait_for(entered_sleep.wait(), timeout=2.0)
+            assert wg_calls == 1
+            # Mark match completed before retry wakes up
+            doc2 = accounts.get_live_match_internal(match2["id"])
+            assert doc2 is not None
+            doc2["status"] = "completed"
+            accounts.save_live_match(doc2)
+
+            sleep_gate.set()
+            while radar._bg_tasks:
+                await asyncio.gather(*list(radar._bg_tasks))
+
+            evs2: list[dict[str, object]] = []
+            while not sub2.empty():
+                evs2.append(sub2.get_nowait())
+
+        # Must NOT have retried WG API or published a second radar.completed
+        assert wg_calls == 1
+        assert sum(1 for e in evs2 if e["type"] == "radar.completed") == 1
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_radar_stage2_retry_debouncer_coalesces_recoveries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "retry_coalesce")
+
+    # Make player retry sleeps instant, while keeping the debounce sleep slightly longer
+    # so both recoveries land in the same debounce window and coalesce into one merge.
+    async def _selective_sleep(seconds: float) -> None:
+        if seconds == radar_mod.STAGE2_RETRY_DEBOUNCE_SECONDS:
+            await asyncio.sleep(0.05)
+        else:
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _selective_sleep)
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    calls_by_aid: dict[int, int] = {1001: 0, 2002: 0}
+
+    async def _fake_ships_stats(_realm: str, account_id: int, **_kwargs: object) -> list[dict[str, object]]:
+        calls_by_aid[account_id] += 1
+        if calls_by_aid[account_id] == 1:
+            raise WGApiError("WG API error (504) on na:/ships/stats/: SOURCE_NOT_AVAILABLE")
+        return _make_ship_payload(4178523856 if account_id == 1001 else 4178524144, battles=25)
+
+    monkeypatch.setattr(wg, "get_account_ships_stats", _fake_ships_stats)
+    started = int(time.time()) - 60
+
+    try:
+        async with events.subscribe(owner.id) as sub:
+            with respx.mock:
+                respx.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": [
+                                {"account_id": 1001, "nickname": "CoalesceA"},
+                                {"account_id": 2002, "nickname": "CoalesceB"},
+                            ],
+                        },
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/account/info/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": {
+                                "1001": {
+                                    "account_id": 1001,
+                                    "nickname": "CoalesceA",
+                                    "hidden_profile": False,
+                                    "last_battle_time": started - 3600,
+                                    "statistics": {"pvp": {"battles": 1800, "wins": 1000}},
+                                },
+                                "2002": {
+                                    "account_id": 2002,
+                                    "nickname": "CoalesceB",
+                                    "hidden_profile": False,
+                                    "last_battle_time": started - 3600,
+                                    "statistics": {"pvp": {"battles": 1500, "wins": 750}},
+                                },
+                            },
+                        },
+                    )
+                )
+                respx.get("https://api.worldofwarships.com/wows/clans/accountinfo/").mock(
+                    return_value=httpx.Response(
+                        200, json={"status": "ok", "data": {"1001": None, "2002": None}}
+                    )
+                )
+
+                match = await radar.ingest_live_match(
+                    owner_account_id=owner.id,
+                    realm="na",
+                    map_name="spaces/15_NE_north",
+                    map_display_name="North",
+                    match_group="pvp",
+                    game_logic="Domination",
+                    started_at=started,
+                    vehicles=[
+                        {"name": "CoalesceA", "ship_id": 4178523856, "relation": 0},
+                        {"name": "CoalesceB", "ship_id": 4178524144, "relation": 2},
+                    ],
+                    lang="zh",
+                )
+
+            while radar._bg_tasks:
+                await asyncio.gather(*list(radar._bg_tasks))
+
+            evs: list[dict[str, object]] = []
+            while not sub.empty():
+                evs.append(sub.get_nowait())
+
+        # First pass radar.completed + ONE coalesced recovery radar.completed (NOT 3!)
+        completed = [e["match"] for e in evs if e["type"] == "radar.completed"]
+        assert len(completed) == 2
+        by_name = {p["nickname"]: p for p in completed[-1]["players"]}
+        assert by_name["CoalesceA"]["stats_status"] == "ok"
+        assert by_name["CoalesceB"]["stats_status"] == "ok"
+        saved = accounts.get_live_match_for_owner(match["id"], owner.id)
+        assert saved is not None
+        assert all(p["stats_status"] == "ok" for p in saved["players"])
+    finally:
+        await wg.aclose()
+        dbm.close()

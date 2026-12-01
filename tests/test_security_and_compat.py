@@ -280,19 +280,54 @@ def test_me_subcommand_normalization_and_subscription_status(repo: Repository) -
 async def test_wg_api_retries_source_not_available(monkeypatch: pytest.MonkeyPatch) -> None:
     from wows_bot.clients import wg_api as wg_mod
 
-    async def _no_sleep(_s: float) -> None:
-        return None
+    sleeps: list[float] = []
 
-    monkeypatch.setattr(wg_mod.asyncio, "sleep", _no_sleep)
+    async def _record_sleep(s: float) -> None:
+        sleeps.append(s)
+
+    monkeypatch.setattr(wg_mod.asyncio, "sleep", _record_sleep)
     client = wg_mod.WGApiClient("k", rate_per_sec=500.0)
+    client._limiter._interval = 0.0
     url = f"{wg_mod.WG_API_BASES['na']}/ships/stats/"
     busy = {"status": "error", "error": {"code": 504, "message": "SOURCE_NOT_AVAILABLE"}}
-    with respx.mock:
-        route = respx.get(url__startswith=url).mock(
-            side_effect=[httpx.Response(200, json=busy), httpx.Response(200, json={"status": "ok", "data": {}})]
-        )
-        payload = await client._request_raw("na", "/ships/stats/", {})
-    assert payload["status"] == "ok" and route.call_count == 2
+    try:
+        # Succeeds on 4th attempt after 1s, 2s, 4s backoff
+        with respx.mock:
+            route = respx.get(url__startswith=url).mock(
+                side_effect=[
+                    httpx.Response(200, json=busy),
+                    httpx.Response(200, json=busy),
+                    httpx.Response(200, json=busy),
+                    httpx.Response(200, json={"status": "ok", "data": {}}),
+                ]
+            )
+            payload = await client._request_raw("na", "/ships/stats/", {})
+        assert payload["status"] == "ok" and route.call_count == 4
+        assert sleeps == [1.0, 2.0, 4.0]
+
+        # Exhausting all 4 attempts raises WGApiError
+        sleeps.clear()
+        with respx.mock:
+            route_fail = respx.get(url__startswith=url).mock(
+                side_effect=[httpx.Response(200, json=busy)] * 4
+            )
+            with pytest.raises(wg_mod.WGApiError, match="SOURCE_NOT_AVAILABLE"):
+                await client._request_raw("na", "/ships/stats/", {})
+        assert route_fail.call_count == 4
+        assert sleeps == [1.0, 2.0, 4.0]
+
+        # Transport HTTP 503 retries stay at 3 attempts (0.75s, 1.5s)
+        sleeps.clear()
+        with respx.mock:
+            route_http = respx.get(url__startswith=url).mock(
+                side_effect=[httpx.Response(503)] * 3
+            )
+            with pytest.raises(wg_mod.WGApiError, match="HTTP 503"):
+                await client._request_raw("na", "/ships/stats/", {})
+        assert route_http.call_count == 3
+        assert sleeps == [0.75, 1.5]
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.asyncio

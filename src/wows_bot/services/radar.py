@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import random
 import re
 import time
 import uuid
@@ -49,7 +50,18 @@ POSTGAME_POLL_DELAYS: tuple[int, ...] = (180, 60, 60, 75, 75, 75, 75, 75, 75, 75
 POSTGAME_HORIZON_SECONDS = 1860  # 31 minutes max from match start
 REPLAY_MATCH_TIME_WINDOW_SECONDS = 20 * 60  # ±20 minutes for sibling/fallback replay matching
 
+# Stage-2 per-player retry backoff for transient WG /ships/stats/ failures (e.g. 504 SOURCE_NOT_AVAILABLE).
+# Exponential base 2s (2, 4, 8, 16, 32, 64s...) with 0.8-1.2x jitter, capped at ~3.5 minutes
+# so pre-match snapshots are captured before the battle ends.
+STAGE2_RETRY_BASE_DELAY = 2.0
+STAGE2_RETRY_MAX_DELAY = 64.0
+STAGE2_RETRY_MAX_CUMULATIVE_SECONDS = 210.0
+STAGE2_RETRY_JITTER_RANGE: tuple[float, float] = (0.8, 1.2)
+STAGE2_RETRY_DEBOUNCE_SECONDS = 1.5
+
 _STAGE2_PREMATCH_FIELDS: tuple[str, ...] = (
+    "stats_status",
+    "stats_retry_at",
     "account_pr",
     "ship_battles",
     "ship_wr",
@@ -302,6 +314,118 @@ def _apply_highlights(players: list[dict[str, Any]], self_clan_tag: str | None) 
         p["highlight_tags"] = tags
 
 
+class _MatchRetryCoordinator:
+    """Coalesces asynchronous per-player Stage-2 retry updates into debounced DB merges + WS publishes."""
+
+    def __init__(
+        self,
+        service: RadarService,
+        *,
+        match_id: str,
+        owner_account_id: str,
+        lang: str,
+        unsupported_mode: bool,
+        generation: int,
+        active_count: int,
+    ) -> None:
+        self._service = service
+        self.match_id = match_id
+        self.owner_account_id = owner_account_id
+        self.lang = lang
+        self.unsupported_mode = unsupported_mode
+        self.generation = generation
+        self._active_count = active_count
+        self._pending_merge: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self._pending_pop_samples: list[dict[str, float | int]] = []
+        self._timer_task: asyncio.Task[None] | None = None
+        self._flush_lock = asyncio.Lock()
+
+    def record_update(
+        self,
+        player: dict[str, Any],
+        pop_samples: list[dict[str, float | int]],
+    ) -> None:
+        self._pending_merge[_player_match_key(player)] = dict(player)
+        if pop_samples:
+            self._pending_pop_samples.extend(pop_samples)
+        self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        if self._active_count <= 1:
+            # Final task will flush immediately in task_finished()
+            return
+        if self._timer_task is not None and not self._timer_task.done():
+            return
+        task = asyncio.create_task(
+            self._debounced_flush(),
+            name=f"radar-retry-flush-{self.match_id[:8]}",
+        )
+        self._timer_task = task
+        self._service._track_bg_task(task)
+
+    async def _debounced_flush(self) -> None:
+        try:
+            await self._service._sleep(STAGE2_RETRY_DEBOUNCE_SECONDS)
+        except asyncio.CancelledError:
+            return
+        self._timer_task = None
+        await self.flush()
+
+    async def flush(self) -> None:
+        async with self._flush_lock:
+            if self._service._retry_generations.get(self.match_id) != self.generation:
+                self._pending_merge.clear()
+                self._pending_pop_samples.clear()
+                return
+            if not self._pending_merge and not self._pending_pop_samples:
+                return
+            batch = list(self._pending_merge.values())
+            self._pending_merge.clear()
+            samples = list(self._pending_pop_samples)
+            self._pending_pop_samples.clear()
+
+            if samples:
+                await asyncio.to_thread(self._service.accounts.record_ship_population_samples, samples)
+
+            if not batch:
+                return
+
+            saved_doc = await asyncio.to_thread(
+                self._service._merge_stage2_and_save,
+                self.match_id,
+                batch,
+                lang=self.lang,
+                unsupported_mode=self.unsupported_mode,
+                skip_if_terminal=True,
+            )
+            if saved_doc is not None:
+                self._service.events.publish_to_account(
+                    self.owner_account_id,
+                    {"type": "radar.completed", "match": serialize_match_for_client(saved_doc)},
+                )
+
+    async def task_finished(self) -> None:
+        self._active_count -= 1
+        if self._active_count <= 0:
+            timer = self._timer_task
+            self._timer_task = None
+            if timer is not None and not timer.done():
+                timer.cancel()
+            await self.flush()
+            if self._service._retry_generations.get(self.match_id) == self.generation:
+                self._service._retry_generations.pop(self.match_id, None)
+
+    def task_cancelled(self) -> None:
+        self._active_count -= 1
+        if self._active_count <= 0:
+            timer = self._timer_task
+            self._timer_task = None
+            if timer is not None and not timer.done():
+                timer.cancel()
+            if self._service._retry_generations.get(self.match_id) == self.generation:
+                self._service._retry_generations.pop(self.match_id, None)
+
+
 class RadarService:
     """Two-stage live match radar + durable server-side post-game diff resolution."""
 
@@ -323,6 +447,27 @@ class RadarService:
         self.default_guild_id = default_guild_id
         self._active_user_ingests: set[str] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._retry_generations: dict[str, int] = {}
+
+    def _track_bg_task(self, task: asyncio.Task[None]) -> None:
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _compute_retry_delay(self, retry_idx: int) -> float:
+        base = min(STAGE2_RETRY_MAX_DELAY, STAGE2_RETRY_BASE_DELAY * (2**retry_idx))
+        lo, hi = STAGE2_RETRY_JITTER_RANGE
+        return base * random.uniform(lo, hi)
+
+    async def _sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+    async def _is_match_stopped(self, match_id: str, generation: int) -> bool:
+        if self._retry_generations.get(match_id) != generation:
+            return True
+        latest = await asyncio.to_thread(self.accounts.get_live_match_internal, match_id)
+        if latest is None:
+            return True
+        return latest.get("status") in ("completed", "partial")
 
     async def ingest_live_match(
         self,
@@ -493,6 +638,8 @@ class RadarService:
                     "account_wr": acct_wr if not hidden else None,
                     "account_pr": None,
                     "weighted_wr": acct_wr if not hidden else None,
+                    "stats_status": None,
+                    "stats_retry_at": None,
                     "ship_battles": None,
                     "ship_wr": None,
                     "ship_avg_damage": None,
@@ -568,13 +715,15 @@ class RadarService:
             self._run_stage2(match_id, owner_account_id, lang=lang, skip_postgame=skip_postgame),
             name=f"radar-stage2-{match_id[:8]}",
         )
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        self._track_bg_task(task)
         return match_doc, True
 
     async def _run_stage2(
         self, match_id: str, owner_account_id: str, *, lang: str = "zh", skip_postgame: bool = False
     ) -> None:
+        generation = self._retry_generations.get(match_id, 0) + 1
+        self._retry_generations[match_id] = generation
+        spawned_retries = False
         try:
             match_doc = self.accounts.get_live_match_internal(match_id)
             if match_doc is None:
@@ -591,13 +740,15 @@ class RadarService:
             players = match_doc["players"]
             pop_samples: list[dict[str, float | int]] = []
 
-            async def _enrich_player(p: dict[str, Any]) -> None:
+            async def _enrich_player(
+                p: dict[str, Any], target_pop_samples: list[dict[str, float | int]]
+            ) -> bool:
                 if p.get("is_bot") or p.get("hidden_profile") or not p.get("account_id"):
-                    return
+                    return True
                 aid = int(p["account_id"])
                 sid = int(p["ship_id"])
                 if not self.wg.application_id:
-                    return
+                    return True
 
                 # Fetch trimmed PvP ship stats (cached 15m) for Account PR + Class/Tier + Active Ship
                 fields = RADAR_SHIP_FIELDS
@@ -620,8 +771,8 @@ class RadarService:
                         bypass_cache=not unsupported_mode,
                     )
                 except Exception as exc:
-                    logger.debug("Radar stage2 ships/stats failed for {}:{}: {}", realm, aid, exc)
-                    return
+                    logger.warning("Radar stage2 ships/stats failed for {}:{}: {}", realm, aid, exc)
+                    return False
 
                 pr_rows: list[tuple[int, int, float, float, float]] = []
                 ct_battles = ct_wins = 0
@@ -644,7 +795,7 @@ class RadarService:
                         ct_wins += b["wins"]
                         ct_pr_rows.append((esid, b["battles"], b["damage_dealt"], b["frags"], b["wins"]))
                     if esid == sid and b["battles"] >= 10:
-                        pop_samples.append(
+                        target_pop_samples.append(
                             {
                                 "ship_id": esid,
                                 "battles": b["battles"],
@@ -755,6 +906,8 @@ class RadarService:
                 p["predicted_color"] = pred["color"]
                 p["predicted_confidence"] = pred["confidence"]
                 p["predicted_breakdown"] = pred["breakdown"]
+                p["stats_status"] = "ok"
+                p["stats_retry_at"] = None
 
                 self.events.publish_to_account(
                     owner_account_id,
@@ -764,13 +917,32 @@ class RadarService:
                         "player": serialize_player_for_client(p),
                     },
                 )
+                return True
 
             # Bounded concurrency (4 tasks queued cleanly through WG priority limiter)
             sem = asyncio.Semaphore(4)
+            failed_players: list[tuple[dict[str, Any], float]] = []
 
             async def _bounded(player: dict[str, Any]) -> None:
                 async with sem:
-                    await _enrich_player(player)
+                    ok = await _enrich_player(player, pop_samples)
+                if not ok:
+                    first_delay = self._compute_retry_delay(0)
+                    if first_delay <= STAGE2_RETRY_MAX_CUMULATIVE_SECONDS:
+                        player["stats_status"] = "retrying"
+                        player["stats_retry_at"] = int((time.time() + first_delay) * 1000)
+                        failed_players.append((player, first_delay))
+                    else:
+                        player["stats_status"] = "unavailable"
+                        player["stats_retry_at"] = None
+                    self.events.publish_to_account(
+                        owner_account_id,
+                        {
+                            "type": "radar.player_resolved",
+                            "match_id": match_id,
+                            "player": serialize_player_for_client(player),
+                        },
+                    )
 
             await asyncio.gather(*[_bounded(p) for p in players], return_exceptions=True)
 
@@ -804,8 +976,96 @@ class RadarService:
                     {"type": "poll_postgame", "match_id": match_id, "attempt": 0, "lang": lang, "single_shot": False},
                     delay=float(POSTGAME_POLL_DELAYS[0]),
                 )
+
+            # Spawn independent per-player async retry tasks after the first pass so healthy players
+            # and the ingest lock are never blocked by transient WG 504 outages.
+            if failed_players and saved_doc.get("status") not in ("completed", "partial"):
+                coordinator = _MatchRetryCoordinator(
+                    self,
+                    match_id=match_id,
+                    owner_account_id=owner_account_id,
+                    lang=lang,
+                    unsupported_mode=unsupported_mode,
+                    generation=generation,
+                    active_count=len(failed_players),
+                )
+
+                async def _retry_player(player: dict[str, Any], first_delay: float) -> None:
+                    cumulative_wait = 0.0
+                    retry_idx = 0
+                    delay = first_delay
+                    recovered = False
+                    stopped_early = False
+                    try:
+                        while cumulative_wait + delay <= STAGE2_RETRY_MAX_CUMULATIVE_SECONDS:
+                            await self._sleep(delay)
+                            cumulative_wait += delay
+
+                            if await self._is_match_stopped(match_id, generation):
+                                stopped_early = True
+                                break
+
+                            local_samples: list[dict[str, float | int]] = []
+                            async with sem:
+                                ok = await _enrich_player(player, local_samples)
+                            if ok:
+                                coordinator.record_update(player, local_samples)
+                                recovered = True
+                                break
+
+                            retry_idx += 1
+                            next_delay = self._compute_retry_delay(retry_idx)
+                            if cumulative_wait + next_delay > STAGE2_RETRY_MAX_CUMULATIVE_SECONDS:
+                                break
+                            delay = next_delay
+                            player["stats_status"] = "retrying"
+                            player["stats_retry_at"] = int((time.time() + delay) * 1000)
+                            self.events.publish_to_account(
+                                owner_account_id,
+                                {
+                                    "type": "radar.player_resolved",
+                                    "match_id": match_id,
+                                    "player": serialize_player_for_client(player),
+                                },
+                            )
+
+                        if not recovered and not stopped_early and not await self._is_match_stopped(
+                            match_id, generation
+                        ):
+                            player["stats_status"] = "unavailable"
+                            player["stats_retry_at"] = None
+                            self.events.publish_to_account(
+                                owner_account_id,
+                                {
+                                    "type": "radar.player_resolved",
+                                    "match_id": match_id,
+                                    "player": serialize_player_for_client(player),
+                                },
+                            )
+                            coordinator.record_update(player, [])
+                    except asyncio.CancelledError:
+                        coordinator.task_cancelled()
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Radar stage2 retry task failed for match {} player {}: {}",
+                            match_id[:8],
+                            player.get("account_id"),
+                            exc,
+                        )
+                    await coordinator.task_finished()
+
+                spawned_retries = True
+                for failed_p, initial_delay in failed_players:
+                    rtask = asyncio.create_task(
+                        _retry_player(failed_p, initial_delay),
+                        name=f"radar-retry-{match_id[:8]}-{failed_p.get('account_id')}",
+                    )
+                    self._track_bg_task(rtask)
         finally:
             self._active_user_ingests.discard(owner_account_id)
+            if not spawned_retries and self._retry_generations.get(match_id) == generation:
+                self._retry_generations.pop(match_id, None)
 
     def _merge_stage2_and_save(
         self,
@@ -814,12 +1074,15 @@ class RadarService:
         *,
         lang: str,
         unsupported_mode: bool,
+        skip_if_terminal: bool = False,
     ) -> dict[str, Any] | None:
         """Re-read latest match inside a write transaction and merge Stage-2 fields without clobbering replay data."""
         enriched_by_key = {_player_match_key(p): p for p in enriched_players}
         with self.accounts.db.transaction() as tx:
             latest = self.accounts.get_live_match_internal(match_id, tx=tx)
             if latest is None:
+                return None
+            if skip_if_terminal and latest.get("status") in ("completed", "partial"):
                 return None
             latest_players = latest.get("players") or []
             for lp in latest_players:

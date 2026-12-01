@@ -242,6 +242,36 @@ export function showsPrediction(p: Pick<RadarPlayer, "hidden_profile" | "post_st
   return p.predicted_rating !== null && p.predicted_rating !== undefined;
 }
 
+export type ShipStatState =
+  | "hidden"
+  | "bot"
+  | "retrying"
+  | "unavailable"
+  | "loading"
+  | "first_battle"
+  | "ready";
+
+/**
+ * Classify how a player's Stage-2 ship/PR stats should render in Live Radar.
+ *
+ * Ensures "first_battle" ("首次 / New") is ONLY shown when `ship_battles === 0`
+ * and stats actually loaded (`stats_status === "ok"` or absent from older servers),
+ * never when Stage-2 is still loading or failed with a WG API 504.
+ */
+export function shipStatState(
+  p: Pick<RadarPlayer, "hidden_profile" | "is_bot" | "ship_battles" | "stats_status">
+): ShipStatState {
+  if (p.hidden_profile) return "hidden";
+  if (p.is_bot) return "bot";
+  if (p.stats_status === "retrying") return "retrying";
+  if (p.stats_status === "unavailable") return "unavailable";
+  if (p.ship_battles === null || p.ship_battles === undefined) return "loading";
+  if (p.ship_battles === 0 && (p.stats_status === "ok" || p.stats_status == null)) {
+    return "first_battle";
+  }
+  return "ready";
+}
+
 /** WoWS Numbers PR colour scale (mirrors the server's `PR_THRESHOLDS`). */
 export function prColor(pr: number | null | undefined): string {
   if (pr === null || pr === undefined || !Number.isFinite(pr) || pr <= 0) return "#64748b";
