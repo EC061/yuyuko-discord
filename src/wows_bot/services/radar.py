@@ -748,6 +748,9 @@ class RadarService:
                 aid = int(p["account_id"])
                 sid = int(p["ship_id"])
                 if not self.wg.application_id:
+                    # No WG key configured: stats can never load, so say so instead of "loading" forever.
+                    p["stats_status"] = "unavailable"
+                    p["stats_retry_at"] = None
                     return True
 
                 # Fetch trimmed PvP ship stats (cached 15m) for Account PR + Class/Tier + Active Ship
@@ -1053,6 +1056,19 @@ class RadarService:
                             player.get("account_id"),
                             exc,
                         )
+                        # Never leave the player persisted as "retrying" with nothing left to retry it.
+                        if player.get("stats_status") != "ok":
+                            player["stats_status"] = "unavailable"
+                            player["stats_retry_at"] = None
+                            self.events.publish_to_account(
+                                owner_account_id,
+                                {
+                                    "type": "radar.player_resolved",
+                                    "match_id": match_id,
+                                    "player": serialize_player_for_client(player),
+                                },
+                            )
+                            coordinator.record_update(player, [])
                     await coordinator.task_finished()
 
                 spawned_retries = True
