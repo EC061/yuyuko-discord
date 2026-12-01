@@ -42,15 +42,37 @@
         </div>
       </div>
 
-      <div class="pr-hero" style="--pr-color: {{ view.pvp.pr_color }};">
+      {% set s_impact_pr = view.pvp.impact_pr if view.pvp.impact_pr is defined and view.pvp.impact_pr else (view.impact_pr if view.impact_pr is defined and view.impact_pr else None) %}
+      {% set s_primary_pr = s_impact_pr if s_impact_pr else view.pvp.pr %}
+      {% set s_pr_col = (s_impact_pr | pr_color) if s_impact_pr else view.pvp.pr_color %}
+      {% set s_rating = view.pvp.impact_rating if view.pvp.impact_rating is defined and view.pvp.impact_rating is not none else (view.impact_rating if view.impact_rating is defined and view.impact_rating is not none else (s_primary_pr | rating_from_pr(view.pvp.win_rate))) %}
+      {% set s_rating_col = view.pvp.impact_rating_color | default(view.impact_rating_color | default(s_rating | rating_color)) %}
+      <div class="pr-hero" style="--pr-color: {{ s_pr_col }};">
         <div class="pr-hero-left">
-          <div class="pr-score-big">{{ view.pvp.pr }}</div>
+          <div class="rating-pill" style="--rating-color: {{ s_rating_col }};">
+            <span class="rating-pill-val">{{ "%.1f" | format(s_rating) }}</span>
+            <span class="rating-pill-lbl">{{ t("cards.impact_rating") }}</span>
+          </div>
+          <div class="pr-score-big">{{ s_primary_pr | intcomma }}</div>
           <div class="pr-meta">
-            <span class="pr-tier-badge">{{ t("pr_ratings." + view.pvp.pr_tier_key) }}</span>
-            <span class="pr-next-hint">{{ view.ship_tier | roman }} {{ view.ship_name }}</span>
+            <span class="pr-tier-badge">
+              {{ t("cards.impact_pr") if s_impact_pr else t("cards.classic_pr") }} · {{ t("pr_ratings." + view.pvp.pr_tier_key) }}
+            </span>
+            <span class="pr-next-hint">
+              {% if s_impact_pr %}
+                {{ t("cards.classic_pr") }}: <strong>{{ view.pvp.pr | intcomma }}</strong> ·
+              {% endif %}
+              {{ view.ship_tier | roman }} {{ view.ship_name }}
+            </span>
           </div>
         </div>
-        <div class="meta-line">{{ t("cards.pr") }} · {{ t("battle_types.pvp") }}</div>
+        <div class="meta-line">
+          {% if view.expected_source is defined and view.expected_source and view.expected_source != "wows_numbers_exact" %}
+            <span class="signal-pill signal-pill-diluted">{{ t("cards.baseline_fallback") }}</span>
+          {% else %}
+            {{ t("cards.pr") }} · {{ t("battle_types.pvp") }}
+          {% endif %}
+        </div>
       </div>
 
       <div class="kpi-grid">
@@ -62,7 +84,7 @@
         <div class="kpi-card">
           <div class="kpi-label">{{ t("cards.win_rate") }}</div>
           <div class="kpi-value" style="color:{{ view.pvp.win_rate_color }};">{{ view.pvp.win_rate }}%</div>
-          <div class="kpi-foot">{{ t("cards.avg_xp") }} {{ view.pvp.avg_xp | intcomma }}</div>
+          <div class="kpi-foot">{{ t("cards.avg_xp_with_prem") }} {{ view.pvp.avg_xp | intcomma }}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">{{ t("cards.avg_damage") }}</div>
@@ -90,12 +112,15 @@
               <th class="num">{{ t("cards.avg_damage") }}</th>
               <th class="num">{{ t("cards.avg_frags") }}</th>
               <th class="num">{{ t("cards.hit_ratio") }}</th>
+              <th class="num">{{ t("cards.impact_rating") }}</th>
               <th class="num">{{ t("cards.pr") }}</th>
             </tr>
           </thead>
           <tbody>
             {% for key, m in view.modes.items() %}
             {% if m.battles > 0 %}
+            {% set m_pr = m.impact_pr if m.impact_pr is defined and m.impact_pr else m.pr %}
+            {% set m_rating = m.impact_rating if m.impact_rating is defined and m.impact_rating is not none else (m_pr | rating_from_pr(m.win_rate)) %}
             <tr>
               <td><strong>{{ t("battle_types." + key) }}</strong></td>
               <td class="num">{{ m.battles | intcomma }}</td>
@@ -103,7 +128,8 @@
               <td class="num">{{ m.avg_damage | intcomma }}</td>
               <td class="num">{{ m.avg_frags }}</td>
               <td class="num">{{ m.hit_ratio }}%</td>
-              <td class="num"><span class="pr-chip" style="background:{{ m.pr_color }};">{{ m.pr }}</span></td>
+              <td class="num"><span class="rating-chip-sm" style="background:{{ m.impact_rating_color | default(m_rating | rating_color) }};">{{ "%.1f" | format(m_rating) }}</span></td>
+              <td class="num"><span class="pr-chip" style="background:{{ m.pr_color }};">{{ m_pr }}</span></td>
             </tr>
             {% endif %}
             {% endfor %}
@@ -113,7 +139,14 @@
 
       <div class="footer">
         <span class="footer-brand">{{ t("cards.brand_name") }} · {{ t("cards.footer_generated") }}</span>
-        <span>{{ view.realm | upper }} · AID {{ view.account_id }}</span>
+        <span>
+          {% if view.expected_source is defined and view.expected_source and view.expected_source != "wows_numbers_exact" %}
+            {{ t("cards.baseline_fallback") }}
+          {% else %}
+            {{ t("cards.baseline_exact") }}
+          {% endif %}
+          · {{ view.realm | upper }} · AID {{ view.account_id }}
+        </span>
       </div>
     </div>
   </div>

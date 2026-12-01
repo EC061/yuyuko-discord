@@ -114,6 +114,10 @@ class WorkerRunner:
             except Exception as exc:
                 logger.warning("Reference data sync / prune failed: {}", exc)
             try:
+                await asyncio.to_thread(self.repo.recompute_rating_baselines_from_scores)
+            except Exception as exc:
+                logger.warning("Rating baseline refresh failed: {}", exc)
+            try:
                 await asyncio.wait_for(self._stop.wait(), timeout=6 * 3600)
             except TimeoutError:
                 continue

@@ -10,10 +10,22 @@ import {
   type Line,
   type Outcome,
   type ShipClass,
+  type TagId,
   type Tone,
 } from "./commentBank";
 import type { PlayerTag } from "./postgameTags";
 import { formatCompactNumber, shipDisplayName } from "./radarMath";
+
+const PROTECTED_CARRY_TAGS = new Set<TagId>([
+  "mvp",
+  "svp",
+  "xp_ace",
+  "unsung_carry",
+  "scout_pro",
+  "cap_king",
+  "zone_warden",
+  "high_value_hunter",
+]);
 
 export interface PlayerComment {
   text: string;
@@ -45,6 +57,7 @@ export function ratingBucket(rating: number): Bucket {
 }
 
 function fill(text: string, p: RadarPlayer, lang: Lang): string {
+  const bxpVal = p.actual_base_xp ?? p.actual_breakdown?.base_xp ?? p.actual_xp ?? 0;
   return text
     .split("{ship}")
     .join(shipDisplayName(p, lang))
@@ -53,7 +66,9 @@ function fill(text: string, p: RadarPlayer, lang: Lang): string {
     .split("{frags}")
     .join(String(p.actual_frags ?? 0))
     .split("{spot}")
-    .join(formatCompactNumber(p.actual_spotting ?? 0));
+    .join(formatCompactNumber(p.actual_spotting ?? 0))
+    .split("{bxp}")
+    .join(String(Math.round(Number(bxpVal) || 0)));
 }
 
 const SHIP_CLASSES = new Set<string>(["Destroyer", "Cruiser", "Battleship", "AirCarrier", "Submarine"]);
@@ -91,10 +106,22 @@ export function composeComment(
   const highlight = goodGame ? (posTag ?? negTag) : (negTag ?? posTag);
   const tone: Tone = goodGame ? "positive" : "negative";
 
-  // Ship-class line uses the *opposite* tone of the highlight when available, so every review mixes praise
-  // and critique (e.g. MVP who never spotted, or a rough game that still tanked well).
+  // Ship-class line uses the *opposite* tone of the highlight when available, EXCEPT high-impact carries
+  // (`rating >= 7.5` or protected carry/utility badges) never randomly flip `shipTone` to negative unless
+  // the player genuinely earned a negative tag!
+  const protectedHighCarry = rating >= 7.5 || tags.some((t) => PROTECTED_CARRY_TAGS.has(t.id));
   const shipTone: Tone =
-    goodGame && negTag ? "negative" : !goodGame && posTag ? "positive" : hash(`${seed}:mix`) % 3 === 0 ? (tone === "positive" ? "negative" : "positive") : tone;
+    goodGame && negTag
+      ? "negative"
+      : !goodGame && posTag
+        ? "positive"
+        : protectedHighCarry
+          ? "positive"
+          : hash(`${seed}:mix`) % 3 === 0
+            ? tone === "positive"
+              ? "negative"
+              : "positive"
+            : tone;
   const shipClass = SHIP_CLASSES.has(p.ship_type) ? (p.ship_type as ShipClass) : null;
 
   const opener = pick(OPENERS[out]?.[bucket], `${seed}:o`, lang);

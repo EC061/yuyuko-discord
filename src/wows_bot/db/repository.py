@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
+import statistics
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
@@ -1370,6 +1373,250 @@ class Repository:
             )
             for r in rows
         }
+
+    def upsert_pr_expected_values(self, values: dict[int, ExpectedShipValues]) -> None:
+        self.upsert_pr_expected(values)
+
+    def upsert_pr_expected_snapshot(
+        self,
+        values: dict[int, ExpectedShipValues],
+        *,
+        source: str = "wows_numbers",
+        realm_scope: str = "global",
+        mode: str = "pvp",
+        fetched_at: int | None = None,
+        content_hash: str = "",
+        is_fallback: bool = False,
+    ) -> dict[str, Any]:
+        if not values:
+            raise ValueError("PR baseline must contain expected ship values")
+        for ship_id, value in values.items():
+            if not (
+                math.isfinite(value.average_damage) and value.average_damage > 0
+                and math.isfinite(value.average_frags) and value.average_frags >= 0
+                and 0 < value.win_rate <= 100
+            ):
+                raise ValueError(f"Invalid PR baseline values for ship {ship_id}")
+
+        fetched_at = int(time.time()) if fetched_at is None else fetched_at
+        scope = [source, realm_scope, mode]
+        with self.db.transaction() as tx:
+            remote = tx.query(
+                """
+                SELECT id, ship_count FROM pr_baseline_snapshots
+                WHERE source = ? AND realm_scope = ? AND mode = ?
+                  AND is_active = 1 AND is_fallback = 0
+                ORDER BY id DESC LIMIT 1
+                """,
+                scope,
+            )
+            if remote:
+                existing = remote[0]
+                if is_fallback:
+                    return {"activated": False, "reason": "kept_existing_remote", "snapshot_id": existing["id"]}
+                if existing["ship_count"] > 100 and 2 * len(values) < existing["ship_count"]:
+                    return {"activated": False, "reason": "ship_count_regression", "snapshot_id": existing["id"]}
+
+            tx.execute(
+                """
+                INSERT INTO pr_baseline_snapshots (
+                    source, realm_scope, mode, fetched_at, content_hash, is_fallback, ship_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [*scope, fetched_at, content_hash, int(is_fallback), len(values)],
+            )
+            snapshot_id = tx.query("SELECT last_insert_rowid() AS id")[0]["id"]
+            for ship_id, value in values.items():
+                tx.execute(
+                    """
+                    INSERT INTO pr_baseline_ships (snapshot_id, ship_id, average_damage, average_frags, win_rate)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [snapshot_id, ship_id, value.average_damage, value.average_frags, value.win_rate],
+                )
+            tx.execute(
+                """
+                UPDATE pr_baseline_snapshots SET is_active = (id = ?)
+                WHERE source = ? AND realm_scope = ? AND mode = ? AND (is_active = 1 OR id = ?)
+                """,
+                [snapshot_id, *scope, snapshot_id],
+            )
+            if (source, realm_scope, mode) == ("wows_numbers", "global", "pvp"):
+                tx.execute("DELETE FROM pr_expected_values")
+                tx.execute(
+                    """
+                    INSERT INTO pr_expected_values (ship_id, average_damage, average_frags, win_rate, updated_at)
+                    SELECT ship_id, average_damage, average_frags, win_rate, ?
+                    FROM pr_baseline_ships WHERE snapshot_id = ?
+                    """,
+                    [fetched_at, snapshot_id],
+                )
+        return {"activated": True, "reason": "activated", "snapshot_id": snapshot_id}
+
+    def get_pr_baseline_meta(
+        self, *, source: str = "wows_numbers", realm_scope: str = "global", mode: str = "pvp"
+    ) -> dict[str, Any] | None:
+        rows = self.db.query(
+            """
+            SELECT id AS snapshot_id, source, realm_scope, mode, fetched_at,
+                   content_hash, is_fallback, ship_count
+            FROM pr_baseline_snapshots
+            WHERE source = ? AND realm_scope = ? AND mode = ? AND is_active = 1
+            ORDER BY id DESC LIMIT 1
+            """,
+            [source, realm_scope, mode],
+        )
+        if rows:
+            return {**rows[0], "is_fallback": bool(rows[0]["is_fallback"])}
+        if (source, realm_scope, mode) != ("wows_numbers", "global", "pvp"):
+            return None
+        legacy = self.db.query(
+            """
+            SELECT MAX(updated_at) AS fetched_at, COUNT(*) AS ship_count
+            FROM pr_expected_values
+            HAVING COUNT(*) > 0 AND NOT EXISTS (
+                SELECT 1 FROM pr_baseline_snapshots
+                WHERE source = 'wows_numbers' AND realm_scope = 'global' AND mode = 'pvp'
+            )
+            """
+        )
+        if not legacy:
+            return None
+        return {
+            "snapshot_id": None, "source": source, "realm_scope": realm_scope, "mode": mode,
+            "content_hash": "legacy", "is_fallback": False, **legacy[0],
+        }
+
+    def get_active_rating_baselines(
+        self, *, model_version: str = "v2", realm_scope: str = "global", mode: str = "pvp"
+    ) -> dict[str, Any]:
+        rows = self.db.query(
+            """
+            WITH active AS (
+                SELECT s.id FROM rating_baseline_snapshots s
+                WHERE s.model_version = ? AND s.is_active = 1 AND EXISTS (
+                    SELECT 1 FROM rating_baseline_metrics m
+                    WHERE m.snapshot_id = s.id AND m.realm_scope = ? AND m.mode = ?
+                )
+                ORDER BY s.id DESC LIMIT 1
+            )
+            SELECT m.snapshot_id, m.metric, m.cohort_key, m.median, m.mean, m.sample_battles
+            FROM active a JOIN rating_baseline_metrics m ON m.snapshot_id = a.id
+            WHERE m.realm_scope = ? AND m.mode = ? AND m.match_top_tier = 0
+            """,
+            [model_version, realm_scope, mode, realm_scope, mode],
+        )
+        ship_raw_xp = {}
+        class_tier_raw_xp = {}
+        k_class = {}
+        for row in rows:
+            cohort, _, key = row["cohort_key"].partition(":")
+            if row["metric"] == "k_class" and cohort == "class_k":
+                k_class[key] = row["median"]
+            elif row["metric"] == "raw_xp":
+                stats = {name: row[name] for name in ("median", "mean", "sample_battles")}
+                if cohort == "ship":
+                    ship_raw_xp[int(key)] = stats
+                elif cohort == "class_tier":
+                    ship_type, _, tier = key.rpartition(":")
+                    class_tier_raw_xp[(ship_type, int(tier))] = stats
+        return {
+            "snapshot_id": rows[0]["snapshot_id"] if rows else None,
+            "ship_raw_xp": ship_raw_xp,
+            "class_tier_raw_xp": class_tier_raw_xp,
+            "k_class": k_class,
+        }
+
+    def recompute_rating_baselines_from_scores(
+        self,
+        *,
+        model_version: str = "v2",
+        mode: str = "pvp",
+        min_ship_samples: int = 30,
+        min_class_samples: int = 50,
+    ) -> dict[str, Any]:
+        rows = self.db.query(
+            """
+            WITH verified AS (
+                SELECT realm, roster_key, arena_unique_id, ship_id, ship_type, tier,
+                       actual_raw_xp, lobby_median_raw_xp,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY realm, account_id, arena_unique_id,
+                                        CASE WHEN arena_unique_id = 0 THEN roster_key END
+                           ORDER BY played_at DESC, roster_key
+                       ) AS position
+                FROM radar_player_match_scores
+                WHERE model_version = ? AND mode = ? AND signal_tier = 'replay_verified'
+                  AND is_afk = 0 AND short_game = 0 AND actual_raw_xp > 0
+            )
+            SELECT * FROM verified WHERE position = 1
+            """,
+            [model_version, mode],
+        )
+        arenas: set[tuple[str, int | str]] = set()
+        cohorts: dict[tuple[str, str], list[tuple[float, tuple[str, int | str]]]] = defaultdict(list)
+        for row in rows:
+            arena = (row["realm"], row["arena_unique_id"] or row["roster_key"])
+            xp = row["actual_raw_xp"]
+            ship_type = row["ship_type"]
+            arenas.add(arena)
+            cohorts[(f"ship:{row['ship_id']}", "raw_xp")].append((xp, arena))
+            if ship_type and row["tier"] > 0:
+                cohorts[(f"class_tier:{ship_type}:{row['tier']}", "raw_xp")].append((xp, arena))
+            lobby_xp = row["lobby_median_raw_xp"]
+            if ship_type and lobby_xp is not None and lobby_xp > 0 and math.isfinite(lobby_xp):
+                cohorts[(f"class_k:{ship_type}", "k_class")].append((xp / lobby_xp, arena))
+
+        metrics = []
+        for (cohort, metric), samples in cohorts.items():
+            minimum = min_ship_samples if cohort.startswith("ship:") else min_class_samples
+            if len(samples) < minimum:
+                continue
+            values = [value for value, _ in samples]
+            median = statistics.median(values)
+            if metric == "k_class":
+                median = max(0.75, min(1.35, median))
+            quartiles = statistics.quantiles(values, method="inclusive") if len(values) > 1 else (0, 0, 0)
+            metrics.append(
+                (cohort, metric, len(samples), len({arena for _, arena in samples}),
+                 median, statistics.fmean(values), quartiles[2] - quartiles[0])
+            )
+
+        if not metrics:
+            active = self.get_active_rating_baselines(model_version=model_version, mode=mode)
+            return {"snapshot_id": active["snapshot_id"], "sample_arenas": len(arenas), "metric_count": 0}
+
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                UPDATE rating_baseline_snapshots SET is_active = 0
+                WHERE model_version = ? AND is_active = 1 AND EXISTS (
+                    SELECT 1 FROM rating_baseline_metrics m
+                    WHERE m.snapshot_id = rating_baseline_snapshots.id
+                      AND m.realm_scope = 'global' AND m.mode = ?
+                )
+                """,
+                [model_version, mode],
+            )
+            tx.execute(
+                """
+                INSERT INTO rating_baseline_snapshots (model_version, created_at, sample_arenas, is_active)
+                VALUES (?, ?, ?, 1)
+                """,
+                [model_version, int(time.time()), len(arenas)],
+            )
+            snapshot_id = tx.query("SELECT last_insert_rowid() AS id")[0]["id"]
+            for metric_row in metrics:
+                tx.execute(
+                    """
+                    INSERT INTO rating_baseline_metrics (
+                        snapshot_id, mode, cohort_key, metric, sample_battles,
+                        distinct_arenas, median, mean, iqr
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [snapshot_id, mode, *metric_row],
+                )
+        return {"snapshot_id": snapshot_id, "sample_arenas": len(arenas), "metric_count": len(metrics)}
 
     def get_local_ship_leaderboard(self, realm: Realm, ship_id: int, limit: int = 15) -> list[dict[str, Any]]:
         """Local tracked-player leaderboard fallback (excludes hidden profiles)."""

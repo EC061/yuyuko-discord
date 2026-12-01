@@ -15,23 +15,29 @@ import {
   ChevronsDown,
   ChevronsUp,
   History,
+  BarChart2,
 } from "lucide-react";
-import { formatCompactNumber, formatTier, shipDisplayName, showsPrediction } from "../lib/radarMath";
+import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPrediction } from "../lib/radarMath";
 import { isReplaySourced } from "../lib/replayStats";
 import { computeMatchTags, tagsFor, type PlayerTag } from "../lib/postgameTags";
 import {
   areAllRowsExpanded,
+  computeTeamBaseXpRanks,
   damageBreakdownTitle,
   formatFragsLabel,
   formatSurvivalCell,
   playerRowKey,
+  resolveBaseXp,
+  resolveRowPrPair,
   sliceVisibleTags,
   toggleAllKeysInSet,
   toggleKeyInSet,
   type BoardDensity,
 } from "../lib/postgameLayout";
 import { SquadSpotlight, TagPill } from "./PostGameSpotlight";
-import type { Lang, LiveMatch, MatchSummaryItem, RadarPlayer, TeamAggregate } from "../types";
+import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
+import { SignalQualityBadge, usePrFocus } from "./SignalQualityBadge";
+import type { Lang, LiveMatch, MatchSummaryItem, PrFocusMode, RadarPlayer, TeamAggregate } from "../types";
 
 interface Props {
   lang: Lang;
@@ -60,13 +66,13 @@ const DENSITY_CLASSES = {
 } as const;
 
 const WIDE_GRID_COLS = {
-  replay: "grid-cols-[minmax(0,1fr)_58px_36px_46px_46px_46px_44px_100px_66px]",
-  standard: "grid-cols-[minmax(0,1fr)_58px_36px_46px_46px_100px_66px]",
+  replay: "grid-cols-[minmax(0,1fr)_48px_56px_32px_44px_44px_44px_42px_108px_60px]",
+  standard: "grid-cols-[minmax(0,1fr)_58px_36px_46px_46px_110px_64px]",
 } as const;
 
 const MEDIUM_GRID_COLS = {
-  replay: "grid-cols-[minmax(0,1fr)_64px_52px_50px_100px]",
-  standard: "grid-cols-[minmax(0,1fr)_64px_52px_100px]",
+  replay: "grid-cols-[minmax(0,1fr)_62px_48px_54px_110px]",
+  standard: "grid-cols-[minmax(0,1fr)_64px_52px_110px]",
 } as const;
 
 function DeltaBadge({ p, zh, large, compact }: { p: RadarPlayer; zh: boolean; large?: boolean; compact?: boolean }) {
@@ -141,6 +147,86 @@ function ActualScore({ p, zh }: { p: RadarPlayer; zh: boolean }) {
   return <span className="inline-block w-10 text-center text-[11px] text-[var(--text-muted)]">N/A</span>;
 }
 
+/** Compact micro-line displaying Impact PR & Classic PR simultaneously inside the score cell. */
+function RowPrMicroLine({ p, zh, prFocus }: { p: RadarPlayer; zh: boolean; prFocus: PrFocusMode }) {
+  if (p.post_status !== "exact" && p.post_status !== "diluted") return null;
+  const { impactPr, classicPr, divergence, hasFlashDivergence } = resolveRowPrPair(p);
+  if (impactPr === null && classicPr === null) return null;
+
+  if (impactPr !== null && classicPr !== null) {
+    const impactFirst = prFocus === "impact";
+    const firstVal = impactFirst ? impactPr : classicPr;
+    const firstTag = impactFirst ? (zh ? "贡献" : "IPR") : "WN";
+    const secondVal = impactFirst ? classicPr : impactPr;
+    const secondTag = impactFirst ? "WN" : zh ? "贡献" : "IPR";
+    const same = Math.abs(impactPr - classicPr) < 15;
+    const tip = zh
+      ? `贡献 PR ${impactPr.toLocaleString()} · 经典 PR (WN) ${classicPr.toLocaleString()}${
+          divergence ? ` (${divergence > 0 ? "+" : ""}${divergence})` : ""
+        }`
+      : `Impact PR ${impactPr.toLocaleString()} · Classic PR (WN) ${classicPr.toLocaleString()}${
+          divergence ? ` (${divergence > 0 ? "+" : ""}${divergence})` : ""
+        }`;
+    return (
+      <div
+        className="text-[9.5px] leading-tight tnum whitespace-nowrap flex items-center justify-center gap-1"
+        title={tip}
+        data-testid="row-pr-micro"
+      >
+        <span className="font-bold" style={{ color: prColor(firstVal) }}>
+          {firstTag} {firstVal.toLocaleString()}
+        </span>
+        {!same && (
+          <span className="text-[var(--text-muted)]">
+            · {secondTag} {secondVal.toLocaleString()}
+          </span>
+        )}
+        {hasFlashDivergence && (
+          <span className="text-[9px]" style={{ color: "var(--warning)" }} aria-hidden="true">
+            ⚡
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  const singleVal = impactPr ?? classicPr!;
+  const singleTag = impactPr !== null ? (zh ? "贡献" : "IPR") : "PR";
+  return (
+    <div
+      className="text-[9.5px] leading-tight tnum whitespace-nowrap text-center font-bold"
+      style={{ color: prColor(singleVal) }}
+      data-testid="row-pr-micro"
+    >
+      {singleTag} {singleVal.toLocaleString()}
+    </div>
+  );
+}
+
+function BaseXpValue({ p, rank, zh }: { p: RadarPlayer; rank?: number; zh: boolean }) {
+  const bxp = resolveBaseXp(p);
+  if (bxp === null) return <span className="text-[var(--text-muted)]">-</span>;
+  const rankColor =
+    rank === 1 ? "#d97706" : rank === 2 ? "#64748b" : rank === 3 ? "#b45309" : undefined;
+  return (
+    <span
+      className="inline-flex items-baseline justify-end gap-0.5 whitespace-nowrap tnum"
+      title={
+        zh
+          ? `裸经验（不含高账与涂装加成）：${bxp.toLocaleString()}${rank ? ` · 队内 #${rank}` : ""}`
+          : `Base XP (Premium-invariant): ${bxp.toLocaleString()}${rank ? ` · Team #${rank}` : ""}`
+      }
+    >
+      <span className="font-semibold text-[var(--text-primary)]">{bxp.toLocaleString()}</span>
+      {rank !== undefined && rank >= 1 && rank <= 3 && (
+        <sup className="text-[8.5px] font-black leading-none" style={{ color: rankColor }}>
+          #{rank}
+        </sup>
+      )}
+    </span>
+  );
+}
+
 function PlayerChips({ p, zh }: { p: RadarPlayer; zh: boolean }) {
   const isClanmate = p.highlight_tags.includes("clanmate");
   return (
@@ -201,7 +287,10 @@ function ExpandableTags({
       {canExpand && (
         <button
           type="button"
-          onClick={onToggle}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggle();
+          }}
           aria-expanded={false}
           title={zh ? `展开其余 ${hiddenCount} 个称号` : `Show ${hiddenCount} more badge${hiddenCount > 1 ? "s" : ""}`}
           className="inline-flex items-center h-[17px] px-1.5 rounded-full text-[10px] font-bold leading-none whitespace-nowrap cursor-pointer border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors tnum"
@@ -212,7 +301,10 @@ function ExpandableTags({
       {canCollapse && (
         <button
           type="button"
-          onClick={onToggle}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggle();
+          }}
           aria-expanded={true}
           title={zh ? "收起称号" : "Collapse badges"}
           className="inline-flex items-center h-[17px] px-1.5 rounded-full text-[10px] font-semibold leading-none whitespace-nowrap cursor-pointer border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
@@ -264,14 +356,17 @@ interface TeamBoardProps {
   hasReplay: boolean;
   tagMap: Map<string, PlayerTag[]>;
   lang: Lang;
+  prFocus: PrFocusMode;
+  onSelectPlayer: (p: RadarPlayer) => void;
 }
 
-function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps) {
+function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang, prFocus, onSelectPlayer }: TeamBoardProps) {
   const zh = lang === "zh";
   const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
   const [expandedTags, setExpandedTags] = useState<Set<string>>(() => new Set());
 
   const rowKeys = useMemo(() => rows.map((p, idx) => playerRowKey(p, idx)), [rows]);
+  const bxpRanks = useMemo(() => (hasReplay ? computeTeamBaseXpRanks(rows) : new Map<string, number>()), [rows, hasReplay]);
   const allExpanded = useMemo(() => areAllRowsExpanded(rowKeys, expandedRows), [rowKeys, expandedRows]);
 
   const densityCls = hasReplay ? DENSITY_CLASSES.replay : DENSITY_CLASSES.standard;
@@ -312,15 +407,11 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
           </span>
         </span>
         <div className="flex items-center gap-1.5 shrink-0">
-          {hasReplay && (
-            <span
-              className="chip"
-              style={{ color: "var(--success)", background: "color-mix(in srgb, var(--success) 12%, transparent)" }}
-              title={zh ? "数据来自录像结算，单局精确" : "From replay battle results: exact, single battle"}
-            >
-              {zh ? "录像数据" : "Replay data"}
-            </span>
-          )}
+          <SignalQualityBadge
+            signalTier={hasReplay ? "replay_verified" : rows.some((r) => r.post_status === "exact") ? "api_exact" : null}
+            lang={lang}
+            compact
+          />
           {rows.length > 0 && (
             <button
               type="button"
@@ -348,9 +439,10 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
       {/* Wide density: full multi-column CSS grid */}
       <div className={`${densityCls.wide} text-xs min-w-0`} data-density="wide">
         <div
-          className={`grid ${wideCols} items-center gap-x-1.5 px-2.5 py-1.5 text-[10.5px] font-semibold text-[var(--text-muted)] border-b border-[var(--border-color)]`}
+          className={`grid ${wideCols} items-center gap-x-1 px-2.5 py-1.5 text-[10.5px] font-semibold text-[var(--text-muted)] border-b border-[var(--border-color)]`}
         >
           <div className="text-left min-w-0 truncate">{zh ? "玩家 / 战舰" : "Player / Ship"}</div>
+          {hasReplay && <div className="text-right whitespace-nowrap">{zh ? "裸经验" : "BXP"}</div>}
           <div className="text-right whitespace-nowrap">{zh ? "伤害" : "DMG"}</div>
           <div className="text-right whitespace-nowrap">{zh ? "击杀" : "Frags"}</div>
           <div className="text-right whitespace-nowrap">{zh ? "点亮" : "Spot"}</div>
@@ -361,7 +453,7 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
               <div className="text-right whitespace-nowrap">{zh ? "存活" : "Alive"}</div>
             </>
           )}
-          <div className="text-center whitespace-nowrap">{zh ? "预测 → 实际" : "Pred → Act"}</div>
+          <div className="text-center whitespace-nowrap">{zh ? "评分 · PR" : "Pred → Act · PR"}</div>
           <div className="text-center whitespace-nowrap">Δ</div>
         </div>
         <div className="divide-y divide-[var(--border-color)]">
@@ -370,11 +462,14 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
             const rowTags = tagsFor(tagMap, p);
             const rowStyle = rowHighlightStyle(p, rowTags);
             const dmgTitle = damageBreakdownTitle(p, zh);
+            const bxpRank = bxpRanks.get(`${p.team}:${p.nickname}`);
             return (
               <div
                 key={key}
+                onClick={() => onSelectPlayer(p)}
+                title={zh ? "点击查看评分因子明细" : "Click to inspect score breakdown"}
                 style={rowStyle}
-                className={`grid ${wideCols} items-center gap-x-1.5 px-2.5 py-1.5 row-hover min-w-0`}
+                className={`grid ${wideCols} items-center gap-x-1 px-2.5 py-1.5 row-hover cursor-pointer min-w-0`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1 flex-wrap min-w-0">
@@ -398,6 +493,11 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                     zh={zh}
                   />
                 </div>
+                {hasReplay && (
+                  <div className="text-right whitespace-nowrap">
+                    <BaseXpValue p={p} rank={bxpRank} zh={zh} />
+                  </div>
+                )}
                 <div className="text-right tnum font-semibold whitespace-nowrap" title={dmgTitle}>
                   {p.actual_damage !== null ? p.actual_damage.toLocaleString() : "-"}
                 </div>
@@ -421,10 +521,13 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                     </div>
                   </>
                 )}
-                <div className="flex items-center justify-center gap-1 whitespace-nowrap">
-                  <ScoreBadge value={showsPrediction(p) ? p.predicted_rating : null} muted />
-                  <ArrowRight className="w-3 h-3 shrink-0 text-[var(--text-muted)]" />
-                  <ActualScore p={p} zh={zh} />
+                <div className="flex flex-col items-center justify-center gap-0.5 whitespace-nowrap">
+                  <div className="flex items-center justify-center gap-1">
+                    <ScoreBadge value={showsPrediction(p) ? p.predicted_rating : null} muted />
+                    <ArrowRight className="w-3 h-3 shrink-0 text-[var(--text-muted)]" />
+                    <ActualScore p={p} zh={zh} />
+                  </div>
+                  <RowPrMicroLine p={p} zh={zh} prFocus={prFocus} />
                 </div>
                 <div className="flex justify-center whitespace-nowrap">
                   <DeltaBadge p={p} zh={zh} compact />
@@ -451,12 +554,12 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
           </div>
           {hasReplay && (
             <div className="text-right leading-tight whitespace-nowrap">
-              <div>{zh ? "承伤" : "Taken"}</div>
+              <div>{zh ? "裸经验" : "BXP"}</div>
               <div className="text-[9.5px] font-normal opacity-80">{zh ? "存活" : "Alive"}</div>
             </div>
           )}
           <div className="text-center leading-tight whitespace-nowrap">
-            <div>{zh ? "预测 → 实际" : "Pred → Act"}</div>
+            <div>{zh ? "评分 · PR" : "Score · PR"}</div>
             <div className="text-[9.5px] font-normal opacity-80">Δ</div>
           </div>
         </div>
@@ -466,11 +569,14 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
             const rowTags = tagsFor(tagMap, p);
             const rowStyle = rowHighlightStyle(p, rowTags);
             const dmgTitle = damageBreakdownTitle(p, zh);
+            const bxpRank = bxpRanks.get(`${p.team}:${p.nickname}`);
             return (
               <div
                 key={key}
+                onClick={() => onSelectPlayer(p)}
+                title={zh ? "点击查看评分因子明细" : "Click to inspect score breakdown"}
                 style={rowStyle}
-                className={`grid ${mediumCols} items-center gap-x-1.5 px-2.5 py-1.5 row-hover min-w-0`}
+                className={`grid ${mediumCols} items-center gap-x-1.5 px-2.5 py-1.5 row-hover cursor-pointer min-w-0`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1 flex-wrap min-w-0">
@@ -510,12 +616,17 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                 </div>
                 {hasReplay && (
                   <div className="text-right leading-tight whitespace-nowrap">
-                    <div className="tnum text-[var(--text-secondary)]">
-                      {isReplaySourced(p) ? formatCompactNumber(p.actual_damage_received) : "-"}
+                    <div>
+                      <BaseXpValue p={p} rank={bxpRank} zh={zh} />
                     </div>
                     <div
                       className="text-[10.5px] tnum"
                       style={{ color: p.actual_survived ? "var(--success)" : "var(--text-muted)" }}
+                      title={
+                        isReplaySourced(p)
+                          ? `${zh ? "承伤" : "Taken"} ${formatCompactNumber(p.actual_damage_received)}`
+                          : undefined
+                      }
                     >
                       {formatSurvivalCell(p, zh)}
                     </div>
@@ -527,6 +638,7 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                     <ArrowRight className="w-3 h-3 shrink-0 text-[var(--text-muted)]" />
                     <ActualScore p={p} zh={zh} />
                   </div>
+                  <RowPrMicroLine p={p} zh={zh} prFocus={prFocus} />
                   <DeltaBadge p={p} zh={zh} compact />
                 </div>
               </div>
@@ -544,6 +656,7 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
           const dmgTitle = damageBreakdownTitle(p, zh);
           const isExpanded = expandedRows.has(key);
           const detailId = `postgame-detail-${side}-${idx}`;
+          const bxpRank = bxpRanks.get(`${p.team}:${p.nickname}`);
 
           return (
             <div key={key} style={rowStyle} className="min-w-0">
@@ -554,7 +667,7 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                 aria-controls={detailId}
                 className="w-full text-left px-2.5 py-2 row-hover cursor-pointer flex flex-col gap-1 min-w-0"
               >
-                {/* Line 1: name, chips, tier + ship, actual ScoreBadge right-aligned */}
+                {/* Line 1: name, chips, tier + ship, actual ScoreBadge + PR right-aligned */}
                 <div className="flex items-start justify-between gap-2 min-w-0 w-full">
                   <div className="flex items-center gap-x-1.5 gap-y-0.5 flex-wrap min-w-0 flex-1 leading-snug">
                     <span className="font-semibold wrap-anywhere min-w-0">
@@ -570,7 +683,10 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                     </span>
                   </div>
                   <div className="shrink-0 flex items-center gap-1">
-                    <ActualScore p={p} zh={zh} />
+                    <div className="flex flex-col items-end gap-0.5">
+                      <ActualScore p={p} zh={zh} />
+                      <RowPrMicroLine p={p} zh={zh} prFocus={prFocus} />
+                    </div>
                     <ChevronDown
                       className={`w-3.5 h-3.5 text-[var(--text-muted)] transition-transform duration-150 ${
                         isExpanded ? "rotate-180" : ""
@@ -579,7 +695,7 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                   </div>
                 </div>
 
-                {/* Line 2: damage, frags, and Δ badge */}
+                {/* Line 2: damage, frags, BXP (replay), and Δ badge */}
                 <div className="flex items-center justify-between gap-2 flex-wrap min-w-0 w-full">
                   <div className="flex items-center gap-2.5 flex-wrap min-w-0">
                     <span className="font-semibold tnum" title={dmgTitle}>
@@ -591,6 +707,12 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                     <span className="text-[11px] text-[var(--text-secondary)] tnum">
                       {formatFragsLabel(p.actual_frags, zh)}
                     </span>
+                    {hasReplay && resolveBaseXp(p) !== null && (
+                      <span className="text-[11px] text-[var(--text-secondary)] tnum">
+                        <span className="text-[10px] text-[var(--text-muted)] mr-0.5">{zh ? "裸经验" : "BXP"}</span>
+                        <BaseXpValue p={p} rank={bxpRank} zh={zh} />
+                      </span>
+                    )}
                   </div>
                   <div className="shrink-0">
                     <DeltaBadge p={p} zh={zh} compact />
@@ -615,6 +737,9 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                     </NarrowDetailStat>
                     {hasReplay && (
                       <>
+                        <NarrowDetailStat label={zh ? "裸经验" : "Base XP"}>
+                          <BaseXpValue p={p} rank={bxpRank} zh={zh} />
+                        </NarrowDetailStat>
                         <NarrowDetailStat label={zh ? "承受伤害" : "Damage Taken"}>
                           {isReplaySourced(p) ? formatCompactNumber(p.actual_damage_received) : "-"}
                         </NarrowDetailStat>
@@ -626,15 +751,27 @@ function TeamBoard({ side, rows, agg, hasReplay, tagMap, lang }: TeamBoardProps)
                       </>
                     )}
                   </div>
-                  {rowTags.length > 0 && (
-                    <ExpandableTags
-                      tags={rowTags}
-                      density="narrow"
-                      expanded={expandedTags.has(key)}
-                      onToggle={() => handleToggleTags(key)}
-                      zh={zh}
-                    />
-                  )}
+                  <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                    <div className="min-w-0 flex-1">
+                      {rowTags.length > 0 && (
+                        <ExpandableTags
+                          tags={rowTags}
+                          density="narrow"
+                          expanded={expandedTags.has(key)}
+                          onToggle={() => handleToggleTags(key)}
+                          zh={zh}
+                        />
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onSelectPlayer(p)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-semibold border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--accent-text)] hover:border-[var(--accent)] cursor-pointer transition-colors shrink-0"
+                    >
+                      <BarChart2 className="w-3 h-3 shrink-0" />
+                      {zh ? "评分明细" : "Breakdown"}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -705,6 +842,21 @@ export const PostGameView: React.FC<Props> = ({
 }) => {
   const zh = lang === "zh";
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [breakdownKey, setBreakdownKey] = useState<{ team: string; nickname: string } | null>(null);
+  const [prFocus] = usePrFocus();
+
+  const breakdownPlayer = useMemo(() => {
+    if (!breakdownKey || !match) return null;
+    return (
+      match.players.find(
+        (p) => p.team === breakdownKey.team && p.nickname === breakdownKey.nickname
+      ) || null
+    );
+  }, [match, breakdownKey]);
+
+  const handleOpenBreakdown = (p: RadarPlayer) => {
+    setBreakdownKey({ team: p.team, nickname: p.nickname });
+  };
 
   const selfPlayer = useMemo(
     () => (match?.players || []).find((p) => p.is_self) || null,
@@ -985,21 +1137,37 @@ export const PostGameView: React.FC<Props> = ({
                       </div>
                     </div>
                     <div className="px-3.5 @[560px]:px-4 py-3 border-t border-[var(--border-color)] bg-[var(--bg-card)] min-w-0">
-                      <div className="flex items-start gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)] mb-2 min-w-0">
-                        {match.coverage.unsupported_mode ? (
-                          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        ) : (
-                          <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] font-semibold text-[var(--text-secondary)] mb-2 min-w-0">
+                        <div className="flex items-start gap-1.5 min-w-0">
+                          {match.coverage.unsupported_mode ? (
+                            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          ) : (
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          )}
+                          <span className="min-w-0 break-words">
+                            {match.coverage.unsupported_mode
+                              ? zh
+                                ? "该战斗模式不受 WG /ships/stats/ 战后差值支持（仅显示局内预测）。"
+                                : "This battle mode is not tracked by WG /ships/stats/ (pre-match predictions only)."
+                              : zh
+                                ? `归因覆盖率 ${match.coverage.exact_count}/${match.coverage.total_humans} 精确（${match.coverage.coverage_pct}%）· 评分不含高账加成经验，点击任意行可看评分因子明细`
+                                : `Attribution coverage ${match.coverage.exact_count}/${match.coverage.total_humans} exact (${match.coverage.coverage_pct}%) · Premium-XP invariant; click any row for score breakdown`}
+                          </span>
+                        </div>
+                        {!match.coverage.unsupported_mode && (
+                          <SignalQualityBadge
+                            signalTier={
+                              hasReplay
+                                ? "replay_verified"
+                                : match.coverage.exact_count > 0
+                                  ? "api_exact"
+                                  : match.coverage.diluted_count > 0
+                                    ? "api_diluted"
+                                    : null
+                            }
+                            lang={lang}
+                          />
                         )}
-                        <span className="min-w-0 break-words">
-                          {match.coverage.unsupported_mode
-                            ? zh
-                              ? "该战斗模式不受 WG /ships/stats/ 战后差值支持（仅显示局内预测）。"
-                              : "This battle mode is not tracked by WG /ships/stats/ (pre-match predictions only)."
-                            : zh
-                              ? `归因覆盖率 ${match.coverage.exact_count}/${match.coverage.total_humans} 精确（${match.coverage.coverage_pct}%）· 评分不含高账加成经验，Δ 死区 ±1.5`
-                              : `Attribution coverage ${match.coverage.exact_count}/${match.coverage.total_humans} exact (${match.coverage.coverage_pct}%) · Premium-XP invariant; Δ dead-zone ±1.5`}
-                        </span>
                       </div>
                       {!match.coverage.unsupported_mode && <CoverageStrip c={match.coverage} zh={zh} />}
                     </div>
@@ -1014,6 +1182,7 @@ export const PostGameView: React.FC<Props> = ({
                 outcome={match.outcome}
                 matchId={match.id}
                 lang={lang}
+                onOpenBreakdown={handleOpenBreakdown}
                 title={
                   spotlightPlayers.length > 1
                     ? zh
@@ -1036,6 +1205,8 @@ export const PostGameView: React.FC<Props> = ({
                     hasReplay={hasReplay}
                     tagMap={tagMap}
                     lang={lang}
+                    prFocus={prFocus}
+                    onSelectPlayer={handleOpenBreakdown}
                   />
                   <TeamBoard
                     key={`${match.id}-enemy`}
@@ -1045,6 +1216,8 @@ export const PostGameView: React.FC<Props> = ({
                     hasReplay={hasReplay}
                     tagMap={tagMap}
                     lang={lang}
+                    prFocus={prFocus}
+                    onSelectPlayer={handleOpenBreakdown}
                   />
                 </div>
               </div>
@@ -1052,6 +1225,13 @@ export const PostGameView: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      <PlayerBreakdownDrawer
+        player={breakdownPlayer}
+        mode="postgame"
+        lang={lang}
+        onClose={() => setBreakdownKey(null)}
+      />
     </div>
   );
 };

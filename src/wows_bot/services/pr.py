@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 
@@ -12,6 +12,25 @@ class ExpectedShipValues:
     average_damage: float
     average_frags: float
     win_rate: float
+
+
+@dataclass(frozen=True, slots=True)
+class ShipNormalizedPRResult:
+    """Career PR where every battle counts equally, regardless of the ship's expected damage."""
+
+    ship_norm_pr: float
+    classic_pr: float
+    total_ships: int
+    exact_ships: int
+    fallback_ships: int
+    unrated_ships: int
+    covered_battles: int
+    total_battles: int
+
+
+# Battles at which a ship's own ratios get half weight vs its class mean (small-sample shrinkage).
+SHIP_NORM_SHRINK_BATTLES = 20.0
+IMPACT_PR_MAX = 3500
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,3 +150,94 @@ def _pr_from_totals(
     n_wins = max(0.0, (r_wins - 0.7) / (1.0 - 0.7))
 
     return 700.0 * n_dmg + 300.0 * n_frags + 150.0 * n_wins
+
+
+def _valid_expected(exp: ExpectedShipValues | None) -> bool:
+    return exp is not None and exp.average_damage > 0 and exp.average_frags > 0 and exp.win_rate > 0
+
+
+def _normalize_pr_ratios(r_dmg: float, r_frags: float, r_wins: float) -> float:
+    n_dmg = max(0.0, (r_dmg - 0.4) / (1.0 - 0.4))
+    n_frags = max(0.0, (r_frags - 0.1) / (1.0 - 0.1))
+    n_wins = max(0.0, (r_wins - 0.7) / (1.0 - 0.7))
+    return 700.0 * n_dmg + 300.0 * n_frags + 150.0 * n_wins
+
+
+def calculate_pr_ship_normalized(
+    ship_rows: Iterable[tuple[int, int, float, float, float]],
+    expected_map: dict[int, ExpectedShipValues],
+    *,
+    ship_classes: dict[int, str] | None = None,
+    fallback_resolver: Callable[[int], ExpectedShipValues | None] | None = None,
+) -> ShipNormalizedPRResult:
+    """Battle-weighted mean of per-ship PR ratios, shrunk toward the class mean for small samples.
+
+    Classic aggregate PR divides summed damage by summed expected damage, so high-expected ships
+    (battleships) dominate a mixed career. Here each ship contributes its own ratios weighted by
+    battles only. ``ship_rows`` items are ``(ship_id, battles, total_damage, total_frags, total_wins)``.
+    """
+    rows = [r for r in ship_rows if r[1] > 0]
+    classic = calculate_pr_aggregate(rows, expected_map)
+
+    covered: list[tuple[str, float, float, float, float]] = []  # (class, b, r_dmg, r_frags, r_wins)
+    exact = fallback = unrated = 0
+    total_battles = 0
+    for ship_id, battles, dmg, frags, wins in rows:
+        total_battles += battles
+        exp = expected_map.get(ship_id)
+        if exp is not None and _valid_expected(exp):
+            exact += 1
+        else:
+            exp = fallback_resolver(ship_id) if fallback_resolver is not None else None
+            if exp is None or not _valid_expected(exp):
+                unrated += 1
+                continue
+            fallback += 1
+        b = float(battles)
+        covered.append(
+            (
+                ship_classes.get(ship_id, "_all") if ship_classes else "_all",
+                b,
+                dmg / (exp.average_damage * b),
+                frags / (exp.average_frags * b),
+                wins / ((exp.win_rate / 100.0) * b),
+            )
+        )
+
+    covered_battles = int(sum(c[1] for c in covered))
+    ship_norm = 0.0
+    if covered:
+        sums: dict[str, list[float]] = {}
+        for cls, b, rd, rf, rw in covered:
+            acc = sums.setdefault(cls, [0.0, 0.0, 0.0, 0.0])
+            acc[0] += b
+            acc[1] += b * rd
+            acc[2] += b * rf
+            acc[3] += b * rw
+        means = {cls: (a[1] / a[0], a[2] / a[0], a[3] / a[0]) for cls, a in sums.items()}
+
+        tot_b = tot_d = tot_f = tot_w = 0.0
+        for cls, b, rd, rf, rw in covered:
+            md, mf, mw = means[cls]
+            w = b / (b + SHIP_NORM_SHRINK_BATTLES)
+            tot_b += b
+            tot_d += b * (w * rd + (1.0 - w) * md)
+            tot_f += b * (w * rf + (1.0 - w) * mf)
+            tot_w += b * (w * rw + (1.0 - w) * mw)
+        ship_norm = _normalize_pr_ratios(tot_d / tot_b, tot_f / tot_b, tot_w / tot_b)
+
+    return ShipNormalizedPRResult(
+        ship_norm_pr=ship_norm,
+        classic_pr=classic,
+        total_ships=len(rows),
+        exact_ships=exact,
+        fallback_ships=fallback,
+        unrated_ships=unrated,
+        covered_battles=covered_battles,
+        total_battles=total_battles,
+    )
+
+
+def impact_pr_from_composite(composite: float) -> int:
+    """Map a rating-v2 composite ratio (1.0 = expected) onto the PR scale (1.0 -> 1150)."""
+    return max(0, min(IMPACT_PR_MAX, int(round(1150.0 + 1500.0 * (composite - 1.0)))))

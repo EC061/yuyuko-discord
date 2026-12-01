@@ -5,7 +5,7 @@ const ALL_TAGS: TagId[] = [
   "mvp", "svp", "damage_king", "scout_pro", "reaper", "tank", "sky_shield", "dark_horse",
   "overperformer", "all_rounder", "survivor", "upset", "underperformer", "passenger", "sacrifice",
   "citadel_king", "arsonist", "flood_lord", "torpedo_ace", "sharpshooter", "brawler", "cap_king", "iron_wall",
-  "speedrun", "pacifist",
+  "speedrun", "pacifist", "xp_ace", "unsung_carry", "zone_warden", "high_value_hunter",
 ];
 
 const groups: Array<[string, Line[] | undefined]> = [
@@ -23,7 +23,7 @@ const groups: Array<[string, Line[] | undefined]> = [
 ];
 
 const PLACEHOLDER = /\{(\w+)\}/g;
-const ALLOWED = new Set(["ship", "dmg", "frags", "spot"]);
+const ALLOWED = new Set(["ship", "dmg", "frags", "spot", "bxp"]);
 
 describe.each(groups)("%s", (_name, lines) => {
   it(`has at least ${MIN_VARIANTS} unique, well-formed variants`, () => {

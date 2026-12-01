@@ -36,9 +36,24 @@ class PollerService:
 
     async def sync_reference_data(self) -> None:
         """Refresh PR expected values and WG ship encyclopedia (offloaded to thread)."""
-        pr_values = await self.pr_client.fetch_expected_values()
-        if pr_values:
-            await asyncio.to_thread(self.repo.upsert_pr_expected, pr_values)
+        fetch_with_meta = getattr(self.pr_client, "fetch_expected_values_with_meta", None)
+        if fetch_with_meta is None:
+            pr_values = await self.pr_client.fetch_expected_values()
+            if pr_values:
+                await asyncio.to_thread(self.repo.upsert_pr_expected_snapshot, pr_values)
+        else:
+            result = await fetch_with_meta()
+            if result.values:
+                snapshot = await asyncio.to_thread(
+                    self.repo.upsert_pr_expected_snapshot,
+                    result.values,
+                    source=result.source,
+                    fetched_at=result.fetched_at,
+                    content_hash=result.content_hash,
+                    is_fallback=result.is_fallback,
+                )
+                if not snapshot["activated"]:
+                    logger.warning("Kept PR baseline snapshot {} ({})", snapshot["snapshot_id"], snapshot["reason"])
 
         try:
             ships = await self.wg.fetch_encyclopedia_ships(self.settings.default_realm)
