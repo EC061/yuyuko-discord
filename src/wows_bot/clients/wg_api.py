@@ -7,7 +7,7 @@ import heapq
 import time
 from collections import deque
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 from loguru import logger
@@ -15,6 +15,7 @@ from loguru import logger
 from wows_bot.config import (
     ALLOWED_WG_ICON_SUFFIXES,
     WG_API_BASES,
+    WG_AUTH_BASES,
     WG_CLAN_PORTAL_BASES,
     WG_GLOSS_ICON_BASE,
     WG_VORTEX_BASES,
@@ -34,7 +35,18 @@ _SHIP_TYPE_TAGS = ("Battleship", "Cruiser", "Destroyer", "AirCarrier", "Submarin
 
 
 class WGApiError(RuntimeError):
-    """Sanitized exception raised on WG API errors (never includes application_id)."""
+    """Sanitized exception raised on WG API errors (never includes application_id or access_token)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        wg_message: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.wg_message = wg_message
 
 
 def sanitize_wg_icon_url(raw_url: str | None) -> str:
@@ -268,10 +280,18 @@ class WGApiClient:
                 err = payload.get("error") or {}
                 code = err.get("code")
                 msg = str(err.get("message") or "unknown")
-                last_err = WGApiError(f"WG API error ({code}) on {realm}:{path}: {msg}")
-                # 407 = rate limit; 504 SOURCE_NOT_AVAILABLE = WG backend briefly unreachable.
-                # 4 attempts total with 1s, 2s, 4s backoff.
-                if code in (407, 504) and attempt + 1 < api_max_retries:
+                last_err = WGApiError(
+                    f"WG API error ({code}) on {realm}:{path}: {msg}",
+                    code=int(code) if isinstance(code, int) else None,
+                    wg_message=msg,
+                )
+                # 407 REQUEST_LIMIT_EXCEEDED = rate limit (never retry 407 INVALID_ACCESS_TOKEN);
+                # 504 SOURCE_NOT_AVAILABLE = WG backend briefly unreachable.
+                is_retryable_wg_err = (
+                    (code == 407 and msg == "REQUEST_LIMIT_EXCEEDED")
+                    or code == 504
+                )
+                if is_retryable_wg_err and attempt + 1 < api_max_retries:
                     await asyncio.sleep(1.0 * (2**attempt))
                     continue
                 raise last_err
@@ -279,6 +299,161 @@ class WGApiClient:
             return payload
 
         raise last_err or WGApiError(f"WG API failed on {realm}:{path}")
+
+    async def _post_raw(
+        self,
+        realm: Realm,
+        url: str,
+        label: str,
+        form_data: dict[str, Any],
+        *,
+        max_retries: int = 3,
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any]:
+        """Issue a priority-rate-limited WG API POST with form body (keeps access_token out of URLs)."""
+        self._ensure_key()
+        body = {"application_id": self.application_id}
+        body.update({k: v for k, v in form_data.items() if v is not None})
+
+        last_err: WGApiError | None = None
+        for attempt in range(max_retries):
+            await self._limiter.acquire(priority=priority)
+            try:
+                resp = await self._client.post(url, data=body)
+            except httpx.TimeoutException as exc:
+                last_err = WGApiError(f"WG API timeout on {realm}:{label}")
+                if attempt + 1 < max_retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                raise last_err from exc
+            except httpx.HTTPError:
+                raise WGApiError(f"WG API network error on {realm}:{label}") from None
+
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = WGApiError(
+                    f"WG API HTTP {resp.status_code} on {realm}:{label}",
+                    code=resp.status_code,
+                    wg_message=f"HTTP_{resp.status_code}",
+                )
+                if attempt + 1 < max_retries:
+                    await asyncio.sleep(0.75 * (2**attempt))
+                    continue
+                raise last_err
+
+            if resp.status_code >= 400:
+                raise WGApiError(
+                    f"WG API HTTP {resp.status_code} on {realm}:{label}",
+                    code=resp.status_code,
+                    wg_message=f"HTTP_{resp.status_code}",
+                )
+
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise WGApiError(f"WG API invalid JSON on {realm}:{label}") from exc
+
+            if payload.get("status") != "ok":
+                err = payload.get("error") or {}
+                code = err.get("code")
+                msg = str(err.get("message") or "unknown")
+                last_err = WGApiError(
+                    f"WG API error ({code}) on {realm}:{label}: {msg}",
+                    code=int(code) if isinstance(code, int) else None,
+                    wg_message=msg,
+                )
+                is_retryable = (
+                    (code == 407 and msg == "REQUEST_LIMIT_EXCEEDED")
+                    or code == 504
+                )
+                if is_retryable and attempt + 1 < max_retries:
+                    await asyncio.sleep(1.0 * (2**attempt))
+                    continue
+                raise last_err
+
+            return payload
+
+        raise last_err or WGApiError(f"WG API failed on {realm}:{label}")
+
+    def build_wg_login_url(self, realm: Realm, redirect_uri: str, expires_at: int) -> str:
+        """Build Wargaming OpenID login URL (shared wot/auth namespace valid for WoWS)."""
+        self._ensure_key()
+        params = urlencode(
+            {
+                "application_id": self.application_id,
+                "redirect_uri": redirect_uri,
+                "expires_at": str(int(expires_at)),
+                "display": "page",
+            }
+        )
+        return f"{WG_AUTH_BASES[realm]}/login/?{params}"
+
+    async def auth_prolongate(
+        self,
+        realm: Realm,
+        access_token: str,
+        expires_at: int,
+        *,
+        priority: int = PRIORITY_POLLER,
+    ) -> dict[str, Any]:
+        """Extend/rotate an active WG OpenID access_token via POST form body."""
+        url = f"{WG_AUTH_BASES[realm]}/prolongate/"
+        payload = await self._post_raw(
+            realm,
+            url,
+            "/wot/auth/prolongate/",
+            {"access_token": access_token, "expires_at": str(int(expires_at))},
+            priority=priority,
+            max_retries=1,
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict) or not data.get("access_token"):
+            raise WGApiError(f"WG API invalid prolongate response on {realm}")
+        return data
+
+    async def auth_logout(
+        self,
+        realm: Realm,
+        access_token: str,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> None:
+        """Revoke a WG OpenID access_token via POST form body."""
+        url = f"{WG_AUTH_BASES[realm]}/logout/"
+        await self._post_raw(
+            realm,
+            url,
+            "/wot/auth/logout/",
+            {"access_token": access_token},
+            max_retries=2,
+            priority=priority,
+        )
+
+    async def get_account_private(
+        self,
+        realm: Realm,
+        account_id: int,
+        access_token: str,
+        *,
+        priority: int = PRIORITY_DISCORD,
+    ) -> dict[str, Any] | None:
+        """Fetch authenticated private port ship IDs and wallet balances via POST form body."""
+        url = f"{WG_API_BASES[realm]}/account/info/"
+        payload = await self._post_raw(
+            realm,
+            url,
+            "/account/info/[private]",
+            {
+                "account_id": str(int(account_id)),
+                "access_token": access_token,
+                "extra": "private.port",
+                "fields": "nickname,hidden_profile,private.port,private.gold,private.credits,private.free_xp",
+            },
+            priority=priority,
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return None
+        return data.get(str(int(account_id)))
 
     async def _get(
         self,
@@ -523,6 +698,7 @@ class WGApiClient:
                 logger.warning("WG /encyclopedia/ships zh-cn fetch failed ({}): {}", type(exc).__name__, exc)
 
         self.last_encyclopedia_had_vortex = bool(vortex_map)
+        self.last_encyclopedia_ship_tags: dict[int, dict[str, Any]] = {}
 
         all_ids = set(en_map.keys()) | set(vortex_map.keys())
         ships: list[ShipMeta] = []
@@ -551,6 +727,14 @@ class WGApiClient:
             )
 
             tags = vortex.get("tags") or []
+            vortex_group = str(vortex.get("group") or "")
+            raw_vortex_name = str(v_short.get("en") or v_mark.get("en") or en.get("name") or "")
+            if vortex or raw_vortex_name.startswith("["):
+                self.last_encyclopedia_ship_tags[sid] = {
+                    "vortex_group": vortex_group,
+                    "tags": [str(t) for t in tags] if isinstance(tags, list) else [],
+                    "raw_name": raw_vortex_name,
+                }
             v_type = next((t for t in _SHIP_TYPE_TAGS if t in tags), "")
             tier = int(en.get("tier") or vortex.get("level") or 0)
             ship_type = str(en.get("type") or v_type or "")

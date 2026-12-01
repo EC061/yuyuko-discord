@@ -102,6 +102,7 @@ async def server_meta(container: ApiContainer = Depends(get_container)) -> dict[
         "api_version": 1,
         "registration_mode": container.settings.registration_mode,
         "discord_oauth_enabled": container.settings.discord_oauth_configured,
+        "wg_openid_enabled": bool(container.wg_auth is not None and container.wg_auth.enabled),
         "smtp_enabled": container.auth.mailer.is_enabled,
         "supported_realms": ["na", "eu", "asia"],
         "internal_notice": (
@@ -434,9 +435,18 @@ async def auth_me(
         user_id=owner_id,
         fallback=container.settings.default_language,
     )
+    fallback_owner = f"app:{account.id}" if account.discord_user_id else None
+    pref_currency = "USD"
+    pref_currency_updated_at = 0
+    if container.wg_auth is not None:
+        pref_currency, pref_currency_updated_at = container.wg_auth.repo.get_preferred_currency(
+            owner_id, fallback_owner_key=fallback_owner
+        )
     return {
         "account": container.auth.public_account_dict(account),
         "language": lang,
+        "preferred_currency": pref_currency,
+        "preferred_currency_updated_at": pref_currency_updated_at,
         "bindings": [
             {
                 "id": b.id,

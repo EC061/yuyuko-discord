@@ -1,5 +1,6 @@
 export type Realm = "na" | "eu" | "asia";
 export type Lang = "zh" | "en";
+export type CurrencyCode = "USD" | "EUR" | "CNY" | "JPY";
 
 export interface ServerMeta {
   name: string;
@@ -7,6 +8,7 @@ export interface ServerMeta {
   api_version?: number;
   registration_mode: "guild_or_invite" | "open";
   discord_oauth_enabled: boolean;
+  wg_openid_enabled?: boolean;
   smtp_enabled: boolean;
   supported_realms: Realm[];
   internal_notice: string;
@@ -96,6 +98,8 @@ export interface WowsBinding {
 export interface AuthMeResponse {
   account: AppAccount;
   language: Lang;
+  preferred_currency?: CurrencyCode;
+  preferred_currency_updated_at?: number;
   bindings: WowsBinding[];
 }
 

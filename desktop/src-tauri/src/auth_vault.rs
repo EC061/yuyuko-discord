@@ -422,6 +422,93 @@ impl AuthVault {
         strip_sensitive_tokens(&mut payload);
         Ok(payload)
     }
+
+    /// RFC 8252 loopback flow for Wargaming OpenID read-only port authorization.
+    /// Zero WG secrets in desktop binary; WG token is stored encrypted server-side only.
+    pub async fn run_wg_openid(&self, realm: &str) -> Result<Value, String> {
+        let realm_clean = realm.trim().to_ascii_lowercase();
+        if !matches!(realm_clean.as_str(), "na" | "eu" | "asia") {
+            return Err("Invalid Wargaming realm".to_string());
+        }
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Failed to bind local WG auth callback: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Cannot read loopback port: {e}"))?
+            .port();
+
+        let (verifier, challenge) = generate_pkce();
+        let (server_url, snap_gen) = {
+            let g = self.state.lock().await;
+            (g.server_url.clone(), g.generation)
+        };
+
+        let start_resp = self
+            .api_request(
+                "POST",
+                "/api/v1/wg-auth/start",
+                Some(json!({
+                    "realm": realm_clean,
+                    "code_challenge": challenge,
+                    "local_redirect_port": port
+                })),
+                true,
+            )
+            .await?;
+
+        if !start_resp.ok {
+            return Err(format!("WG OpenID start failed: {}", start_resp.body));
+        }
+        let authorize_url = start_resp
+            .body
+            .get("authorize_url")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing authorize_url")?
+            .to_string();
+        let expected_state = start_resp
+            .body
+            .get("state")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing state")?
+            .to_string();
+
+        validate_wg_login_url(&authorize_url, &realm_clean, &server_url)?;
+        tauri_plugin_opener::open_url(&authorize_url, None::<&str>)
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+
+        let exchange_code = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            wait_for_loopback_callback(listener, &expected_state),
+        )
+        .await
+        .map_err(|_| "Wargaming login timed out waiting for browser callback".to_string())??;
+
+        let current_gen = self.state.lock().await.generation;
+        if current_gen != snap_gen {
+            return Err("Session changed during Wargaming authorization".to_string());
+        }
+
+        let ex_resp = self
+            .api_request(
+                "POST",
+                "/api/v1/wg-auth/exchange",
+                Some(json!({
+                    "exchange_code": exchange_code,
+                    "state": expected_state,
+                    "code_verifier": verifier,
+                    "bind": true,
+                    "make_default": false
+                })),
+                true,
+            )
+            .await?;
+
+        if !ex_resp.ok {
+            return Err(format!("WG OpenID exchange failed: {}", ex_resp.body));
+        }
+        Ok(ex_resp.body)
+    }
 }
 
 fn strip_sensitive_tokens(val: &mut Value) {
@@ -450,6 +537,38 @@ pub fn validate_discord_authorize_url(raw: &str) -> Result<(), String> {
         || parsed.port().is_some()
     {
         return Err("Refused non-Discord authorize_url".to_string());
+    }
+    Ok(())
+}
+
+pub fn validate_wg_login_url(raw: &str, realm: &str, expected_server_url: &str) -> Result<(), String> {
+    let expected_host = match realm {
+        "na" => "api.worldoftanks.com",
+        "eu" => "api.worldoftanks.eu",
+        "asia" => "api.worldoftanks.asia",
+        _ => return Err("Unsupported WG realm".to_string()),
+    };
+    let parsed = Url::parse(raw).map_err(|_| "Invalid WG authorize_url".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some(expected_host)
+        || parsed.path() != "/wot/auth/login/"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return Err("Refused invalid WG authorize_url".to_string());
+    }
+    let redirect_uri = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "redirect_uri")
+        .map(|(_, v)| v.into_owned())
+        .ok_or_else(|| "Missing redirect_uri in WG authorize_url".to_string())?;
+    let expected_prefix = format!(
+        "{}/api/v1/wg-auth/callback/",
+        expected_server_url.trim_end_matches('/')
+    );
+    if !redirect_uri.starts_with(&expected_prefix) {
+        return Err("Refused WG authorize_url with unexpected redirect_uri origin".to_string());
     }
     Ok(())
 }
@@ -534,7 +653,7 @@ async fn wait_for_loopback_callback(
             );
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.shutdown().await;
-            return Err(format!("Discord OAuth cancelled: {err_val}"));
+            return Err(format!("Authorization cancelled: {err_val}"));
         }
 
         if let Some(c) = code {
@@ -548,6 +667,16 @@ async fn wait_for_loopback_callback(
             let _ = stream.shutdown().await;
             return Ok(c);
         }
+
+        let bad_html = "<!doctype html><html><body style='font-family:sans-serif;text-align:center;padding:60px;background:#f8fafd;color:#0f172a'><h2>❌ 授权失败 / Authorization Failed</h2><p>回调缺少授权码 / Missing authorization code in callback.</p></body></html>";
+        let bad_resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_html.len(),
+            bad_html
+        );
+        let _ = stream.write_all(bad_resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return Err("Missing authorization code in callback".to_string());
     }
 }
 
@@ -595,6 +724,57 @@ mod tests {
         assert!(validate_discord_authorize_url("https://evil.com/oauth2/authorize").is_err());
         assert!(validate_discord_authorize_url("https://discord.com/other").is_err());
         assert!(validate_discord_authorize_url("http://discord.com/oauth2/authorize").is_err());
+    }
+
+    #[test]
+    fn validates_wg_login_url_strictly() {
+        let srv = "https://stats.example.com";
+        assert!(validate_wg_login_url(
+            "https://api.worldoftanks.com/wot/auth/login/?application_id=abc&redirect_uri=https%3A%2F%2Fstats.example.com%2Fapi%2Fv1%2Fwg-auth%2Fcallback%2Fst123",
+            "na",
+            srv
+        )
+        .is_ok());
+        assert!(validate_wg_login_url(
+            "https://api.worldoftanks.eu/wot/auth/login/?application_id=abc&redirect_uri=https%3A%2F%2Fstats.example.com%2Fapi%2Fv1%2Fwg-auth%2Fcallback%2Fst123",
+            "eu",
+            srv
+        )
+        .is_ok());
+        // Wrong TLD for requested realm
+        assert!(validate_wg_login_url(
+            "https://api.worldoftanks.eu/wot/auth/login/?redirect_uri=https%3A%2F%2Fstats.example.com%2Fapi%2Fv1%2Fwg-auth%2Fcallback%2Fst123",
+            "na",
+            srv
+        )
+        .is_err());
+        // .ru rejected
+        assert!(validate_wg_login_url(
+            "https://api.worldoftanks.ru/wot/auth/login/?redirect_uri=https%3A%2F%2Fstats.example.com%2Fapi%2Fv1%2Fwg-auth%2Fcallback%2Fst123",
+            "eu",
+            srv
+        )
+        .is_err());
+        // Wrong redirect_uri origin rejected
+        assert!(validate_wg_login_url(
+            "https://api.worldoftanks.com/wot/auth/login/?redirect_uri=https%3A%2F%2Fevil.example.com%2Fapi%2Fv1%2Fwg-auth%2Fcallback%2Fst123",
+            "na",
+            srv
+        )
+        .is_err());
+        // Non-https and custom port rejected
+        assert!(validate_wg_login_url(
+            "http://api.worldoftanks.com/wot/auth/login/?redirect_uri=https%3A%2F%2Fstats.example.com%2Fapi%2Fv1%2Fwg-auth%2Fcallback%2Fst123",
+            "na",
+            srv
+        )
+        .is_err());
+        assert!(validate_wg_login_url(
+            "https://api.worldoftanks.com:8443/wot/auth/login/?redirect_uri=https%3A%2F%2Fstats.example.com%2Fapi%2Fv1%2Fwg-auth%2Fcallback%2Fst123",
+            "na",
+            srv
+        )
+        .is_err());
     }
 
     #[test]

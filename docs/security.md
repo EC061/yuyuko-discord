@@ -61,11 +61,21 @@ Desktop/API accounts (`app_accounts`) default to **fail-closed** (`is_approved =
 
 ---
 
+### Wargaming OpenID Port Authorization (`WG_OPENID_ENABLED`)
+
+- **Encrypted permanent retention**: When a user opts in via Desktop (`auth_wg_openid`) or Discord DM (`wws wgauth` + in-Discord `wws wgauth confirm <CODE>`), the server rotates the URL-delivered WG `access_token` via `POST /wot/auth/prolongate/` before encrypting the rotated token and private port snapshot at rest with AES-256-GCM (`WG_TOKEN_KEYS` keyring with explicit AAD bound to row ID, realm, and account ID). Tokens are refreshed every ~6 hours via a background keep-alive loop until the user revokes them.
+- **No proxy/app token logging**: Callback routes (`/api/v1/wg-auth/callback/{state}`) never log query parameters and must have `access_log off;` (or query-string stripping) configured in the reverse proxy (see [Deployment](deployment.md)).
+- **Shared-DB prod/staging isolation**: Each authorization row records its `origin` (`WG_AUTH_ORIGIN=prod|staging`). Staging deployments MUST set `WG_AUTH_ORIGIN=staging` and `WG_AUTH_MAINTENANCE_ENABLED=false` so staging cannot prolongate or revoke production WG tokens. A fresh WG OpenID login on prod can cleanly take over a stale staging row.
+- **Private port & wallet isolation**: Private port snapshots (`private.port`, `private.gold`, `private.credits`, `private.free_xp`) are strictly caller-owned (`owner_key` check). Public Discord cards (`wws snow`, `wws santa`) only read the caller's own private port on self-queries (note: invoking `wws snow`/`wws santa` in a guild channel shares your ship counts/pool progress in that channel; invoke in DM for private viewing) and NEVER render private wallet balances.
+- **Keyring backup**: Store `WG_TOKEN_KEYS` separately from `/data/wows_bot.db` backups so a database backup alone cannot decrypt WG tokens.
+
+---
+
 ## Secrets to Keep Private
 
 Never commit these values to Git, post them in issues, or bake them into client builds:
 
-- **Backend `.env` secrets**: `DISCORD_BOT_TOKEN`, `WG_APPLICATION_ID`, `JWT_SECRET`, `DISCORD_OAUTH_CLIENT_SECRET`, `SMTP_PASSWORD`.
+- **Backend `.env` secrets**: `DISCORD_BOT_TOKEN`, `WG_APPLICATION_ID`, `JWT_SECRET`, `WG_TOKEN_KEYS`, `DISCORD_OAUTH_CLIENT_SECRET`, `SMTP_PASSWORD`.
 - **Database backups (`/data/wows_bot.db`)**: contain user emails, Argon2id password hashes, refresh-token hashes, and audit logs. Encrypt backups stored off-host and restrict file permissions.
 - **CI / release secrets**:
   - `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (and `TAURI_DEV_SIGNING_PRIVATE_KEY` / `TAURI_DEV_SIGNING_PRIVATE_KEY_PASSWORD` for the `dev` channel) — anyone holding a private key can sign malicious desktop updates accepted by clients trusting that key.

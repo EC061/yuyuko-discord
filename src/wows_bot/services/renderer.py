@@ -282,3 +282,114 @@ class CardRenderer:
 
     async def render_clan_info(self, view: dict[str, Any], *, lang: str = "zh") -> bytes:
         return await self.render_image("clan_info.html", {"view": view}, lang=lang, width=1040)
+
+    async def render_snowflake_card(
+        self,
+        snap: dict[str, Any],
+        *,
+        lang: str = "zh",
+    ) -> bytes:
+        max_tier_count = max(
+            (int(r.get("count") or 0) for r in snap["snowflakes"]["per_tier"]),
+            default=1,
+        )
+        return await self.render_image(
+            "snowflake.html",
+            {"snap": snap, "max_tier_count": max(1, max_tier_count)},
+            lang=lang,
+            width=1080,
+        )
+
+    async def render_santa_pool_card(
+        self,
+        snap: dict[str, Any],
+        *,
+        lang: str = "zh",
+    ) -> bytes:
+        """Render concise Santa Ship Pool card capped at Top 8 ships/pool (CSS height <= 1350px)."""
+        sp = snap["santa_pool"]
+        mega_rates = sp["rates"]["santas_mega_gift"]["pools"]
+        ultra_rates = sp["rates"]["santas_ultra_gift"]["pools"]
+        titles = {
+            "rare": ("X 级与稀有池", "Tier X & Rare"),
+            "uncommon": ("VIII–IX 级池", "Tier VIII–IX"),
+            "common": ("V–VII 级池", "Tier V–VII"),
+        }
+        pool_cards = []
+        coal_unowned: list[dict[str, Any]] = []
+        cheap_dub_unowned: list[dict[str, Any]] = []
+
+        for pk in ("rare", "uncommon", "common"):
+            all_items = sp["pools"][pk]
+            unowned = [s for s in all_items if not s["owned"]]
+            for s in unowned:
+                if s["acquisition"].get("armory_coal"):
+                    coal_unowned.append(s)
+                if s["acquisition"].get("armory_doubloons") and int(s["acquisition"]["armory_doubloons"]) <= 5800:
+                    cheap_dub_unowned.append(s)
+            top = unowned[:8]
+            rest = unowned[8:]
+            pool_cards.append(
+                {
+                    "key": pk,
+                    "title": titles[pk][0] if lang == "zh" else titles[pk][1],
+                    "total": len(all_items),
+                    "owned": len(all_items) - len(unowned),
+                    "exhausted": len(unowned) == 0,
+                    "ultra_base": ultra_rates[pk]["base_rate"],
+                    "ultra_eff": ultra_rates[pk]["effective_rate"],
+                    "ultra_mult": ultra_rates[pk]["multiplier"],
+                    "mega_base": mega_rates[pk]["base_rate"],
+                    "mega_eff": mega_rates[pk]["effective_rate"],
+                    "top_unowned": top,
+                    "overflow": len(rest),
+                    "overflow_coal": sum(1 for x in rest if x["acquisition"].get("armory_coal")),
+                    "overflow_dub": sum(1 for x in rest if x["acquisition"].get("armory_doubloons")),
+                }
+            )
+
+        coal_unowned.sort(key=lambda x: int(x["acquisition"]["armory_coal"]))
+        cheap_dub_unowned.sort(key=lambda x: int(x["acquisition"]["armory_doubloons"]))
+
+        if coal_unowned:
+            names = ", ".join(s["name_zh"] if lang == "zh" else s["name_en"] for s in coal_unowned[:3])
+            coal_sum = (
+                f"剩余 {len(coal_unowned)} 艘可煤购船（优先：{names}）"
+                if lang == "zh"
+                else f"{len(coal_unowned)} Coal pool ships left (start with: {names})"
+            )
+        else:
+            coal_sum = "全部煤炭圣诞船已清池！" if lang == "zh" else "All Coal pool ships cleared!"
+
+        if cheap_dub_unowned:
+            names = ", ".join(s["name_zh"] if lang == "zh" else s["name_en"] for s in cheap_dub_unowned[:3])
+            dub_sum = (
+                f"{len(cheap_dub_unowned)} 艘低价金船（≤5,800）建议直购：{names}"
+                if lang == "zh"
+                else f"{len(cheap_dub_unowned)} cheap Dub ships (≤5.8k) beat Mega EV: {names}"
+            )
+        else:
+            dub_sum = "无低价金船垫底，直接开箱更划算" if lang == "zh" else "No cheap Dub scrubbers left; roll crates!"
+
+        toks = snap["snowflakes"]["resources"]["festive_tokens"]
+        mm = snap["snowflakes"]["token_redemptions"]["max_mega"]
+        tok_sum = (
+            f"{toks} 礼券 → {mm['mega_boxes']} Mega + {mm['gift_boxes']} Gift（清池后再开）"
+            if lang == "zh"
+            else f"{toks} Tokens → {mm['mega_boxes']} Mega + {mm['gift_boxes']} Gift (open after scrub)"
+        )
+
+        return await self.render_image(
+            "santa_pool.html",
+            {
+                "snap": snap,
+                "pool_cards": pool_cards,
+                "verdict": {
+                    "coal_summary": coal_sum,
+                    "dub_summary": dub_sum,
+                    "token_summary": tok_sum,
+                },
+            },
+            lang=lang,
+            width=1160,
+        )

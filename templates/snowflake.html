@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https://*.wgcdn.co https://*.gcdn.co https://*.worldofwarships.com https://*.worldofwarships.eu https://*.worldofwarships.asia;" />
+  <style>{{ base_css | safe }}
+    .auth-pill { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; padding:4px 10px; border-radius:999px; }
+    .auth-ok { background:#dcfce7; color:#166534; border:1px solid #86efac; }
+    .auth-est { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; }
+    .sf-kpi-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-top:16px; }
+    .sf-kpi { background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:14px 16px; }
+    .sf-kpi-lbl { font-size:11px; font-weight:700; color:#64748b; text-transform:uppercase; }
+    .sf-kpi-val { font-size:28px; font-weight:800; color:#0f172a; margin-top:4px; font-variant-numeric:tabular-nums; }
+    .sf-kpi-sub { font-size:12px; color:#64748b; margin-top:2px; font-variant-numeric:tabular-nums; }
+    .sf-body { display:grid; grid-template-columns:1.35fr 1fr; gap:14px; margin-top:16px; }
+    .sf-panel { background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:14px 16px; }
+    .sf-panel-title { font-size:13px; font-weight:800; color:#0f172a; margin-bottom:10px; }
+    .tier-bars { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:8px; align-items:stretch; height:152px; padding-top:8px; }
+    .tier-col { display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%; min-width:0; }
+    .tier-cnt { font-size:12px; font-weight:800; color:#0f172a; margin-bottom:4px; flex-shrink:0; font-variant-numeric:tabular-nums; }
+    .tier-track { flex:1; width:100%; display:flex; align-items:flex-end; min-height:72px; }
+    .tier-bar { width:100%; border-radius:6px 6px 2px 2px; min-height:6px; }
+    .tier-lbl { font-size:12px; font-weight:700; color:#334155; margin-top:6px; flex-shrink:0; }
+    .tier-rew { font-size:10px; color:#64748b; flex-shrink:0; font-variant-numeric:tabular-nums; }
+    .tok-card { background:#fff; border:1px solid #cbd5e1; border-radius:10px; padding:10px 12px; margin-bottom:8px; }
+    .tok-card.rec { border-color:#2563eb; background:#eff6ff; }
+    .tok-title { font-size:13px; font-weight:800; color:#0f172a; display:flex; justify-content:space-between; }
+    .tok-sub { font-size:12px; color:#475569; margin-top:3px; font-variant-numeric:tabular-nums; }
+  </style>
+</head>
+<body>
+  <div class="card-root">
+    <div class="top-stripe"></div>
+    <div class="card-inner">
+      <div class="masthead">
+        <div class="identity-block">
+          <div class="brand-eyebrow">
+            <span class="brand-dot"></span>
+            <span>{{ t("cards.brand_name") }} · {{ t("cards.festive_snowflake_title") }} ({{ snap.season.patch }})</span>
+          </div>
+          <div class="title-row">
+            {% if snap.target.clan_tag %}<span class="clan-tag">[{{ snap.target.clan_tag }}]</span>{% endif %}
+            <span class="player-name">{{ snap.target.nickname }}</span>
+            <span class="realm-pill">{{ t("realms." + snap.target.realm) }}</span>
+            {% if snap.target.mode == "authorized" and not snap.target.stale %}
+              <span class="auth-pill auth-ok">{{ t("cards.festive_auth_verified") }}</span>
+            {% elif snap.target.mode == "authorized" and snap.target.stale %}
+              <span class="auth-pill auth-est">{{ t("cards.festive_auth_stale") }}</span>
+            {% else %}
+              <span class="auth-pill auth-est">{{ t("cards.festive_auth_estimate") }}</span>
+            {% endif %}
+          </div>
+          <div class="meta-line">AID {{ snap.target.account_id }} · {{ snap.snowflakes.total_port_ships }} {{ "总战舰" if lang == "zh" else "total ships" }} · ~{{ snap.snowflakes.fast_clear.estimated_battles }} {{ "场预计扫完" if lang == "zh" else "est. battles" }}</div>
+        </div>
+        <div class="police-crest">
+          {% if brand_icon_uri %}<img class="crest-badge-img" src="{{ brand_icon_uri }}" alt="" />{% endif %}
+          <div class="crest-text">
+            <span class="crest-title">{{ t("cards.brand_name") }}</span>
+            <span class="crest-sub">{{ t("cards.brand_tagline") }}</span>
+          </div>
+        </div>
+      </div>
+
+      {% set sf = snap.snowflakes %}
+      <div class="sf-kpi-grid">
+        <div class="sf-kpi">
+          <div class="sf-kpi-lbl">{{ "可扫雪战舰 (V–★)" if lang == "zh" else "Eligible Ships (V–★)" }}</div>
+          <div class="sf-kpi-val">{{ sf.eligible_tier5_plus }}</div>
+          <div class="sf-kpi-sub">+{{ sf.fast_clear.extra_clears_per_1000_bxp }} {{ "额外/1k经验" if lang == "zh" else "extra/1k BXP" }}</div>
+        </div>
+        <div class="sf-kpi">
+          <div class="sf-kpi-lbl">{{ "预计总煤炭" if lang == "zh" else "Total Coal" }}</div>
+          <div class="sf-kpi-val" style="color:#0d9488">{{ "{:,}".format(sf.resources.coal.selected_total) }}</div>
+          <div class="sf-kpi-sub">{{ "基础" if lang == "zh" else "Base" }} {{ "{:,}".format(sf.resources.coal.base) }} (+{{ sf.resources.coal.selected_pct }}%)</div>
+        </div>
+        <div class="sf-kpi">
+          <div class="sf-kpi-lbl">{{ "预计总钢铁" if lang == "zh" else "Total Steel" }}</div>
+          <div class="sf-kpi-val" style="color:#2563eb">{{ "{:,}".format(sf.resources.steel.selected_total) }}</div>
+          <div class="sf-kpi-sub">{{ "基础" if lang == "zh" else "Base" }} {{ "{:,}".format(sf.resources.steel.base) }} (+{{ sf.resources.steel.selected_pct }}%)</div>
+        </div>
+        <div class="sf-kpi">
+          <div class="sf-kpi-lbl">{{ "圣诞礼券 (T10)" if lang == "zh" else "Festive Tokens" }}</div>
+          <div class="sf-kpi-val" style="color:#d97706">{{ sf.resources.festive_tokens }}</div>
+          <div class="sf-kpi-sub">{{ sf.token_redemptions.max_mega.mega_boxes }} Mega + {{ sf.token_redemptions.max_mega.gift_boxes }} Gift</div>
+        </div>
+      </div>
+
+      <div class="sf-body">
+        <div class="sf-panel">
+          <div class="sf-panel-title">{{ "各等级战舰数量与扫雪产出" if lang == "zh" else "Ships & Rewards by Tier" }}</div>
+          <div class="tier-bars">
+            {% for row in sf.per_tier %}
+              {% set pct = (row.count * 100 / max_tier_count) if max_tier_count > 0 else 5 %}
+              {% set bar_color = "#0d9488" if row.resource == "coal" else ("#d97706" if row.resource == "festive_tokens" else "#2563eb") %}
+              <div class="tier-col">
+                <div class="tier-cnt">{{ row.count }}</div>
+                <div class="tier-track">
+                  <div class="tier-bar" style="height:{{ [pct, 8] | max }}%; background:{{ bar_color }};"></div>
+                </div>
+                <div class="tier-lbl">{{ row.label }}</div>
+                <div class="tier-rew">{{ "{:,}".format(row.subtotal_base) }}</div>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div class="sf-panel">
+          <div class="sf-panel-title">{{ "圣诞礼券兑换推荐" if lang == "zh" else "Festive Token Exchange" }}</div>
+          <div class="tok-card rec">
+            <div class="tok-title">
+              <span>{{ "超级礼物方案（推荐）" if lang == "zh" else "Max Mega Gifts (Recommended)" }}</span>
+              <span style="color:#2563eb">3.2%/{{ "券" if lang == "zh" else "tok" }}</span>
+            </div>
+            <div class="tok-sub">
+              {{ sf.token_redemptions.max_mega.mega_boxes }}× Mega (5) + {{ sf.token_redemptions.max_mega.gift_boxes }}× Gift (1) · ~{{ sf.token_redemptions.max_mega.expected_ships_open_pool }} {{ "艘期望" if lang == "zh" else "exp. ships" }}
+            </div>
+          </div>
+          <div class="tok-card">
+            <div class="tok-title"><span>{{ "全换普通礼物" if lang == "zh" else "All Basic Gifts" }}</span><span>2.5%/{{ "券" if lang == "zh" else "tok" }}</span></div>
+            <div class="tok-sub">{{ sf.token_redemptions.all_gift.gift_boxes }}× Gift · ~{{ sf.token_redemptions.all_gift.expected_ships_open_pool }} {{ "艘期望" if lang == "zh" else "exp. ships" }}</div>
+          </div>
+          <div class="tok-card" style="margin-bottom:0">
+            <div class="tok-title"><span>{{ "全换银币" if lang == "zh" else "All Credits" }}</span></div>
+            <div class="tok-sub">{{ "{:,.0f}".format(sf.token_redemptions.all_credits.credits) }} {{ "银币" if lang == "zh" else "Credits" }}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="footer">
+        <span>{{ t("cards.brand_name") }} · {{ snap.season.title_zh if lang == "zh" else snap.season.title_en }}</span>
+        <span>{{ "桌面端「扫雪与船池」支持完整开箱模拟与最优清池计算" if lang == "zh" else "Full box simulator & optimizer available in Desktop App" }}</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

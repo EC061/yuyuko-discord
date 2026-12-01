@@ -1284,6 +1284,59 @@ class Repository:
                     ],
                 )
 
+    def upsert_encyclopedia_ship_tags(self, tags_map: dict[int, dict[str, Any]]) -> None:
+        if not tags_map:
+            return
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            for sid, info in tags_map.items():
+                tx.execute(
+                    """
+                    INSERT INTO encyclopedia_ship_tags (ship_id, vortex_group, tags_json, raw_name, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(ship_id) DO UPDATE SET
+                        vortex_group = excluded.vortex_group,
+                        tags_json = excluded.tags_json,
+                        raw_name = excluded.raw_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    [
+                        int(sid),
+                        str(info.get("vortex_group") or ""),
+                        json.dumps(info.get("tags") or [], ensure_ascii=False),
+                        str(info.get("raw_name") or ""),
+                        now,
+                    ],
+                )
+
+    def get_ship_tags_map(self, ship_ids: list[int] | None = None) -> dict[int, dict[str, Any]]:
+        if ship_ids is None:
+            rows = self.db.query(
+                "SELECT ship_id, vortex_group, tags_json, raw_name FROM encyclopedia_ship_tags"
+            )
+        elif not ship_ids:
+            return {}
+        else:
+            placeholders = ",".join("?" for _ in ship_ids)
+            rows = self.db.query(
+                f"SELECT ship_id, vortex_group, tags_json, raw_name FROM encyclopedia_ship_tags WHERE ship_id IN ({placeholders})",
+                ship_ids,
+            )
+        out: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                tags = json.loads(str(r.get("tags_json") or "[]"))
+                if not isinstance(tags, list):
+                    tags = []
+            except ValueError:
+                tags = []
+            out[int(r["ship_id"])] = {
+                "vortex_group": str(r.get("vortex_group") or ""),
+                "tags": tags,
+                "raw_name": str(r.get("raw_name") or ""),
+            }
+        return out
+
     def get_ship(self, ship_id: int) -> ShipMeta | None:
         rows = self.db.query(
             """

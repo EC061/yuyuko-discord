@@ -9,6 +9,7 @@ import {
   Medal,
   Users,
   Dices,
+  Snowflake,
   Settings,
   Shield,
   ShieldCheck,
@@ -18,6 +19,7 @@ import {
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
+import { FestiveView } from "./components/festive/FestiveView";
 import { PostGameView } from "./components/PostGameView";
 import { SettingsView } from "./components/SettingsView";
 import { AdminView } from "./components/AdminView";
@@ -54,6 +56,7 @@ import {
 import type {
   AppAccount,
   AuthMeResponse,
+  CurrencyCode,
   Lang,
   LiveMatch,
   LogEntry,
@@ -64,7 +67,52 @@ import type {
   WowsPathStatus,
 } from "./types";
 
-type ActiveTab = "radar" | "postgame" | ParityTab | "settings" | "admin";
+type ActiveTab = "radar" | "postgame" | "festive" | ParityTab | "settings" | "admin";
+
+const CURRENCY_STORAGE_KEY = "wows_preferred_currency_v2";
+
+interface CurrencyCache {
+  accountId: string;
+  currency: CurrencyCode;
+  dirty: boolean;
+}
+
+function loadSavedCurrency(): CurrencyCache | null {
+  try {
+    const raw = window.localStorage.getItem(CURRENCY_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      typeof parsed?.accountId === "string" &&
+      ["USD", "EUR", "CNY", "JPY"].includes(parsed?.currency)
+    ) {
+      return {
+        accountId: parsed.accountId,
+        currency: parsed.currency,
+        dirty: Boolean(parsed.dirty),
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function saveCurrencyCache(accountId: string, currency: CurrencyCode, dirty: boolean): void {
+  try {
+    window.localStorage.setItem(CURRENCY_STORAGE_KEY, JSON.stringify({ accountId, currency, dirty }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearCurrencyCache(): void {
+  try {
+    window.localStorage.removeItem(CURRENCY_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
 
 const GAME_DIR_STORAGE_KEY = "wows_custom_game_dir";
 
@@ -109,6 +157,9 @@ export const App: React.FC = () => {
   const [account, setAccount] = useState<AppAccount | null>(null);
   const [bindings, setBindings] = useState<WowsBinding[]>([]);
   const [lang, setLang] = useState<Lang>("zh");
+  const [currency, setCurrency] = useState<CurrencyCode>(() => loadSavedCurrency()?.currency || "USD");
+  const currencyReqSeqRef = useRef(0);
+  const [wgAuthEventSeq, setWgAuthEventSeq] = useState(0);
   const [themePrefs, setThemePrefs] = useState<ThemePrefs>(() => loadThemePrefs());
   const [tab, setTab] = useState<ActiveTab>("radar");
   const [realm, setRealm] = useState<Realm>("na");
@@ -161,6 +212,25 @@ export const App: React.FC = () => {
     setBindings(me.body.bindings || []);
     if (me.body.language === "zh" || me.body.language === "en") {
       setLang(me.body.language);
+    }
+    const srvCur = me.body.preferred_currency;
+    const accId = me.body.account.id;
+    const localCur = loadSavedCurrency();
+    if (localCur && localCur.accountId === accId && localCur.dirty) {
+      setCurrency(localCur.currency);
+      try {
+        const syncRes = await apiRequest<{ currency: CurrencyCode }>("PUT", "/api/v1/preferences/currency", {
+          currency: localCur.currency,
+        });
+        if (syncRes.ok) {
+          saveCurrencyCache(accId, localCur.currency, false);
+        }
+      } catch {
+        /* keep dirty flag for next reconnect */
+      }
+    } else if (srvCur && ["USD", "EUR", "CNY", "JPY"].includes(srvCur)) {
+      setCurrency(srvCur);
+      saveCurrencyCache(accId, srvCur, false);
     }
     const def = (me.body.bindings || []).find((b) => b.is_default);
     if (def) setRealm(def.realm);
@@ -302,6 +372,8 @@ export const App: React.FC = () => {
   const handleLogout = useCallback(async () => {
     void stopWowsWatcher();
     await logoutSession();
+    clearCurrencyCache();
+    setCurrency("USD");
     setAccount(null);
     setActiveMatch(null);
     setMatchHistory([]);
@@ -344,6 +416,11 @@ export const App: React.FC = () => {
           return;
         }
         if (ev.type === "account.approval_changed") {
+          void latestReloadRef.current();
+          return;
+        }
+        if (ev.type === "wg_auth.linked" || ev.type === "wg_auth.expired") {
+          setWgAuthEventSeq((n) => n + 1);
           void latestReloadRef.current();
           return;
         }
@@ -595,6 +672,25 @@ export const App: React.FC = () => {
     await apiRequest("PUT", "/api/v1/preferences/language", { lang: nextLang });
   }
 
+  async function handleChangeCurrency(nextCur: CurrencyCode) {
+    const seq = ++currencyReqSeqRef.current;
+    setCurrency(nextCur);
+    const accId = account?.id || "";
+    if (accId) saveCurrencyCache(accId, nextCur, true);
+    try {
+      const res = await apiRequest<{ currency: CurrencyCode; updated_at: number }>(
+        "PUT",
+        "/api/v1/preferences/currency",
+        { currency: nextCur }
+      );
+      if (seq === currencyReqSeqRef.current && res.ok && accId) {
+        saveCurrencyCache(accId, nextCur, false);
+      }
+    } catch {
+      /* offline: dirty flag stays true so next /auth/me syncs it */
+    }
+  }
+
   useEffect(() => {
     if (tab === "admin" && account && !account.is_admin) setTab("radar");
   }, [tab, account]);
@@ -658,6 +754,7 @@ export const App: React.FC = () => {
   const navItems: Array<{ id: ActiveTab; label: string; icon: React.ReactNode }> = [
     { id: "radar", label: zh ? "实时雷达" : "Live Radar", icon: <Radar className="w-4 h-4" /> },
     { id: "postgame", label: zh ? "战后总结" : "Post-Game", icon: <Trophy className="w-4 h-4" /> },
+    { id: "festive", label: zh ? "扫雪与船池" : "Festive & Santa", icon: <Snowflake className="w-4 h-4" /> },
     { id: "overview", label: zh ? "战绩总览" : "Overview", icon: <BarChart3 className="w-4 h-4" /> },
     { id: "ship", label: zh ? "单船查询" : "Ship Stats", icon: <Anchor className="w-4 h-4" /> },
     { id: "recent", label: zh ? "近期战绩" : "Recent", icon: <Clock className="w-4 h-4" /> },
@@ -797,6 +894,19 @@ export const App: React.FC = () => {
               polling={postPolling}
             />
           )}
+          {tab === "festive" && (
+            <div className="chrome-safe-t h-full overflow-y-auto p-5">
+              <FestiveView
+                lang={lang}
+                currency={currency}
+                onChangeCurrency={(c) => void handleChangeCurrency(c)}
+                defaultRealm={realm}
+                bindings={bindings}
+                wgAuthEventSeq={wgAuthEventSeq}
+                onRefreshAccount={loadAccountAndHistory}
+              />
+            </div>
+          )}
           {(tab === "overview" ||
             tab === "ship" ||
             tab === "recent" ||
@@ -807,6 +917,7 @@ export const App: React.FC = () => {
           {tab === "settings" && (
             <SettingsView
               lang={lang}
+              currency={currency}
               updater={updater}
               account={account}
               bindings={bindings}
@@ -817,9 +928,11 @@ export const App: React.FC = () => {
               onPickWowsFolder={handlePickWowsFolder}
               onDismissPathNotice={() => setPathNotice(null)}
               onChangeLang={handleChangeLang}
+              onChangeCurrency={handleChangeCurrency}
               onSelectWowsPath={handleSelectWowsPath}
               onRefreshAccount={loadAccountAndHistory}
               onLogout={handleLogout}
+              wgAuthEventSeq={wgAuthEventSeq}
             />
           )}
           {tab === "admin" && account.is_admin && (

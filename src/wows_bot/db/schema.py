@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -390,6 +390,70 @@ MIGRATION_V6_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_roster_time ON radar_replay_results(roster_key, match_started_at)",
 )
 
+MIGRATION_V7_SQL: tuple[str, ...] = (
+    # Permanent server-side WG OpenID authorizations (single canonical owner_key + staging/prod isolation)
+    """
+    CREATE TABLE IF NOT EXISTS wg_authorizations (
+        id TEXT PRIMARY KEY,
+        origin TEXT NOT NULL DEFAULT 'prod',
+        wg_application_id_hash TEXT NOT NULL DEFAULT '',
+        realm TEXT NOT NULL,
+        wg_account_id INTEGER NOT NULL,
+        nickname TEXT NOT NULL DEFAULT '',
+        owner_key TEXT NOT NULL,
+        token_kid TEXT NOT NULL,
+        token_ct TEXT NOT NULL,
+        token_expires_at INTEGER NOT NULL,
+        token_gen INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'active',
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        last_prolonged_at INTEGER NOT NULL DEFAULT 0,
+        prolong_fail_count INTEGER NOT NULL DEFAULT 0,
+        first_invalid_at INTEGER,
+        last_transferred_at INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT NOT NULL DEFAULT '',
+        lease_until INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (realm, wg_account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wg_auth_owner ON wg_authorizations(owner_key)",
+    "CREATE INDEX IF NOT EXISTS idx_wg_auth_maint ON wg_authorizations(origin, status, token_expires_at)",
+    # Encrypted private port + wallet snapshots (cached separately from public _ProjectionCache)
+    """
+    CREATE TABLE IF NOT EXISTS wg_private_snapshots (
+        realm TEXT NOT NULL,
+        wg_account_id INTEGER NOT NULL,
+        authorization_id TEXT NOT NULL,
+        payload_kid TEXT NOT NULL,
+        payload_ct TEXT NOT NULL,
+        ship_count INTEGER NOT NULL DEFAULT 0,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (realm, wg_account_id)
+    )
+    """,
+    # Side table for Vortex ship tags/raw names (never alters encyclopedia_ships for v6 compat)
+    """
+    CREATE TABLE IF NOT EXISTS encyclopedia_ship_tags (
+        ship_id INTEGER PRIMARY KEY,
+        vortex_group TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        raw_name TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    # Festive/currency preferences keyed by canonical owner_key (never alters user_preferences)
+    """
+    CREATE TABLE IF NOT EXISTS user_festive_preferences (
+        owner_key TEXT PRIMARY KEY,
+        preferred_currency TEXT NOT NULL DEFAULT 'USD'
+            CHECK (preferred_currency IN ('USD', 'EUR', 'CNY', 'JPY')),
+        updated_at INTEGER NOT NULL
+    )
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -397,6 +461,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     4: MIGRATION_V4_SQL,
     5: MIGRATION_V5_SQL,
     6: MIGRATION_V6_SQL,
+    7: MIGRATION_V7_SQL,
 }
 
 
