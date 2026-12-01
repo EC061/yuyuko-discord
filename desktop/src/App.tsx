@@ -240,7 +240,9 @@ export const App: React.FC = () => {
   const loadAccountAndHistory = useCallback(async () => {
     const me = await apiRequest<AuthMeResponse>("GET", "/api/v1/auth/me");
     if (!me.ok || !me.body?.account) {
-      setAccount(null);
+      if (me.status === 401) {
+        setAccount(null);
+      }
       return;
     }
     setAccount(me.body.account);

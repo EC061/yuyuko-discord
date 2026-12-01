@@ -230,6 +230,101 @@ def test_token_allocation_pity_counterexample_and_optimizer_rules() -> None:
     assert step4["tokens_available"] == 11  # 10 starting + 1 from sold T10 Des Moines credit rebuy!
     assert step5["birthday_bonus_doubloons"] <= 75000
 
+    # $400 USD budget with Birthday 100% Top-Up explicitly splits birthday-covered vs regular cash crates
+    opt_400 = optimize_acquisition(
+        catalog,
+        owned_ship_ids=set(),
+        wallet={"cash_budget_minor": 40000, "doubloons": 12154, "coal": 0, "steel": 0, "festive_tokens": 10},
+        currency="USD",
+        goal="clear_pool",
+        payment_path="real_money",
+        birthday_coupon_mode="doubloon_topup",
+    )
+    st5_400 = opt_400["steps"][4]
+    pb = st5_400["purchase_breakdown"]
+    assert st5_400["recommended_route"] == "birthday_topup_mega"
+    assert pb["birthday_covered"]["used"] is True
+    assert pb["birthday_covered"]["hit_cap"] is True
+    assert pb["birthday_covered"]["base_doubloons"] == 75000
+    assert pb["birthday_covered"]["bonus_doubloons"] == 75000
+    assert pb["birthday_covered"]["cash_minor"] == 29997
+    assert pb["regular_cash_crates"]["cash_minor"] > 0
+    assert pb["regular_cash_crates"]["total_boxes"] > 0
+    assert pb["birthday_covered"]["cash_minor"] + pb["regular_cash_crates"]["cash_minor"] == opt_400["ledger"]["upfront_cash_minor"]
+    assert opt_400["ledger"]["upfront_cash_minor"] <= 40000
+    assert abs(st5_400["expected_total_ships"] - (st5_400["expected_regular_ships"] + st5_400["expected_golden_ships"])) < 0.02
+
+    # F2P token-only plan: $0 cash, 0 Dubs, 5 tokens -> 1 free Mega included in expected_total_ships!
+    opt_f2p = optimize_acquisition(
+        catalog,
+        owned_ship_ids=set(),
+        wallet={"cash_budget_minor": 0, "doubloons": 0, "coal": 0, "steel": 0, "festive_tokens": 5},
+        currency="USD",
+        payment_path="real_money",
+    )
+    st5_f2p = opt_f2p["steps"][4]
+    assert st5_f2p["recommended_boxes"]["santas_mega_gift"] == 1
+    assert st5_f2p["expected_regular_ships"] > 0.15
+    assert st5_f2p["expected_total_ships"] > 0.15
+
+    # $2 budget with 0 existing Dubs must NOT charge cash for a 0-crate top-up
+    opt_tiny = optimize_acquisition(
+        catalog,
+        owned_ship_ids=set(),
+        wallet={"cash_budget_minor": 200, "doubloons": 0, "coal": 0, "steel": 0},
+        currency="USD",
+        payment_path="real_money",
+        birthday_coupon_mode="doubloon_topup",
+    )
+    assert opt_tiny["ledger"]["upfront_cash_minor"] == 0
+
+    # $315 with Ultra pity=6 fills remainder ($15.03) with mixed 1x Ultra ($10) + 1x Mega ($5)
+    opt_315 = optimize_acquisition(
+        catalog,
+        owned_ship_ids=set(),
+        wallet={"cash_budget_minor": 31500, "doubloons": 0, "coal": 0, "steel": 0},
+        currency="USD",
+        pity_counters={"santas_ultra_gift": 6},
+        payment_path="real_money",
+        birthday_coupon_mode="doubloon_topup",
+    )
+    pb_315 = opt_315["steps"][4]["purchase_breakdown"]
+    assert pb_315["regular_cash_crates"]["cash_minor"] == 1500
+    assert pb_315["regular_cash_crates"]["total_boxes"] == 2
+
+    # Eligible cash_bundle birthday mode must NEVER double-count cash across birthday_covered & regular_cash_crates
+    import copy
+
+    cat_elig = copy.deepcopy(catalog)
+    for b in cat_elig["containers"]["santas_mega_gift"]["cash_bundles"]:
+        if b["id"] == "mega_cash_5":
+            b["birthday_eligible_currencies"] = ["USD"]
+    opt_cb = optimize_acquisition(
+        cat_elig,
+        owned_ship_ids=set(),
+        wallet={"cash_budget_minor": 3000, "doubloons": 0, "coal": 0, "steel": 0},
+        currency="USD",
+        payment_path="real_money",
+        birthday_coupon_mode="cash_bundle",
+    )
+    pb_cb = opt_cb["steps"][4]["purchase_breakdown"]
+    assert pb_cb["birthday_covered"]["used"] is True
+    assert pb_cb["birthday_covered"]["cash_minor"] == 2250
+    assert pb_cb["regular_cash_crates"]["cash_minor"] == 500
+    assert pb_cb["birthday_covered"]["cash_minor"] + pb_cb["regular_cash_crates"]["cash_minor"] == opt_cb["ledger"]["upfront_cash_minor"]
+
+    # Mega pity=14 (1 open left to regular pity) -> that 1 Mega cannot roll Golden Gift
+    opt_pity14 = optimize_acquisition(
+        catalog,
+        owned_ship_ids=set(),
+        wallet={"cash_budget_minor": 0, "doubloons": 1250, "coal": 0, "steel": 0},
+        currency="USD",
+        pity_counters={"santas_mega_gift": 14},
+        payment_path="doubloons",
+    )
+    assert opt_pity14["steps"][4]["expected_golden_ships"] == 0.0
+    assert opt_pity14["steps"][4]["expected_regular_ships"] == 1.0
+
 
 # ---------------------------------------------------------------------------
 # 4. End-to-End FastAPI Routes: /festive/snapshot, /simulate, /optimize, /preferences/currency
@@ -339,5 +434,6 @@ def test_festive_and_currency_api_routes(tmp_path: Path) -> None:
         assert opt.status_code == 200
         assert opt.json()["currency"] == "EUR"
         assert len(opt.json()["steps"]) == 5
+        assert "purchase_breakdown" in opt.json()["steps"][4]
     finally:
         dbm.close()

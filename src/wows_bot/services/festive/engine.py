@@ -1445,42 +1445,124 @@ def optimize_acquisition(
         out.sort(key=lambda x: (x["price_minor"] / max(1, x["count"]), -x["count"]))
         return out
 
-    def _pack_cash_boxes(container_id: str, budget_minor: int) -> tuple[int, int, int]:
-        """Greedy/exact pack of cash bundles for one container. Returns (boxes, spent_minor, max_eligible_dub_eq)."""
+    def _pack_cash_boxes_detailed(
+        container_id: str, budget_minor: int
+    ) -> tuple[int, int, int, int, str | None, list[dict[str, Any]]]:
+        """Greedy/exact pack of cash bundles for one container.
+        Returns (boxes, spent_minor, best_eligible_dub_eq, best_eligible_cost_minor, best_eligible_bundle_id, packs).
+        """
         if budget_minor <= 0:
-            return 0, 0, 0
+            return 0, 0, 0, 0, None, []
         bundles = _cash_bundles_sorted(container_id)
         rem = budget_minor
         boxes = 0
         spent = 0
         max_bday_dubeq = 0
+        max_bday_cost = 0
+        max_bday_bid: str | None = None
+        packs: list[dict[str, Any]] = []
         for b in bundles:
             if rem >= b["price_minor"]:
                 n = rem // b["price_minor"]
                 if n > 0:
-                    boxes += n * b["count"]
-                    spent += n * b["price_minor"]
-                    rem -= n * b["price_minor"]
-                    if b["bday_eligible"]:
-                        max_bday_dubeq = max(max_bday_dubeq, b["doubloon_equivalent"])
-        return boxes, spent, max_bday_dubeq
+                    pack_boxes = n * b["count"]
+                    pack_cost = n * b["price_minor"]
+                    boxes += pack_boxes
+                    spent += pack_cost
+                    rem -= pack_cost
+                    packs.append(
+                        {
+                            "container_id": container_id,
+                            "bundle_id": b["id"],
+                            "pack_size": b["count"],
+                            "pack_count": n,
+                            "boxes": pack_boxes,
+                            "cost_minor": pack_cost,
+                            "cost_formatted": format_minor_currency(pack_cost, cur_cfg),
+                            "unit_price_minor": b["price_minor"],
+                        }
+                    )
+                    if b["bday_eligible"] and b["doubloon_equivalent"] > max_bday_dubeq:
+                        max_bday_dubeq = b["doubloon_equivalent"]
+                        max_bday_cost = b["price_minor"]
+                        max_bday_bid = b["id"]
+        return boxes, spent, max_bday_dubeq, max_bday_cost, max_bday_bid, packs
 
-    def _pack_dub_megas(avail_dubs: int) -> tuple[int, int]:
-        """Pack Mega 20-pack (18750), 5-pack (5625), and 1-pack (1250). Returns (megas, dubs_spent)."""
+    def _split_cash_bundle_packs_for_birthday(
+        packs: list[dict[str, Any]],
+        bday_bundle_id: str | None,
+    ) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], int]:
+        """Split purchased cash packs into the single birthday-coupon pack vs remaining regular cash packs.
+        Ensures birthday_cash_minor + regular_cash_minor == total_cash_minor with zero double-counting.
+        """
+        bday_packs: list[dict[str, Any]] = []
+        bday_cash = 0
+        reg_packs: list[dict[str, Any]] = []
+        reg_cash = 0
+        consumed = False
+        for p in packs:
+            clean = {k: v for k, v in p.items() if k != "unit_price_minor"}
+            if not consumed and bday_bundle_id is not None and p.get("bundle_id") == bday_bundle_id:
+                consumed = True
+                unit_price = int(p.get("unit_price_minor") or (p["cost_minor"] // max(1, p["pack_count"])))
+                bday_packs.append(
+                    {
+                        **clean,
+                        "pack_count": 1,
+                        "boxes": p["pack_size"],
+                        "cost_minor": unit_price,
+                        "cost_formatted": format_minor_currency(unit_price, cur_cfg),
+                    }
+                )
+                bday_cash += unit_price
+                rem_count = int(p["pack_count"]) - 1
+                if rem_count > 0:
+                    rem_cost = int(p["cost_minor"]) - unit_price
+                    reg_packs.append(
+                        {
+                            **clean,
+                            "pack_count": rem_count,
+                            "boxes": rem_count * int(p["pack_size"]),
+                            "cost_minor": rem_cost,
+                            "cost_formatted": format_minor_currency(rem_cost, cur_cfg),
+                        }
+                    )
+                    reg_cash += rem_cost
+            else:
+                reg_packs.append(clean)
+                reg_cash += int(p["cost_minor"])
+        return bday_packs, bday_cash, reg_packs, reg_cash
+
+    def _strip_pack_internal(packs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in p.items() if k != "unit_price_minor"} for p in packs]
+
+    def _pack_dub_megas_detailed(avail_dubs: int) -> tuple[int, int, list[dict[str, Any]]]:
+        """Pack Mega 20-pack (18750), 5-pack (5625), and 1-pack (1250). Returns (megas, dubs_spent, packs)."""
         rem = max(0, avail_dubs)
-        n20 = rem // 18750
-        rem -= n20 * 18750
-        n5 = rem // 5625
-        rem -= n5 * 5625
-        n1 = rem // 1250
-        rem -= n1 * 1250
-        return n20 * 20 + n5 * 5 + n1, avail_dubs - rem
+        packs: list[dict[str, Any]] = []
+        total_boxes = 0
+        for size, cost in ((20, 18750), (5, 5625), (1, 1250)):
+            n = rem // cost
+            if n > 0:
+                rem -= n * cost
+                total_boxes += n * size
+                packs.append(
+                    {
+                        "container_id": "santas_mega_gift",
+                        "pack_size": size,
+                        "pack_count": n,
+                        "boxes": n * size,
+                        "doubloons": n * cost,
+                    }
+                )
+        return total_boxes, avail_dubs - rem, packs
 
-    def _expected_regular_ships_route(n_ultra: int, n_mega: int) -> float:
+    def _expected_regular_ships_route(n_ultra: int, n_mega: int, n_gift: int = 0) -> float:
         if total_rem_after_scrub <= 0:
             return 0.0
         u_pity = max(0, min(6, int(pity.get("santas_ultra_gift", 0))))
         m_pity = mega_pity_now
+        g_pity = max(0, min(99, int(pity.get("santas_gift", 0))))
         u_exp = _expected_ships_from_fixed_opens(
             n_ultra, base_prob=0.32, pity_limit=7, start_pity=u_pity, max_ships=total_rem_after_scrub
         )
@@ -1488,7 +1570,22 @@ def optimize_acquisition(
         m_exp = _expected_ships_from_fixed_opens(
             n_mega, base_prob=0.16, pity_limit=15, start_pity=m_pity, max_ships=rem_after_u
         )
-        return min(float(total_rem_after_scrub), u_exp + m_exp)
+        rem_after_m = max(0, rem_after_u - int(math.floor(m_exp)))
+        g_exp = _expected_ships_from_fixed_opens(
+            n_gift, base_prob=0.025, pity_limit=100, start_pity=g_pity, max_ships=rem_after_m
+        )
+        return min(float(total_rem_after_scrub), u_exp + m_exp + g_exp)
+
+    def _expected_golden_ships_route(n_ultra: int, n_mega: int, n_gift: int = 0) -> float:
+        cap = float(rem_golden_ships + rem_bf_ships)
+        if cap <= 0:
+            return 0.0
+        u_pity = max(0, min(6, int(pity.get("santas_ultra_gift", 0))))
+        m_pity = mega_pity_now
+        # A box guaranteed to trigger regular-ship pity cannot roll the Golden Gift slot
+        eff_u = max(0, n_ultra - (1 if (total_rem_after_scrub > 0 and u_pity == 6 and n_ultra >= 1) else 0))
+        eff_m = max(0, n_mega - (1 if (total_rem_after_scrub > 0 and m_pity == 14 and n_mega >= 1) else 0))
+        return min(cap, eff_u * 0.20 * 0.10 + eff_m * 0.10 * 0.10 + n_gift * 0.01 * 0.10)
 
     ultra_bundles = _cash_bundles_sorted("santas_ultra_gift")
     mega_bundles = _cash_bundles_sorted("santas_mega_gift")
@@ -1506,17 +1603,50 @@ def optimize_acquisition(
     }
     route_comparisons: list[dict[str, Any]] = []
     recommended_route = "no_purchase_needed" if not any_ships_remaining else "doubloon_mega_20"
+    winner_breakdown: dict[str, Any] = {
+        "birthday_covered": {
+            "used": False,
+            "mode": "none",
+            "cash_minor": 0,
+            "cash_formatted": format_minor_currency(0, cur_cfg),
+            "base_doubloons": 0,
+            "bonus_doubloons": 0,
+            "total_doubloons": 0,
+            "hit_cap": False,
+            "packs": [],
+        },
+        "doubloon_crates": {
+            "doubloons_spent": 0,
+            "from_birthday_doubloons": 0,
+            "from_existing_doubloons": 0,
+            "total_boxes": 0,
+            "packs": [],
+        },
+        "regular_cash_crates": {
+            "cash_minor": 0,
+            "cash_formatted": format_minor_currency(0, cur_cfg),
+            "total_boxes": 0,
+            "packs": [],
+        },
+    }
 
     if any_ships_remaining:
         # Compare candidate routes using combined starting Doubloons + cash budget
         candidates_eval: list[dict[str, Any]] = []
 
         if payment_path == "doubloons" or cash_budget_minor <= 0:
-            m_dub, d_spent = _pack_dub_megas(dubs_working)
+            m_dub, d_spent, d_packs = _pack_dub_megas_detailed(dubs_working)
             dubs_spent_crates = d_spent
             dubs_working -= d_spent
             plan_boxes["santas_mega_gift"] += m_dub
             recommended_route = "doubloon_mega_20"
+            winner_breakdown["doubloon_crates"] = {
+                "doubloons_spent": d_spent,
+                "from_birthday_doubloons": 0,
+                "from_existing_doubloons": d_spent,
+                "total_boxes": m_dub,
+                "packs": d_packs,
+            }
         else:
             # Candidate A: Birthday Doubloon Top-Up (executable multiples of 500 Dubs, cap 75,000) + combined starting Dubs
             if birthday_coupon_mode == "doubloon_topup":
@@ -1528,56 +1658,154 @@ def optimize_acquisition(
                 if base_bought > 0:
                     bday_cost_minor = int(round(base_bought * ref_minor_per_dub))
                     combined_dubs = dubs_working + base_bought * 2
-                    m_total, d_spent = _pack_dub_megas(combined_dubs)
+                    m_from_dubs, d_spent, dub_packs = _pack_dub_megas_detailed(combined_dubs)
                     rem_cash = cash_budget_minor - bday_cost_minor
-                    u_extra, u_extra_cost, _ = _pack_cash_boxes("santas_ultra_gift", rem_cash)
-                    tot_cash = bday_cost_minor + u_extra_cost
-                    exp_s = _expected_regular_ships_route(u_extra, m_total)
-                    exp_g = u_extra * 0.20 * 0.10 + m_total * 0.10 * 0.10
-                    eff_ships = exp_s + min(float(rem_golden_ships + rem_bf_ships), exp_g)
-                    comp_item = {
-                        "route_id": "birthday_topup_mega",
-                        "label_en": f"Birthday 100% Top-Up (up to {bday_max_bonus:,} cap) → Combined Doubloons Mega Packs",
-                        "label_zh": f"生日 100% 返利买达布隆（上限 {bday_max_bonus:,}）→ 合并达布隆买超大号箱",
-                        "cash_minor": tot_cash,
-                        "cash_formatted": format_minor_currency(tot_cash, cur_cfg),
-                        "boxes_gained": {"santas_mega_gift": m_total, "santas_ultra_gift": u_extra},
-                        "expected_ships": round(exp_s, 2),
-                        "cost_per_ship_minor": int(round(tot_cash / eff_ships)) if eff_ships > 0 else 0,
-                        "cost_per_ship_formatted": format_minor_currency(
-                            int(round(tot_cash / eff_ships)) if eff_ships > 0 else 0, cur_cfg
-                        ),
-                    }
-                    route_comparisons.append(comp_item)
-                    candidates_eval.append(
-                        {
-                            "route_id": "birthday_topup_mega",
-                            "score": (eff_ships, -tot_cash),
-                            "cash_spent": tot_cash,
-                            "ultra": u_extra,
-                            "mega": m_total,
-                            "bday_bonus": base_bought,
-                            "ending_dubs": combined_dubs - d_spent,
-                            "dubs_spent": d_spent,
+
+                    # Evaluate mixed remainder cash fills: Ultra-first (+ Mega remainder) vs Mega-first (+ Ultra remainder)
+                    u1, u1_cost, _, _, _, u1_packs = _pack_cash_boxes_detailed("santas_ultra_gift", rem_cash)
+                    m1, m1_cost, _, _, _, m1_packs = _pack_cash_boxes_detailed("santas_mega_gift", rem_cash - u1_cost)
+                    opt1_exp_s = _expected_regular_ships_route(u1, m_from_dubs + m1)
+                    opt1_exp_g = _expected_golden_ships_route(u1, m_from_dubs + m1)
+                    opt1_eff = opt1_exp_s + opt1_exp_g
+                    opt1_cost = u1_cost + m1_cost
+
+                    m2, m2_cost, _, _, _, m2_packs = _pack_cash_boxes_detailed("santas_mega_gift", rem_cash)
+                    u2, u2_cost, _, _, _, u2_packs = _pack_cash_boxes_detailed("santas_ultra_gift", rem_cash - m2_cost)
+                    opt2_exp_s = _expected_regular_ships_route(u2, m_from_dubs + m2)
+                    opt2_exp_g = _expected_golden_ships_route(u2, m_from_dubs + m2)
+                    opt2_eff = opt2_exp_s + opt2_exp_g
+                    opt2_cost = m2_cost + u2_cost
+
+                    if (opt2_eff, -opt2_cost) > (opt1_eff, -opt1_cost):
+                        extra_ultra = u2
+                        extra_mega = m2
+                        extra_cash_cost = opt2_cost
+                        extra_cash_packs = _strip_pack_internal(m2_packs + u2_packs)
+                        exp_s = opt2_exp_s
+                        exp_g = opt2_exp_g
+                    else:
+                        extra_ultra = u1
+                        extra_mega = m1
+                        extra_cash_cost = opt1_cost
+                        extra_cash_packs = _strip_pack_internal(u1_packs + m1_packs)
+                        exp_s = opt1_exp_s
+                        exp_g = opt1_exp_g
+
+                    m_total = m_from_dubs + extra_mega
+                    tot_cash = bday_cost_minor + extra_cash_cost
+                    eff_ships = exp_s + exp_g
+                    bday_dubs_total = base_bought * 2
+                    # Only recommend/charge a top-up route if it actually acquires at least 1 crate
+                    if m_total + extra_ultra > 0:
+                        breakdown_a = {
+                            "birthday_covered": {
+                                "used": True,
+                                "mode": "doubloon_topup",
+                                "cash_minor": bday_cost_minor,
+                                "cash_formatted": format_minor_currency(bday_cost_minor, cur_cfg),
+                                "base_doubloons": base_bought,
+                                "bonus_doubloons": base_bought,
+                                "total_doubloons": bday_dubs_total,
+                                "hit_cap": base_bought >= bday_max_bonus,
+                                "packs": [],
+                            },
+                            "doubloon_crates": {
+                                "doubloons_spent": d_spent,
+                                "from_birthday_doubloons": min(d_spent, bday_dubs_total),
+                                "from_existing_doubloons": max(0, d_spent - bday_dubs_total),
+                                "total_boxes": m_from_dubs,
+                                "packs": dub_packs,
+                            },
+                            "regular_cash_crates": {
+                                "cash_minor": extra_cash_cost,
+                                "cash_formatted": format_minor_currency(extra_cash_cost, cur_cfg),
+                                "total_boxes": extra_ultra + extra_mega,
+                                "packs": extra_cash_packs,
+                            },
                         }
-                    )
+                        comp_item = {
+                            "route_id": "birthday_topup_mega",
+                            "label_en": f"Birthday 100% Top-Up (up to {bday_max_bonus:,} cap) → Combined Doubloons Mega Packs",
+                            "label_zh": f"生日 100% 返利买达布隆（上限 {bday_max_bonus:,}）→ 合并达布隆买超级礼物",
+                            "cash_minor": tot_cash,
+                            "cash_formatted": format_minor_currency(tot_cash, cur_cfg),
+                            "boxes_gained": {"santas_mega_gift": m_total, "santas_ultra_gift": extra_ultra},
+                            "expected_ships": round(exp_s, 2),
+                            "expected_regular_ships": round(exp_s, 2),
+                            "expected_golden_ships": round(exp_g, 2),
+                            "expected_total_ships": round(eff_ships, 2),
+                            "cost_per_ship_minor": int(round(tot_cash / eff_ships)) if eff_ships > 0 else 0,
+                            "cost_per_ship_formatted": format_minor_currency(
+                                int(round(tot_cash / eff_ships)) if eff_ships > 0 else 0, cur_cfg
+                            ),
+                            "purchase_breakdown": breakdown_a,
+                        }
+                        route_comparisons.append(comp_item)
+                        candidates_eval.append(
+                            {
+                                "route_id": "birthday_topup_mega",
+                                "score": (eff_ships, -tot_cash),
+                                "cash_spent": tot_cash,
+                                "ultra": extra_ultra,
+                                "mega": m_total,
+                                "bday_bonus": base_bought,
+                                "ending_dubs": combined_dubs - d_spent,
+                                "dubs_spent": d_spent,
+                                "breakdown": breakdown_a,
+                            }
+                        )
 
             # Candidate B: Direct Cash Ultra (all bundle sizes 20/5/1) + saved Doubloons (+ cash_bundle birthday bonus if eligible)
-            u_boxes, u_cost, u_bday_eq = _pack_cash_boxes("santas_ultra_gift", cash_budget_minor)
+            u_boxes, u_cost, u_bday_eq, _u_bday_cost, u_bday_bid, u_packs = _pack_cash_boxes_detailed(
+                "santas_ultra_gift", cash_budget_minor
+            )
             rem_after_u = cash_budget_minor - u_cost
-            m_fill_u, m_fill_u_cost, m_fill_eq = _pack_cash_boxes("santas_mega_gift", rem_after_u)
+            m_fill_u, m_fill_u_cost, m_fill_eq, _m_fill_cost, m_fill_bid, m_fill_packs = _pack_cash_boxes_detailed(
+                "santas_mega_gift", rem_after_u
+            )
+            best_b_bid = (u_bday_bid if u_bday_eq >= m_fill_eq else m_fill_bid) if birthday_coupon_mode == "cash_bundle" else None
             bday_u_bonus = (
                 min(bday_max_bonus, max(u_bday_eq, m_fill_eq))
                 if birthday_coupon_mode == "cash_bundle"
                 else 0
             )
-            m_from_dubs_u, d_spent_u = _pack_dub_megas(dubs_working + bday_u_bonus)
+            m_from_dubs_u, d_spent_u, d_packs_u = _pack_dub_megas_detailed(dubs_working + bday_u_bonus)
             tot_u_cash = u_cost + m_fill_u_cost
             tot_u_megas = m_fill_u + m_from_dubs_u
             if u_boxes > 0 or tot_u_megas > 0:
                 exp_s_u = _expected_regular_ships_route(u_boxes, tot_u_megas)
-                exp_g_u = u_boxes * 0.20 * 0.10 + tot_u_megas * 0.10 * 0.10
-                eff_ships_u = exp_s_u + min(float(rem_golden_ships + rem_bf_ships), exp_g_u)
+                exp_g_u = _expected_golden_ships_route(u_boxes, tot_u_megas)
+                eff_ships_u = exp_s_u + exp_g_u
+                bday_packs_b, bday_cash_b, reg_packs_b, reg_cash_b = _split_cash_bundle_packs_for_birthday(
+                    u_packs + m_fill_packs, best_b_bid if bday_u_bonus > 0 else None
+                )
+                reg_boxes_b = sum(int(p["boxes"]) for p in reg_packs_b)
+                breakdown_b = {
+                    "birthday_covered": {
+                        "used": bday_u_bonus > 0,
+                        "mode": "cash_bundle" if bday_u_bonus > 0 else "none",
+                        "cash_minor": bday_cash_b if bday_u_bonus > 0 else 0,
+                        "cash_formatted": format_minor_currency(bday_cash_b if bday_u_bonus > 0 else 0, cur_cfg),
+                        "base_doubloons": 0,
+                        "bonus_doubloons": bday_u_bonus,
+                        "total_doubloons": bday_u_bonus,
+                        "hit_cap": bday_u_bonus >= bday_max_bonus,
+                        "packs": bday_packs_b if bday_u_bonus > 0 else [],
+                    },
+                    "doubloon_crates": {
+                        "doubloons_spent": d_spent_u,
+                        "from_birthday_doubloons": min(d_spent_u, bday_u_bonus),
+                        "from_existing_doubloons": max(0, d_spent_u - bday_u_bonus),
+                        "total_boxes": m_from_dubs_u,
+                        "packs": d_packs_u,
+                    },
+                    "regular_cash_crates": {
+                        "cash_minor": reg_cash_b,
+                        "cash_formatted": format_minor_currency(reg_cash_b, cur_cfg),
+                        "total_boxes": reg_boxes_b,
+                        "packs": reg_packs_b,
+                    },
+                }
                 route_comparisons.append(
                     {
                         "route_id": "cash_ultra_20",
@@ -1587,11 +1815,15 @@ def optimize_acquisition(
                         "cash_formatted": format_minor_currency(tot_u_cash, cur_cfg),
                         "boxes_gained": {"santas_mega_gift": tot_u_megas, "santas_ultra_gift": u_boxes},
                         "expected_ships": round(exp_s_u, 2),
+                        "expected_regular_ships": round(exp_s_u, 2),
+                        "expected_golden_ships": round(exp_g_u, 2),
+                        "expected_total_ships": round(eff_ships_u, 2),
                         "cost_per_ship_minor": int(round(tot_u_cash / eff_ships_u)) if eff_ships_u > 0 else 0,
                         "cost_per_ship_formatted": format_minor_currency(
                             int(round(tot_u_cash / eff_ships_u)) if eff_ships_u > 0 else 0, cur_cfg
                         ),
                         "birthday_cash_bundle_eligible": ultra_any_bday_ok,
+                        "purchase_breakdown": breakdown_b,
                     }
                 )
                 candidates_eval.append(
@@ -1604,32 +1836,69 @@ def optimize_acquisition(
                         "bday_bonus": bday_u_bonus,
                         "ending_dubs": dubs_working + bday_u_bonus - d_spent_u,
                         "dubs_spent": d_spent_u,
+                        "breakdown": breakdown_b,
                     }
                 )
 
             # Candidate C: Direct Cash Mega (all bundle sizes 20/5/1 — handles $5 single Mega & custom prices!)
-            m_boxes, m_cost, m_bday_eq = _pack_cash_boxes("santas_mega_gift", cash_budget_minor)
+            m_boxes, m_cost, m_bday_eq, _m_bday_cost, m_bday_bid, m_packs = _pack_cash_boxes_detailed(
+                "santas_mega_gift", cash_budget_minor
+            )
             bday_m_bonus = min(bday_max_bonus, m_bday_eq) if birthday_coupon_mode == "cash_bundle" else 0
-            m_from_dubs_m, d_spent_m = _pack_dub_megas(dubs_working + bday_m_bonus)
+            m_from_dubs_m, d_spent_m, d_packs_m = _pack_dub_megas_detailed(dubs_working + bday_m_bonus)
             tot_m_megas = m_boxes + m_from_dubs_m
             if tot_m_megas > 0:
                 exp_s_m = _expected_regular_ships_route(0, tot_m_megas)
-                exp_g_m = tot_m_megas * 0.10 * 0.10
-                eff_ships_m = exp_s_m + min(float(rem_golden_ships + rem_bf_ships), exp_g_m)
+                exp_g_m = _expected_golden_ships_route(0, tot_m_megas)
+                eff_ships_m = exp_s_m + exp_g_m
+                bday_packs_c, bday_cash_c, reg_packs_c, reg_cash_c = _split_cash_bundle_packs_for_birthday(
+                    m_packs, m_bday_bid if bday_m_bonus > 0 else None
+                )
+                reg_boxes_c = sum(int(p["boxes"]) for p in reg_packs_c)
+                breakdown_c = {
+                    "birthday_covered": {
+                        "used": bday_m_bonus > 0,
+                        "mode": "cash_bundle" if bday_m_bonus > 0 else "none",
+                        "cash_minor": bday_cash_c if bday_m_bonus > 0 else 0,
+                        "cash_formatted": format_minor_currency(bday_cash_c if bday_m_bonus > 0 else 0, cur_cfg),
+                        "base_doubloons": 0,
+                        "bonus_doubloons": bday_m_bonus,
+                        "total_doubloons": bday_m_bonus,
+                        "hit_cap": bday_m_bonus >= bday_max_bonus,
+                        "packs": bday_packs_c if bday_m_bonus > 0 else [],
+                    },
+                    "doubloon_crates": {
+                        "doubloons_spent": d_spent_m,
+                        "from_birthday_doubloons": min(d_spent_m, bday_m_bonus),
+                        "from_existing_doubloons": max(0, d_spent_m - bday_m_bonus),
+                        "total_boxes": m_from_dubs_m,
+                        "packs": d_packs_m,
+                    },
+                    "regular_cash_crates": {
+                        "cash_minor": reg_cash_c,
+                        "cash_formatted": format_minor_currency(reg_cash_c, cur_cfg),
+                        "total_boxes": reg_boxes_c,
+                        "packs": reg_packs_c,
+                    },
+                }
                 route_comparisons.append(
                     {
                         "route_id": "cash_mega_20",
                         "label_en": "Santa's Mega Gift Cash Bundles",
-                        "label_zh": "现金直购超大号礼物组合包",
+                        "label_zh": "现金直购超级礼物组合包",
                         "cash_minor": m_cost,
                         "cash_formatted": format_minor_currency(m_cost, cur_cfg),
                         "boxes_gained": {"santas_mega_gift": tot_m_megas, "santas_ultra_gift": 0},
                         "expected_ships": round(exp_s_m, 2),
+                        "expected_regular_ships": round(exp_s_m, 2),
+                        "expected_golden_ships": round(exp_g_m, 2),
+                        "expected_total_ships": round(eff_ships_m, 2),
                         "cost_per_ship_minor": int(round(m_cost / eff_ships_m)) if eff_ships_m > 0 else 0,
                         "cost_per_ship_formatted": format_minor_currency(
                             int(round(m_cost / eff_ships_m)) if eff_ships_m > 0 else 0, cur_cfg
                         ),
                         "birthday_cash_bundle_eligible": mega_any_bday_ok,
+                        "purchase_breakdown": breakdown_c,
                     }
                 )
                 candidates_eval.append(
@@ -1642,6 +1911,7 @@ def optimize_acquisition(
                         "bday_bonus": bday_m_bonus,
                         "ending_dubs": dubs_working + bday_m_bonus - d_spent_m,
                         "dubs_spent": d_spent_m,
+                        "breakdown": breakdown_c,
                     }
                 )
 
@@ -1654,6 +1924,26 @@ def optimize_acquisition(
                 bday_bonus_dubs = winner["bday_bonus"]
                 dubs_spent_crates = winner["dubs_spent"]
                 dubs_working = winner["ending_dubs"]
+                winner_breakdown = winner["breakdown"]
+
+    # Total expected crate ships across the ENTIRE plan (free Snowflake token crates + purchased crates)
+    plan_exp_regular = round(
+        _expected_regular_ships_route(
+            plan_boxes["santas_ultra_gift"],
+            plan_boxes["santas_mega_gift"],
+            plan_boxes["santas_gift"],
+        ),
+        2,
+    )
+    plan_exp_golden = round(
+        _expected_golden_ships_route(
+            plan_boxes["santas_ultra_gift"],
+            plan_boxes["santas_mega_gift"],
+            plan_boxes["santas_gift"],
+        ),
+        2,
+    )
+    plan_exp_total = round(plan_exp_regular + plan_exp_golden, 2)
 
     after_rates_mega = compute_effective_pool_rates(catalog, "santas_mega_gift", after_scrub_counts)
     after_rates_ultra = compute_effective_pool_rates(catalog, "santas_ultra_gift", after_scrub_counts)
@@ -1687,6 +1977,16 @@ def optimize_acquisition(
             "birthday_cash_bundle_warning_zh": bday_warn_zh,
             "recommended_route": recommended_route,
             "recommended_boxes": plan_boxes,
+            "free_token_boxes": {
+                "santas_mega_gift": int(token_plan["mega_boxes"]),
+                "santas_gift": int(token_plan["gift_boxes"]),
+            },
+            "budget_minor": cash_budget_minor,
+            "budget_formatted": format_minor_currency(cash_budget_minor, cur_cfg),
+            "expected_regular_ships": plan_exp_regular,
+            "expected_golden_ships": plan_exp_golden,
+            "expected_total_ships": plan_exp_total,
+            "purchase_breakdown": winner_breakdown,
             "route_comparisons": route_comparisons,
         }
     )

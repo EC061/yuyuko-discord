@@ -326,10 +326,69 @@ export interface PersistedFestiveState {
     allowSteelScrub: boolean;
     allowSteelToCoal: boolean;
     steelReserveGoal: number;
+    includeTechTreeRebuy: boolean;
     includeRbReset: boolean;
     rbDoubleBonus: boolean;
     researchedUnboughtT10: number;
   };
   /** Custom store price overrides strictly isolated per currency -> bundle_id -> minor units */
   customPricesMinor: Partial<Record<CurrencyCode, Record<string, number>>>;
+}
+
+export interface PurchasePackItem {
+  container_id: ContainerId;
+  bundle_id?: string;
+  pack_size: number;
+  pack_count: number;
+  boxes: number;
+  cost_minor?: number;
+  cost_formatted?: string;
+  doubloons?: number;
+}
+
+export interface PurchaseBreakdown {
+  birthday_covered: {
+    used: boolean;
+    mode: BirthdayCouponMode;
+    cash_minor: number;
+    cash_formatted: string;
+    base_doubloons: number;
+    bonus_doubloons: number;
+    total_doubloons: number;
+    hit_cap: boolean;
+    packs?: PurchasePackItem[];
+  };
+  doubloon_crates: {
+    doubloons_spent: number;
+    from_birthday_doubloons: number;
+    from_existing_doubloons: number;
+    total_boxes: number;
+    packs: PurchasePackItem[];
+  };
+  regular_cash_crates: {
+    cash_minor: number;
+    cash_formatted: string;
+    total_boxes: number;
+    packs: PurchasePackItem[];
+  };
+}
+
+export interface RouteComparisonItem {
+  route_id: string;
+  label_en: string;
+  label_zh: string;
+  cash_minor: number;
+  cash_formatted: string;
+  boxes_gained: {
+    santas_mega_gift: number;
+    santas_ultra_gift: number;
+  };
+  expected_ships: number;
+  expected_regular_ships?: number;
+  expected_golden_ships?: number;
+  expected_total_ships?: number;
+  cost_per_ship_minor: number;
+  cost_per_ship_formatted: string;
+  birthday_cash_bundle_eligible?: boolean;
+  purchase_breakdown?: PurchaseBreakdown;
 }

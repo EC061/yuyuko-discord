@@ -256,6 +256,15 @@ html[data-chrome="frameless"] .chrome-safe-t {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
+  .field-no-spin {
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+  .field-no-spin::-webkit-outer-spin-button,
+  .field-no-spin::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
 
   .btn {
     display: inline-flex;
