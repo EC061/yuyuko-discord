@@ -177,6 +177,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          PYTHONUTF8: "1"
           UPDATER_PUBKEY: ${{ vars.TAURI_DEV_UPDATER_PUBKEY }}
           SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_DEV_SIGNING_PRIVATE_KEY }}
         run: |
@@ -259,28 +260,42 @@ jobs:
           Write-Host "Published desktop-dev version: $publishedDisplay -> Resolved side-by-side Dev version: $devVer"
           "version=$devVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          # Build real changelog from git commits since previous desktop-dev tag (fallback: last 10 commits)
-          $shortSha = git rev-parse --short HEAD
-          $commits = @()
+          # Build detailed PR release notes since previous desktop-dev tag (fallback: latest vX.Y.Z tag)
           $prevSha = git rev-parse --verify --quiet "refs/tags/desktop-dev^{commit}" 2>$null
-          if ($LASTEXITCODE -eq 0 -and $prevSha -and $prevSha -ne $env:GITHUB_SHA) {
-            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" "$prevSha..HEAD" -n 25 2>$null)
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($prevSha) -or $prevSha -eq $env:GITHUB_SHA) {
+            $prevSha = $latestTag
           }
-          if (-not $commits -or $commits.Count -eq 0) {
-            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" -n 10 2>$null)
+          $global:LASTEXITCODE = 0
+          $notesFile = Join-Path ([System.IO.Path]::GetTempPath()) ("release-notes-dev-" + [Guid]::NewGuid().ToString('N') + ".md")
+          $notesArgs = @(
+            "scripts/release_notes.py",
+            "--repo", $env:GITHUB_REPOSITORY,
+            "--base", $(if ($prevSha) { $prevSha } else { "" }),
+            "--head", $env:GITHUB_SHA,
+            "--channel", "dev",
+            "--version", $devVer,
+            "--out", $notesFile
+          )
+          if ($latestTag) {
+            $notesArgs += @("--since-prod", $latestTag)
           }
-          $changelogLines = ($commits | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
-          if ([string]::IsNullOrWhiteSpace($changelogLines)) {
-            $changelogLines = "- Maintenance build ($shortSha)"
+          python @notesArgs
+          if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $notesFile)) {
+            $notesBody = (Get-Content -LiteralPath $notesFile -Raw -Encoding UTF8).TrimEnd()
+            Remove-Item -LiteralPath $notesFile -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Warning "scripts/release_notes.py failed (exit=$LASTEXITCODE); using minimal fallback notes."
+            $shortSha = git rev-parse --short HEAD
+            $notesBody = @(
+              ('## 水表警察 Dev (`{0}`)' -f $devVer),
+              '',
+              '### 更新内容 / What''s Changed',
+              ('- Maintenance build ({0})' -f $shortSha),
+              '',
+              ('> Dev testing channel (`dev` branch · side-by-side install · commit `{0}`).' -f $shortSha)
+            ) -join "`n"
           }
-          $notesBody = @(
-            ('## 水表警察 Dev (`{0}`)' -f $devVer),
-            '',
-            '### 更新内容 / What''s Changed',
-            $changelogLines,
-            '',
-            ('> Dev testing channel (`dev` branch · side-by-side install · commit `{0}`).' -f $shortSha)
-          ) -join "`n"
+          $global:LASTEXITCODE = 0
           $eof = "EOF_$([Guid]::NewGuid().ToString('N'))"
           "notes<<$eof" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
           $notesBody | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
@@ -364,7 +379,13 @@ jobs:
           gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/desktop-dev" -f "sha=$env:DEV_SHA" -F force=true | Out-Null
 
           # Refresh release notes (tauri-action only sets releaseBody on initial creation)
-          gh release edit desktop-dev --repo ${{ github.repository }} --prerelease --notes $env:RELEASE_NOTES
+          $notesTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("desktop-dev-notes-" + [Guid]::NewGuid().ToString('N') + ".md")
+          try {
+            Set-Content -LiteralPath $notesTmp -Value $env:RELEASE_NOTES -Encoding UTF8
+            gh release edit desktop-dev --repo ${{ github.repository }} --prerelease --notes-file $notesTmp
+          } finally {
+            Remove-Item -LiteralPath $notesTmp -Force -ErrorAction SilentlyContinue
+          }
 
           # Prune ONLY superseded build assets after the new build is live (zero-downtime rolling release)
           $assets = (gh release view desktop-dev --repo ${{ github.repository }} --json assets | ConvertFrom-Json).assets
@@ -399,6 +420,8 @@ jobs:
         id: ver
         shell: pwsh
         env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUTF8: "1"
           BUMP_KIND: ${{ inputs.bump || 'patch' }}
           UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY || secrets.TAURI_UPDATER_PUBKEY }}
           SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -448,27 +471,35 @@ jobs:
           "version=$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=v$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          # Generate real changelog from git commits since previous vX.Y.Z tag
-          $shortSha = git rev-parse --short HEAD
-          $commits = @()
-          if ($latestTag) {
-            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" "$latestTag..HEAD" -n 40 2>$null)
+          # Generate detailed PR release notes since previous vX.Y.Z tag
+          $global:LASTEXITCODE = 0
+          $notesFile = Join-Path ([System.IO.Path]::GetTempPath()) ("release-notes-prod-" + [Guid]::NewGuid().ToString('N') + ".md")
+          $notesArgs = @(
+            "scripts/release_notes.py",
+            "--repo", $env:GITHUB_REPOSITORY,
+            "--base", $(if ($latestTag) { $latestTag } else { "" }),
+            "--head", $env:GITHUB_SHA,
+            "--channel", "prod",
+            "--version", $nextVer,
+            "--out", $notesFile
+          )
+          python @notesArgs
+          if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $notesFile)) {
+            $releaseNotes = (Get-Content -LiteralPath $notesFile -Raw -Encoding UTF8).TrimEnd()
+            Remove-Item -LiteralPath $notesFile -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Warning "scripts/release_notes.py failed (exit=$LASTEXITCODE); using minimal fallback notes."
+            $shortSha = git rev-parse --short HEAD
+            $releaseNotes = @(
+              ('## 水表警察 · WoWS Stats Police Desktop `v{0}`' -f $nextVer),
+              '',
+              '### 更新内容 / What''s Changed',
+              ('- Release v{0} ({1})' -f $nextVer, $shortSha),
+              '',
+              '> Default backend is for internal Discord guild use; self-hosters can configure their Server URL on the login screen.'
+            ) -join "`n"
           }
-          if (-not $commits -or $commits.Count -eq 0) {
-            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" -n 20 2>$null)
-          }
-          $changelogLines = ($commits | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
-          if ([string]::IsNullOrWhiteSpace($changelogLines)) {
-            $changelogLines = "- Release v$nextVer ($shortSha)"
-          }
-          $releaseNotes = @(
-            ('## 水表警察 · WoWS Stats Police Desktop `v{0}`' -f $nextVer),
-            '',
-            '### 更新内容 / What''s Changed',
-            $changelogLines,
-            '',
-            '> Default backend is for internal Discord guild use; self-hosters can configure their Server URL on the login screen.'
-          ) -join "`n"
+          $global:LASTEXITCODE = 0
           $eof = "EOF_$([Guid]::NewGuid().ToString('N'))"
           "notes<<$eof" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
           $releaseNotes | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
