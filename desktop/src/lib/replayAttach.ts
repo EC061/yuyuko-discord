@@ -232,6 +232,16 @@ export function classifyServerReplayRejection(status: number, detail: string): S
     if (detail.includes("time_mismatch")) {
       return { code: "time_mismatch", terminalForFile: true };
     }
+    if (
+      detail.startsWith("replay_results_rejected:") &&
+      !detail.includes("invalid_payload") &&
+      !detail.includes("no_players")
+    ) {
+      // Server-side layout/field check rejection (e.g. damage_check_failed, invalid_number,
+      // row_layout_mismatch, value_out_of_bounds): do not permanently mark terminal across restarts
+      // so the client automatically recovers once constants or backend validation updates.
+      return { code: "validation_rejected", retryAfterMs: 30 * 60_000 };
+    }
     return { code: "corrupt_replay", terminalForFile: true };
   }
   return { code: "network_or_server", retryAfterMs: 60_000 };
@@ -435,7 +445,11 @@ export function useReplayAttach({
         return { ok: true };
       }
 
-      const detail = String((res.body as any)?.detail || `HTTP ${res.status}`);
+      const rawDetail = (res.body as any)?.detail;
+      const detail =
+        typeof rawDetail === "string" && rawDetail.trim()
+          ? rawDetail
+          : `HTTP ${res.status}`;
       const verdict = classifyServerReplayRejection(res.status, detail);
       if (verdict.disableForSession) {
         serverUnsupportedRef.current = true;
@@ -889,9 +903,10 @@ export function useReplayAttach({
       const now = Date.now();
       if (now - entry.lastManualAt < MANUAL_CLICK_COOLDOWN_MS) return;
       entry.lastManualAt = now;
-      // Clear terminal flag & parse error counter on explicit manual user retry
+      // Clear terminal flag, uploaded fingerprints & parse error counter on explicit manual user retry
       terminalMatchesRef.current.delete(match.id);
       saveTerminalMatches(terminalMatchesRef.current);
+      entry.uploadedFingerprints.clear();
       entry.parseErrors = 0;
       await runScanForEntry(entry, "manual", false);
     },

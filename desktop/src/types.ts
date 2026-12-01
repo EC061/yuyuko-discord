@@ -371,6 +371,7 @@ export type ReplayScanErrorCode =
   | "time_mismatch"
   | "arena_conflict"
   | "ambiguous_candidates"
+  | "validation_rejected"
   | "corrupt_replay"
   | "no_constants"
   | "quota_exceeded"

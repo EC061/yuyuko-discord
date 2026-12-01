@@ -456,4 +456,56 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
     fireEvent.click(within(bar).getByLabelText("关闭提示"));
     expect(onDismiss).toHaveBeenCalledWith(match.id);
   });
+
+  it("shows sanitized validation code for validation_rejected and hides raw detail for corrupt_replay", () => {
+    const match = makeMatch(false);
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "error",
+            code: "validation_rejected",
+            detail: "replay_results_rejected:damage_check_failed:6/24",
+          },
+        }}
+        onScanReplay={vi.fn()}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("服务端回放字段校验未通过");
+    expect(bar.textContent).toContain("(damage_check_failed:6/24)");
+    expect(bar.textContent).not.toContain("replay_results_rejected:");
+
+    rerender(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "error",
+            code: "corrupt_replay",
+            detail: "internal_raw_error_should_not_leak",
+          },
+        }}
+        onScanReplay={vi.fn()}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+
+    const barAfter = screen.getByTestId("replay-enrichment-bar");
+    expect(barAfter.textContent).toContain("Failed to parse replay file");
+    expect(barAfter.textContent).not.toContain("internal_raw_error_should_not_leak");
+  });
 });
