@@ -1,20 +1,43 @@
 use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 const REPLAY_MAGIC: [u8; 4] = [0x12, 0x32, 0x34, 0x11];
 const MAX_ARENA_JSON_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONFIG_TEXT_BYTES: u64 = 1024 * 1024;
 
+/// True when `raw` is a Windows local verbatim drive path like `\\?\C:\...` (NOT `\\?\UNC\...`).
+fn is_windows_verbatim_disk(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 7
+        && &b[0..4] == br"\\?\"
+        && b[4].is_ascii_alphabetic()
+        && b[5] == b':'
+        && (b[6] == b'\\' || b[6] == b'/')
+}
+
+/// Strip the `\\?\` prefix from Windows local verbatim drive paths (`\\?\C:\foo` -> `C:\foo`).
+fn strip_windows_verbatim_disk(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if is_windows_verbatim_disk(&s) {
+        PathBuf::from(&s[4..])
+    } else {
+        path
+    }
+}
+
 pub fn reject_unc_or_device_path(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
+    if is_windows_verbatim_disk(trimmed) {
+        return Ok(());
+    }
     let bytes = trimmed.as_bytes();
     // Block UNC, verbatim UNC, device namespace, and mixed-slash Windows UNC prefixes (\\, //, \/, /\)
     if bytes.len() >= 2
@@ -62,7 +85,7 @@ fn verify_canonical_local_path(path: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(canon)
+    Ok(strip_windows_verbatim_disk(canon))
 }
 
 fn read_bounded_text(path: &Path) -> Option<String> {
@@ -578,17 +601,25 @@ pub fn read_arena_file_with_retry(path: &Path) -> Result<ParsedArenaInfo, String
     Err(last_err)
 }
 
-/// Find any existing `tempArenaInfo.json` inside `<replays_dir>` or versioned subdirectories.
+/// Find any existing `tempArenaInfo.json` inside `<replays_dir>` or nested subdirectories (up to depth 2).
 pub fn find_existing_arena_info(replays_dir: &Path) -> Option<PathBuf> {
     let direct = replays_dir.join("tempArenaInfo.json");
     if direct.exists() {
         return Some(direct);
     }
-    let entries = fs::read_dir(replays_dir).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in entries.flatten() {
-        if entry.path().is_dir() {
-            let sub = entry.path().join("tempArenaInfo.json");
+    let mut stack: Vec<(PathBuf, u8)> = vec![(replays_dir.to_path_buf(), 2)];
+    while let Some((dir, depth_left)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let p = entry.path();
+            let sub = p.join("tempArenaInfo.json");
             if sub.exists() {
                 if let Ok(meta) = fs::metadata(&sub) {
                     if let Ok(modified) = meta.modified() {
@@ -597,6 +628,9 @@ pub fn find_existing_arena_info(replays_dir: &Path) -> Option<PathBuf> {
                         }
                     }
                 }
+            }
+            if depth_left > 1 {
+                stack.push((p, depth_left - 1));
             }
         }
     }
@@ -654,7 +688,10 @@ impl ReplayWatcherState {
         let app_clone = app.clone();
         let active_sig: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let active_sig_cb = Arc::clone(&active_sig);
-        let notified_replays: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        // Key by path -> ((size, mtime_ns), last_emitted_at) so subsequent flushes re-emit cleanly
+        // while coalescing rapid bursts within 2 seconds.
+        let notified_replays: Arc<Mutex<HashMap<PathBuf, ((u64, u128), Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let notified_replays_cb = Arc::clone(&notified_replays);
 
         let mut watcher = RecommendedWatcher::new(
@@ -699,14 +736,36 @@ impl ReplayWatcherState {
                             }
                         }
                     } else if is_write && fname.to_ascii_lowercase().ends_with(".wowsreplay") {
+                        // Skip disappeared old paths from rename events (e.g., temp.wowsreplay -> named file).
+                        if !path.exists() {
+                            continue;
+                        }
                         // WoWS streams packets continuously during a match (block_count == 1).
-                        // Emit at most once per replay file, only after WoWS writes the final post-battle block (block_count >= 2).
+                        // Re-emit whenever a post-battle replay file's (size, mtime) advances.
                         if replay_has_postbattle_block(&path) {
+                            let Ok(meta) = fs::metadata(&path) else {
+                                continue;
+                            };
+                            let mtime_ns = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let fp = (meta.len(), mtime_ns);
+                            let now_inst = Instant::now();
                             let mut seen = notified_replays_cb.lock().unwrap();
                             if seen.len() > 256 {
                                 seen.clear();
                             }
-                            if seen.insert(path.clone()) {
+                            let should_emit = match seen.get(&path) {
+                                None => true,
+                                Some((prev_fp, prev_at)) => {
+                                    *prev_fp != fp && now_inst.duration_since(*prev_at) >= Duration::from_secs(2)
+                                }
+                            };
+                            if should_emit {
+                                seen.insert(path.clone(), (fp, now_inst));
                                 let _ = app_clone.emit(
                                     "wows://replay-created",
                                     path.to_string_lossy().to_string(),

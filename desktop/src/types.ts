@@ -216,7 +216,134 @@ export interface MatchCoverage {
   coverage_pct: number;
   result_source?: "replay";
   battle_duration_sec?: number;
+  replay_attached_at?: number;
+  replay_source?: "watcher" | "auto_scan" | "manual" | "squad_shared";
+  replay_arena_unique_id?: number | string;
+  replay_player_count?: number;
 }
+
+export type ScanReason =
+  | "wows_path_missing"
+  | "replays_dir_missing"
+  | "replays_disabled"
+  | "unsupported_path"
+  | "replay_not_found"
+  | "replay_still_writing"
+  | "replay_locked"
+  | "replay_incomplete_no_results"
+  | "replay_parse_error"
+  | "roster_mismatch"
+  | "self_mismatch"
+  | "map_mismatch"
+  | "mode_mismatch"
+  | "time_mismatch"
+  | "ambiguous_candidates";
+
+export interface ReplayMatchQuery {
+  match_id: string;
+  map_name: string;
+  match_group: string;
+  started_at: number;
+  self_name: string;
+  roster: Array<{ name: string; ship_id: number }>;
+}
+
+export interface ReplayHeaderMeta {
+  map_name: string;
+  match_group: string;
+  started_at: number;
+}
+
+export interface ReplayCandidateInfo {
+  path: string;
+  started_at: number;
+  mtime: number;
+  size: number;
+  map_name: string;
+  player_name: string;
+  roster_overlap: number;
+  failed_checks: ScanReason[];
+}
+
+export interface ScanDiagnostics {
+  replays_dir: string | null;
+  dirs_scanned: number;
+  files_seen: number;
+  files_in_window: number;
+  near_misses: ReplayCandidateInfo[];
+  elapsed_ms: number;
+}
+
+export type ReplayScanOutcome =
+  | {
+      status: "found";
+      replay_path: string;
+      file_name: string;
+      fingerprint: string;
+      client_version: string;
+      arena_unique_id: string | null;
+      replay_header: ReplayHeaderMeta;
+      results_json: string;
+      diagnostics: ScanDiagnostics;
+    }
+  | {
+      status: "pending";
+      reason: ScanReason;
+      replay_path: string | null;
+      file_name: string | null;
+      retry_after_ms: number;
+      diagnostics: ScanDiagnostics;
+    }
+  | {
+      status: "failed";
+      reason: ScanReason;
+      terminal: boolean;
+      replay_path: string | null;
+      file_name: string | null;
+      diagnostics: ScanDiagnostics;
+    };
+
+export type ReplayScanErrorCode =
+  | "roster_mismatch"
+  | "uploader_mismatch"
+  | "map_mismatch"
+  | "mode_mismatch"
+  | "time_mismatch"
+  | "arena_conflict"
+  | "ambiguous_candidates"
+  | "corrupt_replay"
+  | "no_constants"
+  | "quota_exceeded"
+  | "unsupported_server"
+  | "network_or_server";
+
+export interface ReplayUpgradeDiff {
+  newlyExactCount: number;
+  unlockedHiddenCount: number;
+  undilutedCount: number;
+  resolvedPendingCount: number;
+  unlockedUnsupportedMode: boolean;
+  hasSelfCredits: boolean;
+  source: "auto_scan" | "manual" | "file_picker" | "watcher" | "squad_ws";
+  upgradedAt: number;
+}
+
+export type MatchReplayScanState =
+  | { phase: "idle" }
+  | { phase: "auto-scanning"; attempt: number; maxAttempts: number; nextRetryAt: number | null }
+  | { phase: "manual-scanning" }
+  | { phase: "found-and-uploading"; fileName: string; source: "auto_scan" | "manual" | "file_picker" | "watcher" }
+  | { phase: "upgraded"; diff: ReplayUpgradeDiff; dismissed: boolean }
+  | { phase: "not-found"; reason: ScanReason; scannedFiles: number }
+  | {
+      phase: "incomplete-replay";
+      fileName: string | null;
+      filePath: string | null;
+      awaitingBattleEnd: boolean;
+      stillWriting?: boolean;
+    }
+  | { phase: "path-not-configured"; reason: "no_path" | "invalid_path" | "browser_runtime" }
+  | { phase: "error"; code: ReplayScanErrorCode; detail?: string };
 
 export interface LiveMatch {
   id: string;

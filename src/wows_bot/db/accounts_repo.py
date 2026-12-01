@@ -1648,8 +1648,11 @@ class AccountsRepository:
             with self.db.transaction() as new_tx:
                 _write(new_tx)
 
-    def get_live_match_for_owner(self, match_id: str, owner_account_id: str) -> dict[str, Any] | None:
-        rows = self.db.query(
+    def get_live_match_for_owner(
+        self, match_id: str, owner_account_id: str, *, tx: Any | None = None
+    ) -> dict[str, Any] | None:
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
             "SELECT * FROM live_matches WHERE id = ? AND owner_account_id = ?",
             [match_id, owner_account_id],
         )
@@ -1671,6 +1674,56 @@ class AccountsRepository:
             [owner_account_id, max(1, min(100, limit))],
         )
         return [self._decode_live_match(r) for r in rows]
+
+    def list_recent_live_matches_for_owner(
+        self, owner_account_id: str, realm: str, *, since: int, until: int, tx: Any | None = None
+    ) -> list[dict[str, Any]]:
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
+            """
+            SELECT * FROM live_matches
+            WHERE owner_account_id = ? AND realm = ? AND started_at >= ? AND started_at <= ?
+            ORDER BY started_at DESC LIMIT 50
+            """,
+            [owner_account_id, realm, since, until],
+        )
+        return [self._decode_live_match(r) for r in rows]
+
+    def owner_has_attached_arena(
+        self,
+        owner_account_id: str,
+        realm: str,
+        arena_unique_id: int,
+        *,
+        exclude_match_id: str,
+        tx: Any | None = None,
+    ) -> bool:
+        """True if `owner_account_id` already has a different match in `realm` bound to `arena_unique_id`."""
+        if arena_unique_id <= 0:
+            return False
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
+            """
+            SELECT id, coverage_json FROM live_matches
+            WHERE owner_account_id = ? AND realm = ? AND id != ?
+              AND coverage_json LIKE '%"replay_arena_unique_id"%'
+            ORDER BY started_at DESC LIMIT 200
+            """,
+            [owner_account_id, realm, exclude_match_id],
+        )
+        for r in rows:
+            try:
+                cov = json.loads(r["coverage_json"])
+            except ValueError:
+                continue
+            existing = cov.get("replay_arena_unique_id")
+            if existing is not None:
+                try:
+                    if int(existing) == int(arena_unique_id):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False
 
     def list_recent_live_matches(
         self, realm: str, *, since: int, until: int | None = None
@@ -1746,12 +1799,14 @@ class AccountsRepository:
         constants_build: int,
         incoming: dict[str, Any],
         merger: Callable[[dict[str, Any] | None, dict[str, Any]], dict[str, Any]],
+        tx: Any | None = None,
     ) -> dict[str, Any]:
         """Atomically read, merge private earnings, and persist replay results in one SQLite transaction."""
         now = int(time.time())
         arena_id = int(arena_unique_id)
-        with self.db.transaction() as tx:
-            rows = tx.query(
+
+        def _do(cur_tx: Any) -> dict[str, Any]:
+            rows = cur_tx.query(
                 """
                 SELECT results_json, match_started_at FROM radar_replay_results
                 WHERE roster_key = ? AND arena_unique_id = ?
@@ -1765,7 +1820,9 @@ class AccountsRepository:
                 else int(match_started_at)
             )
             merged = merger(existing, incoming)
-            tx.execute(
+            if existing is not None and merged == existing:
+                return existing
+            cur_tx.execute(
                 """
                 INSERT INTO radar_replay_results (
                     roster_key, arena_unique_id, realm, match_started_at, game_build, constants_build,
@@ -1788,6 +1845,11 @@ class AccountsRepository:
                 ],
             )
             return merged
+
+        if tx is not None:
+            return _do(tx)
+        with self.db.transaction() as new_tx:
+            return _do(new_tx)
 
     def save_replay_results(
         self,

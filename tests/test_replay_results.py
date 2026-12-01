@@ -1378,3 +1378,285 @@ async def test_constants_store_rejects_invalid_oversized_redirect_and_caps_faile
     assert len(cap_store._failed_at) == MAX_FAILED_CACHE_ENTRIES
     assert f"data/versions/{BUILD}.json" not in cap_store._failed_at
     assert f"data/versions/{BUILD + MAX_FAILED_CACHE_ENTRIES + 19}.json" in cap_store._failed_at
+
+
+
+def test_late_replay_attachment_upgrades_completed_wg_summary_and_is_idempotent(tmp_path: Path) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 9_007_199_254_740_993  # > Number.MAX_SAFE_INTEGER (2^53)
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        hidden_name = next(r["name"] for r in rows if r["team_id"] != uploader["team_id"])
+
+        acc = container.accounts.create_email_account(
+            email="late@example.com",
+            password_hash="h",
+            display_name="Late",
+            is_approved=True,
+            email_verified=True,
+        )
+        container.repo.bind_account(
+            discord_user_id=acc.binding_owner_id,
+            realm="na",
+            account_id=uploader["account_db_id"],
+            nickname=uploader["name"],
+        )
+        token = container.auth.issue_access_token(acc)
+
+        # Build an already-completed WG-only match with diluted, hidden, and unresolved players
+        doc = _match_doc(acc.id, "m_late", uploader, rows, hidden_name, status="completed")
+        doc["ended_at"] = doc["started_at"] + 900
+        doc["outcome"] = "win"
+        for idx, p in enumerate(doc["players"]):
+            if p["nickname"] == hidden_name:
+                p["post_status"] = "hidden"
+            elif idx == 1:
+                p["post_status"] = "diluted"
+                p["actual_battles_delta"] = 3
+            elif idx == 2:
+                p["post_status"] = "unresolved"
+            else:
+                p["post_status"] = "exact"
+                p["actual_damage"] = 12345
+                p["actual_rating"] = 5.2
+        container.accounts.save_live_match(doc)
+
+        headers = {"Authorization": f"Bearer {token}"}
+        payload = {
+            "client_version": CLIENT_VERSION,
+            "results_json": json.dumps(raw),
+            "arena_unique_id": str(raw["arenaUniqueID"]),
+            "source": "auto_scan",
+            "replay_header": {
+                "map_name": doc["map_name"],
+                "match_group": doc["match_group"],
+                "started_at": doc["started_at"] + 12,
+            },
+        }
+        r1 = client.post("/api/v1/radar/matches/m_late/replay-results", json=payload, headers=headers)
+        assert r1.status_code == 200, r1.text
+        body1 = r1.json()
+        assert body1["attachment"]["state"] == "applied"
+        assert body1["attachment"]["arena_unique_id"] == "9007199254740993"
+        assert body1["attachment"]["replay_player_count"] == 24
+        cov1 = body1["match"]["coverage"]
+        assert cov1["result_source"] == "replay"
+        assert cov1["replay_source"] == "auto_scan"
+        assert cov1["exact_count"] == 24
+        assert cov1["hidden_count"] == 0  # Disjoint: hidden player resolved by replay is NOT double-counted
+        assert cov1["diluted_count"] == 0
+        assert cov1["unresolved_count"] == 0
+        assert body1["match"]["ended_at"] == doc["ended_at"]  # Original ended_at preserved
+
+        # Second identical upload is an idempotent no-op ("already_applied")
+        r2 = client.post("/api/v1/radar/matches/m_late/replay-results", json=payload, headers=headers)
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["attachment"]["state"] == "already_applied"
+
+        # Different arenaUniqueID on the same already-attached match -> 409 Conflict
+        raw_conflict = copy.deepcopy(raw)
+        raw_conflict["arenaUniqueID"] = 9_007_199_254_740_999
+        r_conflict = client.post(
+            "/api/v1/radar/matches/m_late/replay-results",
+            json={
+                "client_version": CLIENT_VERSION,
+                "results_json": json.dumps(raw_conflict),
+                "arena_unique_id": str(raw_conflict["arenaUniqueID"]),
+                "source": "manual",
+            },
+            headers=headers,
+        )
+        assert r_conflict.status_code == 409
+        assert r_conflict.json()["detail"] == "replay_arena_conflict"
+
+        # Map mismatch in replay_header -> 422
+        r_map = client.post(
+            "/api/v1/radar/matches/m_late/replay-results",
+            json={
+                **payload,
+                "replay_header": {
+                    "map_name": "spaces/99_wrong_map",
+                    "match_group": doc["match_group"],
+                    "started_at": doc["started_at"],
+                },
+            },
+            headers=headers,
+        )
+        assert r_map.status_code == 422
+        assert r_map.json()["detail"] == "replay_results_rejected:map_mismatch"
+    finally:
+        dbm.close()
+
+
+def test_late_replay_rejects_public_conflict_and_ambiguous_rematch(tmp_path: Path) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 555001
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        mate = next(r for r in rows if r["team_id"] == uploader["team_id"] and r is not uploader)
+
+        acc_a = container.accounts.create_email_account(
+            email="pa@example.com", password_hash="h", display_name="PA", is_approved=True, email_verified=True
+        )
+        acc_b = container.accounts.create_email_account(
+            email="pb@example.com", password_hash="h", display_name="PB", is_approved=True, email_verified=True
+        )
+        container.repo.bind_account(
+            discord_user_id=acc_a.binding_owner_id, realm="na", account_id=uploader["account_db_id"], nickname=uploader["name"]
+        )
+        container.repo.bind_account(
+            discord_user_id=acc_b.binding_owner_id, realm="na", account_id=mate["account_db_id"], nickname=mate["name"]
+        )
+        tok_a = container.auth.issue_access_token(acc_a)
+        tok_b = container.auth.issue_access_token(acc_b)
+
+        now = int(time.time())
+        doc_a = _match_doc(acc_a.id, "m_pa", uploader, rows, "", started_at=now - 600, status="completed")
+        doc_b = _match_doc(acc_b.id, "m_pb", mate, rows, "", started_at=now - 600, status="completed")
+        container.accounts.save_live_match(doc_a)
+        container.accounts.save_live_match(doc_b)
+
+        r1 = client.post(
+            "/api/v1/radar/matches/m_pa/replay-results",
+            json={"client_version": CLIENT_VERSION, "results": raw, "source": "watcher"},
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        assert r1.status_code == 200
+
+        # Squadmate uploads tampered public damage under the same arena_unique_id -> 409 conflict
+        raw_tampered = copy.deepcopy(raw)
+        raw_tampered["accountDBID"] = mate["account_db_id"]
+        dmg_idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]["damage"]
+        he_idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]["damage_main_he"]
+        first_key = next(iter(raw_tampered["playersPublicInfo"]))
+        raw_tampered["playersPublicInfo"][first_key][dmg_idx] += 500
+        raw_tampered["playersPublicInfo"][first_key][he_idx] += 500
+        r2 = client.post(
+            "/api/v1/radar/matches/m_pb/replay-results",
+            json={"client_version": CLIENT_VERSION, "results": raw_tampered, "source": "manual"},
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        assert r2.status_code == 409
+        assert r2.json()["detail"] == "replay_public_results_conflict"
+
+        # Two unattached same-roster rematches for the same owner with ambiguous header timestamp -> 409
+        acc_c = container.accounts.create_email_account(
+            email="pc@example.com", password_hash="h", display_name="PC", is_approved=True, email_verified=True
+        )
+        # Unverified owner uploading to two identical-roster matches 30s apart
+        m_r1 = _match_doc(acc_c.id, "m_r1", uploader, rows, "", started_at=now - 500, status="completed")
+        m_r2 = _match_doc(acc_c.id, "m_r2", uploader, rows, "", started_at=now - 470, status="completed")
+        container.accounts.save_live_match(m_r1)
+        container.accounts.save_live_match(m_r2)
+        tok_c = container.auth.issue_access_token(acc_c)
+        r_amb = client.post(
+            "/api/v1/radar/matches/m_r1/replay-results",
+            json={
+                "client_version": CLIENT_VERSION,
+                "results": raw,
+                "source": "auto_scan",
+                "replay_header": {
+                    "map_name": m_r1["map_name"],
+                    "match_group": m_r1["match_group"],
+                    "started_at": now - 485,
+                },
+            },
+            headers={"Authorization": f"Bearer {tok_c}"},
+        )
+        assert r_amb.status_code == 409
+        assert r_amb.json()["detail"] == "replay_match_ambiguous"
+    finally:
+        dbm.close()
+
+
+def test_trigger_postgame_check_skips_replay_backed_match(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "rescue.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    radar = RadarService(
+        repo, accounts, WGApiClient("k", rate_per_sec=500.0), EventBus(), constants_cache_dir=tmp_path / "c"
+    )
+    try:
+        raw = _raw()
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        acc = accounts.create_email_account(
+            email="r@example.com", password_hash="h", display_name="R", is_approved=True, email_verified=True
+        )
+        doc = _match_doc(acc.id, "m_res", uploader, rows, "", status="partial")
+        doc["coverage"] = {"result_source": "replay"}
+        doc["players"][0]["post_status"] = "unresolved"
+        doc["players"][0]["pre_ship_snapshot"] = {"battles": 1}
+        accounts.save_live_match(doc)
+
+        assert radar.trigger_postgame_check("m_res", acc.id) is False
+    finally:
+        dbm.close()
+
+
+
+def test_arena_id_serialized_as_string_and_enforces_single_owner_match_and_dual_team_privacy(
+    tmp_path: Path,
+) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 9_007_199_254_740_995  # > 2^53
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        enemy = next(r for r in rows if r["team_id"] != uploader["team_id"])
+
+        acc = container.accounts.create_email_account(
+            email="single@example.com", password_hash="h", display_name="Single", is_approved=True, email_verified=True
+        )
+        container.repo.bind_account(
+            discord_user_id=acc.binding_owner_id, realm="na", account_id=uploader["account_db_id"], nickname=uploader["name"]
+        )
+        tok = container.auth.issue_access_token(acc)
+        now = int(time.time())
+        m1 = _match_doc(acc.id, "m_one_1", uploader, rows, "", started_at=now - 800, status="completed")
+        m2 = _match_doc(acc.id, "m_one_2", uploader, rows, "", started_at=now - 400, status="completed")
+        container.accounts.save_live_match(m1)
+        container.accounts.save_live_match(m2)
+
+        r1 = client.post(
+            "/api/v1/radar/matches/m_one_1/replay-results",
+            json={"client_version": CLIENT_VERSION, "results_json": json.dumps(raw), "source": "auto_scan"},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r1.status_code == 200
+        # Client payload exposes 64-bit arena ID as decimal string (no JS Number rounding)
+        assert r1.json()["match"]["coverage"]["replay_arena_unique_id"] == "9007199254740995"
+        # m_one_2 belonging to the same owner must NOT have been auto-attached by sibling fan-out
+        m2_after = container.accounts.get_live_match_for_owner("m_one_2", acc.id)
+        assert m2_after is not None and (m2_after.get("coverage") or {}).get("result_source") != "replay"
+
+        # Attempting to directly attach the same arena_unique_id to m_one_2 returns 409 conflict
+        r2 = client.post(
+            "/api/v1/radar/matches/m_one_2/replay-results",
+            json={"client_version": CLIENT_VERSION, "results_json": json.dumps(raw), "source": "manual"},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r2.status_code == 409
+        assert r2.json()["detail"] == "replay_arena_conflict"
+
+        # Dual-team exclusive bindings suppress private earnings rather than leaking opponent side
+        norm = normalize_results(raw, _constants())
+        dual_doc = _match_doc("owner_dual", "m_dual", uploader, rows, "")
+        apply_replay_results(
+            dual_doc,
+            norm,
+            expected_map={},
+            ships_meta={},
+            pop_baselines=None,
+            owner_exclusive_account_ids={uploader["account_db_id"], enemy["account_db_id"]},
+        )
+        for p in dual_doc["players"]:
+            assert "earned_xp" not in p
+            assert "earned_credits" not in p
+    finally:
+        dbm.close()
