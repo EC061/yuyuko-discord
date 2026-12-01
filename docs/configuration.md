@@ -25,6 +25,14 @@ At startup, the backend requires **at least one** of the Discord bot (`DISCORD_E
 | Variable | Default | Required | Description |
 | --- | --- | --- | --- |
 | `WG_APPLICATION_ID` | `""` | **Yes** | Wargaming Developer API Server application ID (covers NA, EU, and ASIA). Register at [developers.wargaming.net](https://developers.wargaming.net/). |
+| `WG_OPENID_ENABLED` | `false` | No | Enable read-only Wargaming OpenID private-port auth (`POST /wot/auth/login/` with `nofollow=1`) for exact Snowflakes & Santa Pool data. |
+| `WG_TOKEN_KEYS` | `""` | If `WG_OPENID_ENABLED=true` | Comma-separated `<kid>:<base64url-32-bytes>` AES-256-GCM keyring (use separate key IDs like `prod-k1:...` and `stg-k1:...` per environment). |
+| `WG_AUTH_ORIGIN` | `prod` | No | Environment tag (`prod` or `staging`) isolating tokens when staging shares production's SQLite database. |
+| `WG_AUTH_MAINTENANCE_ENABLED` | *(auto)* | No | Run the 6-hour token keep-alive loop. When unset/empty, defaults to `WG_AUTH_ORIGIN == "prod" and WORKERS_ENABLED`. |
+| `WG_AUTH_TOKEN_TTL_DAYS` | `14` | No | Token lifetime (1–14 days) requested on login and prolongation. |
+| `WG_AUTH_LOGOUT_CALLBACK_TOKEN` | `false` | No | Optionally call `wot/auth/logout` on the initial URL-delivered token after rotating it via `prolongate`. |
+| `WG_PORT_CACHE_SECONDS` | `600` | No | Private port snapshot cache TTL in seconds (30–86400). |
+| `WG_AUTH_REDIRECT_BASE` | `""` | No | Optional `https://` origin override for `/api/v1/wg-auth/callback/{state}`; defaults to `API_PUBLIC_URL`. |
 | `DISCORD_ENABLED` | `true` | No | Enable or disable the `discord.py` gateway bot. Set `false` for API-only deployments or staging replicas. |
 | `WORKERS_ENABLED` | `true` | No | Enable or disable Honker queue consumers, periodic polling, reference sync, and heartbeat writes. Set `false` on API-only replicas sharing another instance's SQLite DB. |
 | `LOG_LEVEL` | `INFO` | No | Loguru log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`; case-insensitive). |

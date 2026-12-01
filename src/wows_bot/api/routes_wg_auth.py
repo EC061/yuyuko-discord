@@ -76,7 +76,7 @@ async def wg_auth_start(
         raise HTTPException(status_code=429, detail="rate_limit_exceeded")
     svc = _require_wg_auth(container)
     try:
-        return svc.start_desktop_flow(
+        return await svc.start_desktop_flow(
             app_account_id=account.id,
             owner_key=account.binding_owner_id,
             realm=body.realm,
@@ -216,7 +216,7 @@ async def wg_auth_discord_landing(
         f"<h2>Authorize WoWS Port / 授权战舰世界港口</h2>"
         f"<p>Discord account / 账号: <strong>@{d_user}</strong> (ID: <code>{d_id}</code>) · Realm / 服务器: <strong>{realm_u}</strong></p>"
         f"<p style='color:#475569;font-size:13px'>Read-only access to your in-port ships and balances. After signing in with Wargaming, you will receive a one-time code to confirm inside Discord (<code>wws wgauth confirm &lt;CODE&gt;</code>).</p>"
-        f"<form method='POST' action='/api/v1/wg-auth/discord/{esc_t}/go'>"
+        f"<form method='POST' action='/api/v1/wg-auth/discord/{esc_t}/go' onsubmit=\"this.querySelector('button').disabled=true\">"
         f"<button type='submit' style='padding:10px 22px;background:#2563eb;color:#fff;border:none;border-radius:8px;font-weight:bold;cursor:pointer'>"
         f"Continue to Wargaming Login / 前往官方登录</button></form></body></html>"
     )
@@ -234,10 +234,27 @@ async def wg_auth_discord_go(
     if container.wg_auth is None or not container.wg_auth.enabled:
         return _no_store_html("<html><body><h2>Wargaming OpenID is disabled.</h2></body></html>", status_code=503)
     try:
-        authorize_url, raw_cookie = container.wg_auth.start_discord_from_ticket(ticket)
+        authorize_url, raw_cookie = await container.wg_auth.start_discord_from_ticket(ticket)
     except WgAuthError as exc:
+        esc_code = html.escape(exc.code)
+        esc_t = html.escape(ticket, quote=True)
+        if exc.status_code >= 500:
+            return _no_store_html(
+                f"<!doctype html><html><body style='font-family:sans-serif;padding:40px;max-width:540px;margin:auto'>"
+                f"<h2>Wargaming Login Temporarily Unavailable / Wargaming 登录服务暂时不可用</h2>"
+                f"<p>Code: <code>{esc_code}</code></p>"
+                f"<p><a href='/api/v1/wg-auth/discord/{esc_t}'>Try again / 返回重试</a></p></body></html>",
+                status_code=exc.status_code,
+            )
+        if exc.status_code == 409:
+            return _no_store_html(
+                f"<!doctype html><html><body style='font-family:sans-serif;padding:40px;max-width:540px;margin:auto'>"
+                f"<h2>Request Already In Progress / 正在跳转，请稍候</h2>"
+                f"<p>Code: <code>{esc_code}</code></p></body></html>",
+                status_code=409,
+            )
         return _no_store_html(
-            f"<!doctype html><html><body style='font-family:sans-serif;padding:40px'><h2>Link expired / 链接已失效</h2><p>{html.escape(exc.code)}</p></body></html>",
+            f"<!doctype html><html><body style='font-family:sans-serif;padding:40px'><h2>Link expired / 链接已失效</h2><p>{esc_code}</p></body></html>",
             status_code=exc.status_code,
         )
     resp = RedirectResponse(

@@ -264,7 +264,13 @@ async def run_app(settings: Settings) -> None:
 
         supervised_tasks.append(asyncio.create_task(_run_api_supervised(), name="api-server"))
 
-    if wg_auth.enabled and settings.wg_auth_maintenance_enabled:
+    if wg_auth.enabled and not settings.workers_enabled and settings.wg_auth_origin == "prod":
+        logger.warning(
+            "WG_OPENID_ENABLED=true with WORKERS_ENABLED=false and WG_AUTH_ORIGIN=prod — "
+            "if this is a shared-DB staging replica, set WG_AUTH_ORIGIN=staging and WG_AUTH_MAINTENANCE_ENABLED=false!"
+        )
+
+    if wg_auth.enabled and settings.resolved_wg_auth_maintenance_enabled:
         supervised_tasks.append(
             asyncio.create_task(wg_auth.maintenance_loop(shutdown_event), name="wg-auth-maintenance")
         )

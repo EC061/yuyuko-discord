@@ -43,6 +43,12 @@ WG_AUTH_BASES: dict[Realm, str] = {
     "asia": "https://api.worldoftanks.asia/wot/auth",
 }
 
+WG_OPENID_HOSTS: dict[Realm, str] = {
+    "na": "na.wargaming.net",
+    "eu": "eu.wargaming.net",
+    "asia": "asia.wargaming.net",
+}
+
 WG_VORTEX_BASES: dict[Realm, str] = {
     "na": "https://vortex.worldofwarships.com/api",
     "eu": "https://vortex.worldofwarships.eu/api",
@@ -120,7 +126,7 @@ class Settings(BaseSettings):
     wg_openid_enabled: bool = False
     wg_token_keys: str = ""
     wg_auth_origin: Literal["prod", "staging"] = "prod"
-    wg_auth_maintenance_enabled: bool = True
+    wg_auth_maintenance_enabled: bool | None = None
     wg_auth_token_ttl_days: int = Field(default=14, ge=1, le=14)
     wg_auth_logout_callback_token: bool = False
     wg_port_cache_seconds: int = Field(default=600, ge=30, le=86400)
@@ -160,12 +166,18 @@ class Settings(BaseSettings):
     def _upper_log_level(cls, v: object) -> object:
         return v.strip().upper() if isinstance(v, str) else v
 
-    @field_validator("default_guild_id", "default_auto_post_channel_id", mode="before")
+    @field_validator("default_guild_id", "default_auto_post_channel_id", "wg_auth_maintenance_enabled", mode="before")
     @classmethod
     def _empty_to_none(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
             return None
         return v
+
+    @property
+    def resolved_wg_auth_maintenance_enabled(self) -> bool:
+        if self.wg_auth_maintenance_enabled is not None:
+            return bool(self.wg_auth_maintenance_enabled)
+        return self.wg_auth_origin == "prod" and self.workers_enabled
 
     @property
     def admin_user_id_set(self) -> set[str]:

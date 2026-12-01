@@ -352,16 +352,32 @@ def test_desktop_and_discord_wg_openid_flows_and_staging_guard(tmp_path: Path) -
         assert meta.json()["wg_openid_enabled"] is True
 
         verifier, challenge = _pkce_pair()
-        start = client.post(
-            "/api/v1/wg-auth/start",
-            headers=headers,
-            json={"realm": "na", "code_challenge": challenge, "local_redirect_port": 54321},
-        )
-        assert start.status_code == 200
-        state = start.json()["state"]
-        assert "api.worldoftanks.com/wot/auth/login/" in start.json()["authorize_url"]
-
         with respx.mock(assert_all_called=True) as mock:
+            na_login_route = mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "location": "https://na.wargaming.net/id/openid/?openid.mode=checkid_setup&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0",
+                        },
+                    },
+                )
+            )
+            start = client.post(
+                "/api/v1/wg-auth/start",
+                headers=headers,
+                json={"realm": "na", "code_challenge": challenge, "local_redirect_port": 54321},
+            )
+            assert start.status_code == 200
+            state = start.json()["state"]
+            auth_url = start.json()["authorize_url"]
+            assert auth_url.startswith("https://na.wargaming.net/id/openid/")
+            assert container.settings.wg_application_id not in auth_url
+            login_req_body = parse_qs(na_login_route.calls[0].request.content.decode("utf-8"))
+            assert login_req_body["nofollow"] == ["1"]
+            assert login_req_body["redirect_uri"][0].endswith(f"/api/v1/wg-auth/callback/{state}")
+
             mock.post("https://api.worldoftanks.com/wot/auth/prolongate/").mock(
                 return_value=httpx.Response(
                     200,
@@ -509,11 +525,45 @@ def test_desktop_and_discord_wg_openid_flows_and_staging_guard(tmp_path: Path) -
         assert landing1.status_code == 200 and landing2.status_code == 200
         assert "wws wgauth confirm" in landing1.text
 
-        go = client.post(f"/api/v1/wg-auth/discord/{ticket}/go", follow_redirects=False)
-        assert go.status_code == 303
-        assert "wgflow" in go.cookies
-        wg_redirect_param = parse_qs(urlparse(go.headers["location"]).query)["redirect_uri"][0]
-        d_state = wg_redirect_param.rstrip("/").split("/")[-1]
+        with respx.mock(assert_all_called=True) as d_mock:
+            eu_login_route = d_mock.post("https://api.worldoftanks.eu/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "location": "https://eu.wargaming.net/id/openid/?openid.mode=checkid_setup",
+                        },
+                    },
+                )
+            )
+            go = client.post(f"/api/v1/wg-auth/discord/{ticket}/go", follow_redirects=False)
+            assert go.status_code == 303
+            assert "wgflow" in go.cookies
+            assert go.headers["location"].startswith("https://eu.wargaming.net/id/openid/")
+            assert container.settings.wg_application_id not in go.headers["location"]
+            eu_body = parse_qs(eu_login_route.calls[0].request.content.decode("utf-8"))
+            assert eu_body["nofollow"] == ["1"]
+            d_state = eu_body["redirect_uri"][0].rstrip("/").split("/")[-1]
+
+        # Reject unexpected/cross-realm OpenID location returned by WG API
+        with respx.mock(assert_all_called=True) as bad_loc_mock:
+            bad_loc_mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {"location": "https://ru.wargaming.net/id/openid/"},
+                    },
+                )
+            )
+            bad_start = client.post(
+                "/api/v1/wg-auth/start",
+                headers=headers,
+                json={"realm": "na", "code_challenge": challenge, "local_redirect_port": 54321},
+            )
+            assert bad_start.status_code == 502
+            assert bad_start.json()["detail"] == "wg_login_init_failed"
 
         # Callback WITHOUT wgflow cookie fails cleanly
         client.cookies.clear()
@@ -750,3 +800,140 @@ async def test_discord_bot_wgauth_and_festive_privacy_gates(tmp_path: Path) -> N
     finally:
         await wg.aclose()
         dbm.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Server-Side nofollow=1 Security Invariants, Ticket Resilience & Defaults
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_wg_login_nofollow_security_and_ticket_resilience(tmp_path: Path) -> None:
+    # Maintenance auto-resolution protects shared-DB staging replicas
+    base_s = _make_settings(tmp_path)
+    s_prod = base_s.model_copy(update={"wg_auth_origin": "prod", "workers_enabled": True, "wg_auth_maintenance_enabled": None})
+    s_api_only = base_s.model_copy(update={"wg_auth_origin": "prod", "workers_enabled": False, "wg_auth_maintenance_enabled": None})
+    s_staging = base_s.model_copy(update={"wg_auth_origin": "staging", "workers_enabled": True, "wg_auth_maintenance_enabled": None})
+    assert s_prod.resolved_wg_auth_maintenance_enabled is True
+    assert s_api_only.resolved_wg_auth_maintenance_enabled is False
+    assert s_staging.resolved_wg_auth_maintenance_enabled is False
+
+    wg = WGApiClient("secret_app_id_xyz", rate_per_sec=200.0)
+    try:
+        # Valid regional + apex URLs accepted
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200, json={"status": "ok", "data": {"location": "https://wargaming.net/id/openid/?a=1"}}
+                )
+            )
+            mock.post("https://api.worldoftanks.asia/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200, json={"status": "ok", "data": {"location": "https://asia.wargaming.net/id/openid/?a=1"}}
+                )
+            )
+            assert (await wg.auth_login_url("na", "https://stats.example.com/api/v1/wg-auth/callback/s1", 9999999999)).startswith(
+                "https://wargaming.net/id/openid/"
+            )
+            assert (await wg.auth_login_url("asia", "https://stats.example.com/api/v1/wg-auth/callback/s2", 9999999999)).startswith(
+                "https://asia.wargaming.net/id/openid/"
+            )
+
+        # Malicious / malformed locations all rejected as WGApiError (never ValueError/AttributeError)
+        bad_payloads = [
+            ["not-a-dict"],
+            {"status": "error", "error": "string_error"},
+            {"status": "ok", "data": {"location": ""}},
+            {"status": "ok", "data": {"location": "http://na.wargaming.net/id/openid/"}},
+            {"status": "ok", "data": {"location": "https://eu.wargaming.net/id/openid/"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net:8443/id/openid/"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net:abc/id/openid/"}},
+            {"status": "ok", "data": {"location": "https://@na.wargaming.net/id/openid/"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/logout/"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/../shop/"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/%2e%2e/shop/"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/..\\shop/"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/?a=1\r\nSet-Cookie:x=1"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/#frag"}},
+            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/?k=secret_app_id_xyz"}},
+        ]
+        for body in bad_payloads:
+            with respx.mock(assert_all_called=True) as mock:
+                mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                    return_value=httpx.Response(200, json=body)
+                )
+                with pytest.raises(WGApiError) as exc_info:
+                    await wg.auth_login_url("na", "https://stats.example.com/api/v1/wg-auth/callback/s", 9999999999)
+                assert "secret_app_id_xyz" not in str(exc_info.value)
+    finally:
+        await wg.aclose()
+
+    # Non-HTTPS redirect base (including 127.0.0.1 spoof domain) rejected with 503 on both desktop & Discord
+    bad_base_settings = _make_settings(tmp_path).model_copy(
+        update={"api_public_url": "http://127.0.0.1.attacker.example"}
+    )
+    dbm = DatabaseManager(bad_base_settings.db_path).open()
+    wg2 = WGApiClient(bad_base_settings.wg_application_id, rate_per_sec=200.0)
+    try:
+        svc_bad = WgAuthService(bad_base_settings, WgAuthRepository(dbm), wg2)
+        with pytest.raises(WgAuthError) as e_d:
+            await svc_bad.start_desktop_flow(
+                app_account_id="a1",
+                owner_key="app:a1",
+                realm="na",
+                code_challenge="x" * 43,
+                local_redirect_port=54321,
+            )
+        assert e_d.value.status_code == 503
+        with pytest.raises(WgAuthError) as e_bot:
+            svc_bad.create_discord_ticket(discord_user_id="123", discord_username="U", realm="na")
+        assert e_bot.value.status_code == 503
+    finally:
+        await wg2.aclose()
+        dbm.close()
+
+    # Discord /go transient failure preserves ticket (with retry link), leaves 0 pending state,
+    # succeeds on retry, and evicts after 3 consecutive failures
+    retry_dir = tmp_path / "retry"
+    retry_dir.mkdir()
+    client, container, dbm2 = _build_wg_app(retry_dir)
+    try:
+        t1, _, _ = container.wg_auth.create_discord_ticket(
+            discord_user_id="777111", discord_username="RetryUser", realm="na"
+        )
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"status": "error", "error": {"code": 407, "message": "INVALID_IP_ADDRESS"}},
+                )
+            )
+            fail_resp = client.post(f"/api/v1/wg-auth/discord/{t1}/go", follow_redirects=False)
+            assert fail_resp.status_code == 502
+            assert f"/api/v1/wg-auth/discord/{t1}" in fail_resp.text
+            assert len(container.wg_auth._pending_by_state) == 0
+            assert t1 in container.wg_auth._bot_tickets
+
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200, json={"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/?ok=1"}}
+                )
+            )
+            ok_resp = client.post(f"/api/v1/wg-auth/discord/{t1}/go", follow_redirects=False)
+            assert ok_resp.status_code == 303
+            assert t1 not in container.wg_auth._bot_tickets
+
+        # 3 consecutive failures evict ticket so a single ticket cannot amplify WG API calls forever
+        t2, _, _ = container.wg_auth.create_discord_ticket(
+            discord_user_id="777222", discord_username="EvictUser", realm="na"
+        )
+        for _ in range(3):
+            with respx.mock(assert_all_called=True) as mock:
+                mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                    return_value=httpx.Response(500, json={"status": "error"})
+                )
+                r = client.post(f"/api/v1/wg-auth/discord/{t2}/go", follow_redirects=False)
+                assert r.status_code == 502
+        assert t2 not in container.wg_auth._bot_tickets
+        assert client.post(f"/api/v1/wg-auth/discord/{t2}/go", follow_redirects=False).status_code == 400
+    finally:
+        dbm2.close()
