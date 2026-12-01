@@ -73,16 +73,19 @@ function SpotlightCard({
 
   return (
     <div
-      className="card overflow-hidden flex flex-col animate-in"
+      className="@container card overflow-hidden flex flex-col animate-in min-w-0"
       style={p.is_self ? { borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border-color))" } : undefined}
     >
       <div className="h-[3px]" style={{ background: `linear-gradient(90deg, ${accent}, transparent)` }} />
-      <div className="p-3.5 flex-1 flex flex-col gap-3">
+      <div className="p-3.5 flex-1 flex flex-col gap-3 min-w-0">
         {/* Identity + score */}
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-2.5 min-w-0">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-[14px] font-extrabold truncate">
+              <span
+                className="text-[14px] font-extrabold min-w-0 break-words [overflow-wrap:anywhere]"
+                title={`${p.clan_tag ? `[${p.clan_tag}] ` : ""}${p.nickname}`}
+              >
                 {p.clan_tag && <span className="text-[var(--accent-text)]">[{p.clan_tag}] </span>}
                 {p.nickname}
               </span>
@@ -145,7 +148,7 @@ function SpotlightCard({
 
         {/* Compact stats */}
         {exact && (
-          <div className="grid grid-cols-4 gap-x-2 gap-y-1.5 px-2.5 py-2 rounded-lg bg-[var(--bg-subtle)]">
+          <div className="grid grid-cols-2 @[320px]:grid-cols-4 gap-x-2 gap-y-1.5 px-2.5 py-2 rounded-lg bg-[var(--bg-subtle)] min-w-0">
             <MiniStat label={zh ? "伤害" : "DMG"} value={formatCompactNumber(p.actual_damage)} />
             <MiniStat label={zh ? "击杀" : "Kills"} value={String(p.actual_frags ?? "-")} />
             <MiniStat label={zh ? "点亮" : "Spot"} value={formatCompactNumber(p.actual_spotting)} />
@@ -234,7 +237,9 @@ function SpotlightCard({
             )}
           </span>
         </div>
-        <p className="flex-1 px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--text-primary)]">{comment.text}</p>
+        <p className="flex-1 min-w-0 px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--text-primary)] break-words">
+          {comment.text}
+        </p>
       </div>
     </div>
   );
@@ -257,14 +262,19 @@ export function SquadSpotlight({
   title: string;
 }) {
   if (players.length === 0) return null;
-  const cols = players.length >= 3 ? "lg:grid-cols-3" : players.length === 2 ? "lg:grid-cols-2" : "";
+  const cols =
+    players.length >= 3
+      ? "@[660px]:grid-cols-2 @[960px]:grid-cols-3"
+      : players.length === 2
+        ? "@[660px]:grid-cols-2"
+        : "";
   return (
-    <section className="space-y-2">
-      <div className="flex items-center gap-1.5 px-0.5 text-xs font-extrabold tracking-wide text-[var(--accent-text)]">
-        <Sparkles className="w-3.5 h-3.5" />
-        {title}
+    <section className="@container space-y-2 min-w-0">
+      <div className="flex items-center gap-1.5 px-0.5 text-xs font-extrabold tracking-wide text-[var(--accent-text)] min-w-0">
+        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">{title}</span>
       </div>
-      <div className={`grid grid-cols-1 ${cols} gap-3 items-stretch`}>
+      <div className={`grid grid-cols-1 ${cols} gap-3 items-stretch min-w-0`}>
         {players.map((p) => (
           <SpotlightCard
             key={`${p.team}-${p.nickname}`}
