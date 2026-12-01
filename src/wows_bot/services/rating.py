@@ -1,4 +1,4 @@
-"""Calibrated 0.0-10.0 Predicted & Actual Performance Rating Engine (model v1).
+"""Calibrated 0.0-10.0 Predicted & Actual Performance Rating Engine (model v1 + v2 Impact PR).
 
 Both Predicted (pre-match historic) and Actual (post-game single-battle) ratings share
 one unified absolute 0-10 scale anchored to existing PR/WR color tiers in `pr.py`:
@@ -15,9 +15,19 @@ from statistics import median
 from typing import Any
 
 from wows_bot.db.repository import ShipMeta
-from wows_bot.services.pr import ExpectedShipValues, calculate_pr_single_ship
+from wows_bot.services.pr import (
+    ExpectedShipValues,
+    calculate_pr_single_ship,
+    impact_pr_from_composite,
+)
 
+# Stamped on stored match docs; flips to v2 together with the radar wiring (Wave 2).
 RATING_MODEL_VERSION = "v1"
+RATING_V2_MODEL_VERSION = "v2"
+
+EXPECTED_SOURCE_EXACT = "wows_numbers_exact"
+EXPECTED_SOURCE_TIER_CLASS = "tier_class_median"
+EXPECTED_SOURCE_PRIOR = "prior_fallback"
 
 # Piecewise-linear anchors matching PR_THRESHOLDS & win_rate_color in pr.py
 _PR_ANCHORS: tuple[tuple[float, float], ...] = (
@@ -141,15 +151,42 @@ def resolve_expected_values(
     ships_meta: dict[int, ShipMeta],
 ) -> tuple[ExpectedShipValues, bool]:
     """Return (ExpectedShipValues, is_fallback). Never returns 0 expected damage/frags."""
+    expected, source = resolve_expected_values_detailed(
+        ship_id, tier=tier, ship_type=ship_type, expected_map=expected_map, ships_meta=ships_meta
+    )
+    return expected, source != EXPECTED_SOURCE_EXACT
+
+
+def _is_valid_expected(ev: ExpectedShipValues | None) -> bool:
+    return (
+        ev is not None
+        and math.isfinite(ev.average_damage)
+        and math.isfinite(ev.average_frags)
+        and math.isfinite(ev.win_rate)
+        and ev.average_damage >= 1.0
+        and ev.average_frags >= 0.01
+        and 0.0 < ev.win_rate <= 100.0
+    )
+
+
+def resolve_expected_values_detailed(
+    ship_id: int,
+    *,
+    tier: int,
+    ship_type: str,
+    expected_map: dict[int, ExpectedShipValues],
+    ships_meta: dict[int, ShipMeta],
+) -> tuple[ExpectedShipValues, str]:
+    """Return (ExpectedShipValues, source); source is one of the EXPECTED_SOURCE_* constants."""
     exact = expected_map.get(ship_id)
-    if exact is not None and exact.average_damage > 0 and exact.average_frags > 0:
-        return exact, False
+    if _is_valid_expected(exact):
+        return exact, EXPECTED_SOURCE_EXACT
 
     # Fallback 1: median across ships of the same (tier, ship_type)
     same_ct: list[ExpectedShipValues] = []
     same_t: list[ExpectedShipValues] = []
     for sid, ev in expected_map.items():
-        if ev.average_damage <= 0 or ev.average_frags <= 0:
+        if not _is_valid_expected(ev):
             continue
         meta = ships_meta.get(sid)
         if not meta:
@@ -168,7 +205,7 @@ def resolve_expected_values(
                 average_frags=float(median([e.average_frags for e in pool])),
                 win_rate=float(median([e.win_rate for e in pool])),
             ),
-            True,
+            EXPECTED_SOURCE_TIER_CLASS,
         )
 
     # Fallback 2: scaled tier-class prior
@@ -181,7 +218,7 @@ def resolve_expected_values(
             average_frags=max(0.45, base_frags * (0.75 + 0.25 * scale)),
             win_rate=50.0,
         ),
-        True,
+        EXPECTED_SOURCE_PRIOR,
     )
 
 
@@ -323,13 +360,14 @@ def predict_player_rating(
             "breakdown": {"reason": "hidden_or_no_battles"},
         }
 
-    expected, used_fallback = resolve_expected_values(
+    expected, expected_source = resolve_expected_values_detailed(
         ship_id,
         tier=tier,
         ship_type=ship_type,
         expected_map=expected_map,
         ships_meta=ships_meta,
     )
+    used_fallback = expected_source != EXPECTED_SOURCE_EXACT
 
     # 1. Account baseline on the anchored 0-10 scale (single outcome representation: 70% PR, 30% WR)
     s_acct_pr = pr_to_rating(account_pr) if account_pr > 0 else wr_to_rating(account_wr)
@@ -413,6 +451,11 @@ def predict_player_rating(
             "recent_adj": round(recent_adj, 2),
             "expected_fallback": used_fallback,
             **ship_breakdown,
+            "model_version": RATING_V2_MODEL_VERSION,
+            "expected_source": expected_source,
+            "expected_damage": round(expected.average_damage, 1),
+            "expected_frags": round(expected.average_frags, 2),
+            "expected_wr": round(expected.win_rate, 2),
         },
     }
 
@@ -502,6 +545,397 @@ def rate_actual_match(
         "actual_pr": pr_val,
         "confidence": confidence,
         "breakdown": {**breakdown, "expected_fallback": used_fallback},
+    }
+
+
+# ---------------------------------------------------------------------------------------------
+# Rating v2 ("Impact PR"): replay-verified XP-anchored composite, with an API-only fallback tier.
+# ---------------------------------------------------------------------------------------------
+
+V2_FACTOR_KEYS: tuple[str, ...] = ("X", "D", "K", "S", "O", "T", "A")
+V2_FACTOR_NAMES: dict[str, str] = {
+    "X": "xp",
+    "D": "damage",
+    "K": "frags",
+    "S": "spotting",
+    "O": "objectives",
+    "T": "tanking",
+    "A": "anti_air",
+}
+# Class weights for (X, D, K, S, O, T, A); each row sums to 1.0.
+_V2_CLASS_WEIGHTS: dict[str, tuple[float, ...]] = {
+    "Destroyer": (0.40, 0.18, 0.10, 0.12, 0.12, 0.04, 0.04),
+    "Cruiser": (0.40, 0.24, 0.10, 0.08, 0.06, 0.07, 0.05),
+    "Battleship": (0.40, 0.27, 0.10, 0.03, 0.03, 0.15, 0.02),
+    "AirCarrier": (0.40, 0.26, 0.10, 0.14, 0.00, 0.02, 0.08),
+    "Submarine": (0.40, 0.22, 0.12, 0.12, 0.10, 0.04, 0.00),
+}
+# Expected per-battle objective units ((capture/60) + (defense/40)) by class.
+_V2_OBJECTIVE_BASELINES: dict[str, float] = {
+    "Destroyer": 0.60,
+    "Cruiser": 0.25,
+    "Battleship": 0.10,
+    "AirCarrier": 0.25,
+    "Submarine": 0.30,
+}
+# Class XP multiplier vs the lobby median (neutral until empirical baselines calibrate it).
+_V2_XP_CLASS_K: dict[str, float] = {
+    "Destroyer": 1.0,
+    "Cruiser": 1.0,
+    "Battleship": 1.0,
+    "AirCarrier": 1.0,
+    "Submarine": 1.0,
+}
+V2_FALLBACK_XP_WEIGHT = 0.55
+V2_REFERENCE_DURATION_SEC = 840.0
+V2_SHORT_GAME_SEC = 360
+V2_MIN_LOBBY_MEDIAN_XP = 100.0
+V2_MIN_LOBBY_VALID_XP_COUNT = 4
+V2_EMPIRICAL_MIN_SAMPLES = 30
+AFK_MAX_RAW_XP = 150
+AFK_MAX_LIFE_SEC = 90
+
+
+def is_afk_replay_row(player_row: dict[str, Any]) -> bool:
+    """Heuristic AFK / instant-leaver detection on a normalized replay player row."""
+    if player_row.get("is_afk") or player_row.get("is_leaver"):
+        return True
+    return (
+        int(player_row.get("damage") or 0) == 0
+        and int(player_row.get("raw_xp") or 0) < AFK_MAX_RAW_XP
+        and int(player_row.get("life_time_sec") or 0) < AFK_MAX_LIFE_SEC
+    )
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    """Linear-interpolated percentile (q in 0..1) of an already sorted, non-empty list."""
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = q * (len(sorted_vals) - 1)
+    lo = math.floor(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo))
+
+
+def _competition_ranks(scores: dict[int, float]) -> dict[int, int]:
+    """Tie-aware 1-based ranks (1, 2, 2, 4) by descending score."""
+    ordered = sorted(scores.values(), reverse=True)
+    first_pos: dict[float, int] = {}
+    for i, v in enumerate(ordered):
+        first_pos.setdefault(v, i + 1)
+    return {acc: first_pos[v] for acc, v in scores.items()}
+
+
+def compute_match_xp_context(
+    replay_players: list[dict[str, Any]],
+    *,
+    ships_meta: dict[int, ShipMeta] | None = None,
+    duration_sec: int = 0,
+) -> dict[str, Any]:
+    """Lobby-relative XP context for one replay roster (AFK rows excluded from the baselines)."""
+    valid: list[float] = []
+    by_team: dict[str, list[float]] = {}
+    for row in replay_players:
+        raw = row.get("raw_xp")
+        if raw is None or int(raw) <= 0 or is_afk_replay_row(row):
+            continue
+        valid.append(float(raw))
+        by_team.setdefault(str(row.get("team_id")), []).append(float(raw))
+    valid.sort()
+
+    def _score(row: dict[str, Any]) -> float | None:
+        v = row.get("xp")
+        if v is None:
+            v = row.get("raw_xp")
+        return None if v is None else float(v)
+
+    match_scores: dict[int, float] = {}
+    team_scores: dict[str, dict[int, float]] = {}
+    for row in replay_players:
+        sc = _score(row)
+        if sc is None or row.get("account_db_id") is None:
+            continue
+        acc = int(row["account_db_id"])
+        match_scores[acc] = sc
+        team_scores.setdefault(str(row.get("team_id")), {})[acc] = sc
+    team_rank: dict[int, int] = {}
+    for scores in team_scores.values():
+        team_rank.update(_competition_ranks(scores))
+
+    tiers = [
+        ships_meta[int(row["ship_id"])].tier
+        for row in replay_players
+        if ships_meta and row.get("ship_id") is not None and int(row["ship_id"]) in ships_meta
+    ]
+    tiers = [t for t in tiers if t and t > 0]
+    return {
+        "lobby_median_raw_xp": _percentile(valid, 0.5) if valid else None,
+        "lobby_p25_raw_xp": _percentile(valid, 0.25) if valid else None,
+        "lobby_p75_raw_xp": _percentile(valid, 0.75) if valid else None,
+        "valid_xp_count": len(valid),
+        "team_medians_raw_xp": {t: float(median(v)) for t, v in by_team.items()},
+        "match_rank_by_account": _competition_ranks(match_scores),
+        "team_rank_by_account": team_rank,
+        "min_tier": min(tiers) if tiers else None,
+        "max_tier": max(tiers) if tiers else None,
+        "match_top_tier": max(tiers) if tiers else None,
+        "short_game": 0 < duration_sec < V2_SHORT_GAME_SEC,
+    }
+
+
+def _clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def rate_actual_match_v2(
+    *,
+    ship_id: int,
+    tier: int,
+    ship_type: str,
+    battles_delta: int,
+    wins_delta: int,
+    damage_delta: int,
+    frags_delta: int,
+    spotting_delta: int,
+    potential_delta: int,
+    planes_delta: int,
+    attribution_status: str,
+    predicted_rating: float | None,
+    expected_map: dict[int, ExpectedShipValues],
+    ships_meta: dict[int, ShipMeta],
+    population_baselines: dict[int, dict[str, float]] | None = None,
+    post_source: str = "wg_api",
+    raw_xp: int | None = None,
+    base_xp: int | None = None,
+    capture_points: float | None = None,
+    dropped_capture_points: float | None = None,
+    life_time_sec: int | None = None,
+    duration_sec: int | None = None,
+    survived: bool | None = None,
+    team_damage: int = 0,
+    match_xp_context: dict[str, Any] | None = None,
+    empirical_xp_baselines: dict[str, Any] | None = None,
+    is_afk: bool = False,
+    base_xp_team_rank: int | None = None,
+    base_xp_match_rank: int | None = None,
+    team_median_raw_xp: float | None = None,
+) -> dict[str, Any]:
+    """Rating v2 actual performance: 0-10 score plus an Impact PR on the PR scale.
+
+    Tier A (`replay_verified`): exact replay row with raw (pre-multiplier) XP and a usable lobby
+    median; XP relative to the lobby anchors 40% of the composite. Tier B (`api_exact` /
+    `api_diluted`): XP unavailable, so the remaining factors are renormalized. Callers pass the
+    Domination `cp_*` objective points in `capture_points` / `dropped_capture_points` when present.
+    """
+    if battles_delta <= 0 or attribution_status not in ("exact", "diluted"):
+        return {
+            "actual_rating": None,
+            "tier_key": "hidden",
+            "color": "#64748b",
+            "delta": None,
+            "performance_tag": None,
+            "actual_pr": 0,
+            "actual_classic_pr": 0,
+            "actual_impact_pr": None,
+            "signal_tier": None,
+            "confidence": "hidden",
+            "expected_source": None,
+            "breakdown": {},
+        }
+
+    expected, expected_source = resolve_expected_values_detailed(
+        ship_id, tier=tier, ship_type=ship_type, expected_map=expected_map, ships_meta=ships_meta
+    )
+    used_fallback = expected_source != EXPECTED_SOURCE_EXACT
+    util = _utility_baselines(
+        ship_id, tier=tier, ship_type=ship_type, population_baselines=population_baselines
+    )
+    ctx = match_xp_context or {}
+    lobby_median = ctx.get("lobby_median_raw_xp")
+    valid_xp_count = ctx.get("valid_xp_count")
+    xp_verified = ctx.get("xp_verified")
+    dur = int(duration_sec or 0)
+    short_game = bool(ctx.get("short_game")) or (0 < dur < V2_SHORT_GAME_SEC)
+
+    tier_a = (
+        post_source == "replay"
+        and attribution_status == "exact"
+        and raw_xp is not None
+        and raw_xp > 0
+        and lobby_median is not None
+        and float(lobby_median) >= V2_MIN_LOBBY_MEDIAN_XP
+        and (valid_xp_count is None or int(valid_xp_count) >= V2_MIN_LOBBY_VALID_XP_COUNT)
+        and (xp_verified is not False)
+    )
+
+    # Per-battle values (exact rows have b == 1; diluted API rows average over the delta).
+    b = float(battles_delta)
+    dmg = damage_delta / b
+    frags = frags_delta / b
+    spot = spotting_delta / b
+    pot = potential_delta / b
+    planes = planes_delta / b
+    win_frac = _clamp(wins_delta / b, 0.0, 1.0)
+    has_objectives = capture_points is not None or dropped_capture_points is not None
+
+    tf = _clamp(dur / V2_REFERENCE_DURATION_SEC, 0.5, 1.0) if (tier_a and dur > 0) else 1.0
+    weights = dict(zip(V2_FACTOR_KEYS, _V2_CLASS_WEIGHTS.get(ship_type, _V2_CLASS_WEIGHTS["Cruiser"]), strict=True))
+
+    ratios: dict[str, float] = {}
+    xp_detail: dict[str, Any] = {}
+    if tier_a:
+        raw_xp_v = float(raw_xp or 0)
+        emp = empirical_xp_baselines or {}
+        k_class = float(emp.get("k_class") or _V2_XP_CLASS_K.get(ship_type, 1.0))
+        x_lobby = raw_xp_v / (float(lobby_median or 0) * k_class)
+        n_emp = int(emp.get("cohort_samples") or 0)
+        ship_exp_xp = float(emp.get("ship_expected_raw_xp") or 0.0)
+        alpha = 0.0
+        if n_emp >= V2_EMPIRICAL_MIN_SAMPLES and ship_exp_xp > 0:
+            alpha = min(0.50, n_emp / (n_emp + 60.0))
+            ratios["X"] = min(2.5, (1 - alpha) * x_lobby + alpha * (raw_xp_v / ship_exp_xp))
+        else:
+            ratios["X"] = min(2.5, x_lobby)
+        xp_detail = {"x_lobby": round(x_lobby, 3), "xp_alpha": round(alpha, 3), "k_class": k_class}
+
+    ratios["D"] = _clamp(dmg / max(1.0, expected.average_damage * tf), 0.0, 3.0)
+    ratios["K"] = min(2.6, math.log1p(max(0.0, frags / max(0.15, expected.average_frags))) / math.log(2.0))
+    ratios["S"] = _clamp(spot / max(1.0, util["spotting"] * tf), 0.0, 2.5) if weights["S"] > 0 else 1.0
+    obj_units = (capture_points or 0.0) / 60.0 + (dropped_capture_points or 0.0) / 40.0
+    obj_c = _V2_OBJECTIVE_BASELINES.get(ship_type, 0.45)
+    ratios["O"] = _clamp(obj_units / obj_c, 0.0, 3.0) if weights["O"] > 0 else 1.0
+    if life_time_sec is not None and dur > 0:
+        life_share = _clamp(life_time_sec / dur, 0.0, 1.0)
+    else:
+        life_share = 1.0 if survived else 0.5
+    ratios["T"] = _clamp(
+        0.6 * (pot / max(1.0, util["potential"] * tf)) + 0.4 * (life_share / 0.65), 0.0, 2.5
+    )
+    ratios["A"] = _clamp(planes / max(0.5, util["planes"]), 0.0, 2.5) if weights["A"] > 0 else 1.0
+
+    # Effective weights for this tier.
+    if tier_a:
+        if used_fallback:
+            # Unknown ship expectations: lean on lobby-relative XP, which needs none.
+            rest = sum(weights[k] for k in V2_FACTOR_KEYS if k != "X")
+            scale = (1.0 - V2_FALLBACK_XP_WEIGHT) / rest if rest > 0 else 0.0
+            weights = {k: (V2_FALLBACK_XP_WEIGHT if k == "X" else weights[k] * scale) for k in V2_FACTOR_KEYS}
+    else:
+        active = [k for k in V2_FACTOR_KEYS if k != "X" and (k != "O" or has_objectives)]
+        total = sum(weights[k] for k in active)
+        weights = {k: (weights[k] / total if (k in active and total > 0) else 0.0) for k in V2_FACTOR_KEYS}
+
+    win_adj_c = (win_frac - 0.5) * 0.10  # +/-0.05 for a single win / loss
+    team_dmg_pen = 0.002 * (max(0.0, team_damage / b) / 1000.0)
+    weighted = sum(weights[k] * ratios.get(k, 0.0) for k in V2_FACTOR_KEYS if weights[k] > 0)
+    composite = max(0.0, weighted + win_adj_c - team_dmg_pen)
+    impact_pr = impact_pr_from_composite(composite)
+    score = round(max(0.0, min(10.0, _piecewise_linear(composite, _COMBAT_RATIO_ANCHORS))), 2)
+    classic_pr = int(
+        round(calculate_pr_single_ship(battles_delta, damage_delta, frags_delta, wins_delta, expected))
+    )
+    tier_key, color = classify_rating(score)
+
+    if tier_a:
+        signal_tier = "replay_verified"
+        confidence = "medium" if (short_game or used_fallback) else "high"
+    else:
+        signal_tier = "api_exact" if attribution_status == "exact" else "api_diluted"
+        confidence = (
+            "medium"
+            if attribution_status == "exact" and not used_fallback and ship_type not in ("AirCarrier", "Submarine")
+            else "low"
+        )
+    if is_afk:
+        confidence = "low"
+
+    delta: float | None = None
+    perf_tag: str | None = None
+    if attribution_status == "exact" and predicted_rating is not None and not is_afk:
+        delta = round(score - predicted_rating, 2)
+        if delta >= 1.5:
+            perf_tag = "overperformer"
+        elif delta <= -1.5:
+            perf_tag = "underperformer"
+        else:
+            perf_tag = "as_expected"
+
+    factors = [
+        {
+            "key": k,
+            "name": V2_FACTOR_NAMES[k],
+            "ratio": round(ratios[k], 3),
+            "weight": round(weights[k], 4),
+            "contribution": round(weights[k] * ratios[k], 4),
+        }
+        for k in V2_FACTOR_KEYS
+        if k in ratios and weights[k] > 0
+    ]
+    return {
+        "actual_rating": score,
+        "tier_key": tier_key,
+        "color": color,
+        "delta": delta,
+        "performance_tag": perf_tag,
+        "actual_pr": classic_pr,
+        "actual_classic_pr": classic_pr,
+        "actual_impact_pr": impact_pr,
+        "signal_tier": signal_tier,
+        "confidence": confidence,
+        "expected_source": expected_source,
+        "breakdown": {
+            "model_version": RATING_V2_MODEL_VERSION,
+            "signal_tier": signal_tier,
+            "expected_source": expected_source,
+            "expected_damage": round(expected.average_damage, 1),
+            "expected_frags": round(expected.average_frags, 2),
+            "classic_pr": classic_pr,
+            "impact_pr": impact_pr,
+            "composite_ratio": round(composite, 3),
+            "win_adjustment": round(win_adj_c, 3),
+            "team_damage_penalty": round(team_dmg_pen, 4),
+            "time_factor": round(tf, 3),
+            "raw_xp": raw_xp,
+            "base_xp": base_xp,
+            "base_xp_team_rank": base_xp_team_rank,
+            "base_xp_match_rank": base_xp_match_rank,
+            "lobby_median_raw_xp": lobby_median,
+            "team_median_raw_xp": team_median_raw_xp,
+            "short_game": short_game,
+            "is_afk": is_afk,
+            "expected_fallback": used_fallback,
+            **xp_detail,
+            "factors": factors,
+        },
+    }
+
+
+CAREER_API_WEIGHT = 0.6
+CAREER_PRIOR_BATTLES = 30.0
+CAREER_MIN_REPLAY_BATTLES = 30
+
+
+def compute_career_impact_pr(
+    *,
+    replay_impact_prs: list[tuple[float, float]],
+    api_impact_prs: list[float],
+    ship_norm_pr: float,
+) -> dict[str, Any]:
+    """Blend per-battle Impact PRs into a career value, shrunk toward ship-normalized PR.
+
+    Replay-verified battles carry their own weight (e.g. 0.5 for short games); API-only battles
+    count 0.6 each; the ship-normalized career PR acts as a 30-battle prior.
+    """
+    sum_w_a = sum(max(0.0, w) for _, w in replay_impact_prs)
+    sum_a = sum(ipr * max(0.0, w) for ipr, w in replay_impact_prs)
+    sum_b = sum(api_impact_prs)
+    num = sum_a + CAREER_API_WEIGHT * sum_b + CAREER_PRIOR_BATTLES * ship_norm_pr
+    den = sum_w_a + CAREER_API_WEIGHT * len(api_impact_prs) + CAREER_PRIOR_BATTLES
+    return {
+        "impact_pr": int(round(num / den)),
+        "replay_battles": len(replay_impact_prs),
+        "api_battles": len(api_impact_prs),
+        "provisional": len(replay_impact_prs) < CAREER_MIN_REPLAY_BATTLES,
     }
 
 

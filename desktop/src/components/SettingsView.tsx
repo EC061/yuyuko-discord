@@ -15,6 +15,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { ModeToggle, ThemePicker } from "./ThemeSwitcher";
+import { usePrFocus } from "./SignalQualityBadge";
 import { WowsPathNotice } from "./WowsPathNotice";
 import { UpdateProgressBar } from "./UpdatePopup";
 import { MarkdownNotes } from "./MarkdownNotes";
@@ -65,6 +66,7 @@ export const SettingsView: React.FC<Props> = ({
   onChangeAutoScanReplay,
 }) => {
   const zh = lang === "zh";
+  const [prFocus, setPrFocusMode] = usePrFocus();
   const [bindRealm, setBindRealm] = useState<Realm>("na");
   const [bindNick, setBindNick] = useState("");
   const [addEmail, setAddEmail] = useState("");
@@ -170,6 +172,32 @@ export const SettingsView: React.FC<Props> = ({
               <option value="zh">简体中文</option>
               <option value="en">English</option>
             </select>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[var(--border-color)] text-xs">
+            <div>
+              <div className="font-semibold">{zh ? "默认 PR 口径" : "Default PR Focus"}</div>
+              <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                {zh
+                  ? "两类 PR 与 0–10 评分均会同时显示，此项决定哪一个 PR 排在首位"
+                  : "Both PRs and 0–10 Rating stay visible; chooses which PR sits first"}
+              </div>
+            </div>
+            <div className="segmented" role="group" aria-label={zh ? "默认 PR 口径" : "Default PR Focus"}>
+              <button
+                type="button"
+                aria-pressed={prFocus === "impact"}
+                onClick={() => setPrFocusMode("impact")}
+              >
+                {zh ? "均权 / 贡献 PR" : "Impact / Ship-Norm PR"}
+              </button>
+              <button
+                type="button"
+                aria-pressed={prFocus === "classic"}
+                onClick={() => setPrFocusMode("classic")}
+              >
+                {zh ? "经典 PR (WN)" : "Classic PR (WN)"}
+              </button>
+            </div>
           </div>
         </section>
 

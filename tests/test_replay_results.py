@@ -42,8 +42,12 @@ from wows_bot.services.replay_results import (
     BUNDLED_DIR,
     MAX_CONSTANTS_BYTES,
     MAX_FAILED_CACHE_ENTRIES,
+    NORMALIZATION_VERSION,
+    V2_PLAYER_BACKFILL_FIELDS,
+    ReplayConflictError,
     ReplayConstantsStore,
     ReplayResultsError,
+    merge_results,
     normalize_results,
     parse_build,
 )
@@ -1379,6 +1383,201 @@ async def test_constants_store_rejects_invalid_oversized_redirect_and_caps_faile
     assert f"data/versions/{BUILD}.json" not in cap_store._failed_at
     assert f"data/versions/{BUILD + MAX_FAILED_CACHE_ENTRIES + 19}.json" in cap_store._failed_at
 
+
+# --- Normalization v2: Domination objectives, richer public signals, battle context -------------
+
+
+def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    return next(k for k, v in raw["playersPublicInfo"].items() if v[idx["account_db_id"]] == account_db_id)
+
+
+def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
+    out = normalize_results(_raw(), _constants())
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 2
+    by_id = {p["account_db_id"]: p for p in out["players"]}
+
+    me = by_id[out["uploader_account_db_id"]]
+    # Legacy capture fields stay 0 in Domination; the cp_* fields carry the real numbers.
+    assert me["capture_points"] == 0 and me["dropped_capture_points"] == 0
+    assert me["cp_capture_points"] == 60.0 and me["cp_dropped_points"] == 0.0
+    assert me["raw_xp"] == 1226 and me["xp"] == 1839
+    assert (me["tpds_spotted"], me["first_ships_spotted_by_ship"], me["first_ships_spotted_by_plane"]) == (18, 4, 0)
+    assert me["remained_hp"] == 0 and me["max_health"] == 23650
+    assert me["prebattle_id"] == 1 and me["killer_db_id"] == 1003 and me["team_damage"] == 0
+    assert by_id[1008]["remained_hp"] == 42700 and by_id[1008]["survived"] is True
+    assert by_id[1021]["cp_capture_points"] == 117.0
+    assert by_id[1020]["cp_dropped_points"] == 43.0
+
+    # Per-player cp points add up to the per-team totals (which are deduplicated, not summed).
+    team_obj = out["battle_context"]["team_objectives"]
+    assert team_obj == {"0": {"captured": 120.0, "dropped": 75.0}, "1": {"captured": 240.0, "dropped": 0.0}}
+    for team, obj in team_obj.items():
+        rows = [p for p in out["players"] if str(p["team_id"]) == team]
+        assert sum(p["cp_capture_points"] for p in rows) == obj["captured"]
+        assert sum(p["cp_dropped_points"] for p in rows) == obj["dropped"]
+
+    # Potential includes air-strike / depth-charge aggro on top of artillery + torpedo aggro.
+    assert by_id[1000]["potential"] == int(round(1033100.0 + 45600.0 + 654500.0))
+    assert by_id[1002]["potential"] == int(round(1556100.0 + 1301287.2360000003))
+
+    assert out["battle_context"] == {
+        "scenario_name": "domination_4point",
+        "game_mode": 7,
+        "team_build_type_id": 0,
+        "map_type_id": 20,
+        "pve_operation_id": 0,
+        "event_operation_id": 0,
+        "win_type_id": 13,
+        "team_objectives": team_obj,
+    }
+
+
+def test_raw_xp_is_pre_win_multiplier_scoreboard_xp() -> None:
+    out = normalize_results(_raw(), _constants())
+    for p in out["players"]:
+        assert p["raw_xp"] is not None and p["raw_xp"] > 0
+        if p["team_id"] == out["winner_team_id"]:
+            assert abs(p["xp"] - p["raw_xp"] * 1.5) <= 2, p  # win bonus x1.5
+        else:
+            assert p["xp"] == p["raw_xp"], p  # loss x1.0
+
+
+def test_v2_fields_absent_from_constants_are_none_not_zero() -> None:
+    const = _constants()
+    idx = const["CLIENT_PUBLIC_RESULTS_INDICES"]
+    for k in (
+        "cp_capture_points",
+        "cp_dropped_points",
+        "tpds_spotted",
+        "remained_hp",
+        "first_ships_spotted_by_ship",
+        "killer_db_id",
+        "team_damage",
+        "dropped_capture_points",
+        "agro_air",
+        "agro_dbomb",
+        "team_captured_points",
+        "team_dropped_points",
+    ):
+        idx.pop(k)
+    out = normalize_results(_raw(), const)
+    p = next(p for p in out["players"] if p["account_db_id"] == 1000)
+    assert p["cp_capture_points"] is None and p["cp_dropped_points"] is None
+    assert p["tpds_spotted"] is None and p["remained_hp"] is None
+    assert p["first_ships_spotted_by_ship"] is None and p["killer_db_id"] is None
+    assert p["team_damage"] == 0 and p["dropped_capture_points"] == 0
+    assert p["potential"] == int(round(1033100.0 + 45600.0))
+    assert out["battle_context"]["team_objectives"] == {}
+
+
+def test_scenario_name_is_capped() -> None:
+    raw = _raw()
+    names = _constants()["COMMON_RESULTS"]
+    raw["commonList"][names.index("scenario_name")] = "x" * 1000
+    out = normalize_results(raw, _constants())
+    assert out["battle_context"]["scenario_name"] == "x" * 128
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("raw_exp", 5000, "value_out_of_bounds:raw_exp"),  # forged raw_xp far above scoreboard xp
+        ("remained_hp", 999_999, "value_out_of_bounds"),
+        ("tpds_spotted", 1025, "value_out_of_bounds:tpds_spotted"),
+        ("first_ships_spotted_by_ship", 65, "value_out_of_bounds:first_ships_spotted_by_ship"),
+        ("first_ships_spotted_by_plane", -1, "value_out_of_bounds:first_ships_spotted_by_plane"),
+        ("cp_capture_points", 10_001.0, "value_out_of_bounds:cp_capture_points"),
+        ("cp_dropped_points", -5.0, "negative_value:cp_dropped_points"),
+        ("cp_capture_points", float("nan"), "non_finite_number:cp_capture_points"),
+        ("team_damage", 2_000_001, "value_out_of_bounds:team_damage"),
+        ("team_damage", -1, "value_out_of_bounds:team_damage"),
+    ],
+)
+def test_v2_bounds_reject_forged_values(field: str, value: Any, error: str) -> None:
+    raw = _raw()
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    raw["playersPublicInfo"][_row_key(raw, 1015)][idx[field]] = value
+    with pytest.raises(ReplayResultsError, match=error):
+        normalize_results(raw, _constants())
+
+
+def test_remained_hp_above_max_health_is_rejected() -> None:
+    raw = _raw()
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    row = raw["playersPublicInfo"][_row_key(raw, 1008)]
+    row[idx["remained_hp"]] = row[idx["max_health"]] + 1
+    with pytest.raises(ReplayResultsError, match="value_out_of_bounds:remained_hp"):
+        normalize_results(raw, _constants())
+    # Within rounding slack raw_xp may sit marginally above xp; exactly equal is always fine.
+    ok = _raw()
+    ok_row = ok["playersPublicInfo"][_row_key(ok, 1000)]
+    ok_row[idx["raw_exp"]] = ok_row[idx["exp"]] + 2
+    normalize_results(ok, _constants())
+
+
+def _as_v1(results: dict[str, Any]) -> dict[str, Any]:
+    """What the v1 normalizer stored for the same battle."""
+    v1 = copy.deepcopy(results)
+    v1.pop("normalization_version")
+    v1.pop("battle_context")
+    raw = _raw()
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    for p in v1["players"]:
+        for f in V2_PLAYER_BACKFILL_FIELDS:
+            p.pop(f)
+        row = raw["playersPublicInfo"][_row_key(raw, p["account_db_id"])]
+        p["potential"] = int(round(row[idx["agro_art"]] + row[idx["agro_tpd"]]))
+    return v1
+
+
+def test_merge_backfills_v2_fields_into_v1_store() -> None:
+    v2 = normalize_results(_raw(), _constants())
+    existing = merge_results(None, _as_v1(v2))
+    existing["players"][0]["earned_marker"] = "keep-me"
+
+    raw_b = _raw()
+    raw_b["accountDBID"] = 1021
+    incoming = normalize_results(raw_b, _constants())
+    merged = merge_results(existing, incoming)
+
+    assert merged["normalization_version"] == 2
+    assert merged["battle_context"] == v2["battle_context"]
+    assert merged["uploader_account_db_ids"] == [1015, 1021]
+    assert set(merged["private"]) == {"1015", "1021"}
+    assert merged["uploader_account_db_id"] == 1015  # original uploader kept
+    by_id = {p["account_db_id"]: p for p in merged["players"]}
+    want = {p["account_db_id"]: p for p in v2["players"]}
+    for acc, p in by_id.items():
+        for f in V2_PLAYER_BACKFILL_FIELDS:
+            assert p[f] == want[acc][f]
+        assert p["potential"] == want[acc]["potential"]
+        assert p["damage"] == want[acc]["damage"] and p["raw_xp"] == want[acc]["raw_xp"]
+    assert merged["players"][0]["earned_marker"] == "keep-me"
+    assert existing["players"][0].get("cp_capture_points", "absent") == "absent"  # input not mutated
+
+
+def test_merge_rejects_conflicting_public_facts() -> None:
+    v2 = normalize_results(_raw(), _constants())
+    v1 = merge_results(None, _as_v1(v2))
+
+    forged = copy.deepcopy(v2)
+    forged["uploader_account_db_id"] = 1021
+    forged["players"][3]["damage"] += 1000
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(v1, forged)
+
+    other_winner = copy.deepcopy(v2)
+    other_winner["winner_team_id"] = 0
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(v1, other_winner)
+
+    # Same-version re-upload with tampered potential also raises conflict.
+    stored = merge_results(None, v2)
+    again = copy.deepcopy(v2)
+    again["players"][0]["potential"] = 1
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(stored, again)
 
 
 def test_late_replay_attachment_upgrades_completed_wg_summary_and_is_idempotent(tmp_path: Path) -> None:

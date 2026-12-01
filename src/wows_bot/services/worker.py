@@ -15,6 +15,7 @@ from wows_bot.services.events import EventBus
 from wows_bot.services.poller import PollerService, ShipsStatsLagError
 from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
+from wows_bot.services.stats_builder import enrich_battle_record_rating
 
 DeliverFn = Callable[[str, bytes, str], Awaitable[str | None]]
 LivenessFn = Callable[[], bool]
@@ -113,6 +114,10 @@ class WorkerRunner:
                     await asyncio.to_thread(self.accounts_repo.prune_account_tables)
             except Exception as exc:
                 logger.warning("Reference data sync / prune failed: {}", exc)
+            try:
+                await asyncio.to_thread(self.repo.recompute_rating_baselines_from_scores)
+            except Exception as exc:
+                logger.warning("Rating baseline refresh failed: {}", exc)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=6 * 3600)
             except TimeoutError:
@@ -323,6 +328,46 @@ class WorkerRunner:
 
         ship_ids = [r["ship_id"] for r in group["records"]]
         ships_meta = self.repo.get_ships_map(ship_ids)
+        expected_map = self.repo.get_pr_expected_map()
+        pop_baselines = (
+            self.accounts_repo.get_ship_population_baselines()
+            if self.accounts_repo is not None
+            else None
+        )
+        for rec in group["records"]:
+            replay_score = None
+            if (
+                self.accounts_repo is not None
+                and int(rec.get("battles_delta") or 0) == 1
+                and rec.get("realm")
+                and rec.get("account_id")
+            ):
+                scores = self.accounts_repo.get_player_match_scores(
+                    str(rec["realm"]),
+                    int(rec["account_id"]),
+                    mode=str(rec.get("battle_type") or "pvp"),
+                    limit=30,
+                )
+                detected_at = int(rec.get("detected_at") or group.get("detected_at") or 0)
+                matches = [
+                    s
+                    for s in scores
+                    if s.get("signal_tier") == "replay_verified"
+                    and int(s["ship_id"]) == int(rec["ship_id"])
+                    and detected_at > 0
+                    and abs(int(s["played_at"]) - detected_at) <= 2700
+                ]
+                if len(matches) == 1:
+                    replay_score = matches[0]
+            rec.update(
+                enrich_battle_record_rating(
+                    rec,
+                    expected_map=expected_map,
+                    ships_meta=ships_meta,
+                    population_baselines=pop_baselines,
+                    replay_score=replay_score,
+                )
+            )
 
         # Render BEFORE claiming delivery slots so a Chromium failure NEVER strands a slot in 'sending'
         rendered_by_lang: dict[str, bytes] = {}

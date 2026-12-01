@@ -221,7 +221,10 @@ def test_rating_engine_anchors_missing_expected_premium_xp_invariance_and_dead_z
 
 
 @pytest.mark.asyncio
-async def test_radar_ingest_and_postgame_diff_end_to_end(tmp_path: Path) -> None:
+@pytest.mark.parametrize("account_battle_delta", [1, 2])
+async def test_radar_ingest_and_postgame_diff_end_to_end(
+    tmp_path: Path, account_battle_delta: int
+) -> None:
     assert normalize_match_bucket("pvp") == ("pvp", None)
     assert normalize_match_bucket("ranked") == ("rank_solo", "rank_solo")
     assert normalize_match_bucket("cooperative") == ("pve", "pve")
@@ -311,7 +314,7 @@ async def test_radar_ingest_and_postgame_diff_end_to_end(tmp_path: Path) -> None
                                 "nickname": "HeroPlayer",
                                 "hidden_profile": False,
                                 "last_battle_time": started + 100 if post_phase else started - 3600,
-                                "statistics": {"pvp": {"battles": 2001 if post_phase else 2000, "wins": 1100}},
+                                "statistics": {"pvp": {"battles": 2000 + account_battle_delta if post_phase else 2000, "wins": 1100}},
                             },
                             "2002": {
                                 "account_id": 2002,
@@ -355,6 +358,8 @@ async def test_radar_ingest_and_postgame_diff_end_to_end(tmp_path: Path) -> None
             assert after_s2["status"] == "post_pending"
             hero = next(p for p in after_s2["players"] if p["nickname"] == "HeroPlayer")
             assert hero["predicted_rating"] is not None
+            assert hero["expected_source"] == "wows_numbers_exact"
+            assert hero["account_ship_norm_pr"] == hero["account_pr"]
             assert hero["ship_name_zh"] == "萨摩"
             assert "self" in hero["highlight_tags"]
 
@@ -366,15 +371,24 @@ async def test_radar_ingest_and_postgame_diff_end_to_end(tmp_path: Path) -> None
             final = accounts.get_live_match_for_owner(match["id"], owner.id)
             assert final is not None
             assert final["status"] == "completed"
-            assert final["outcome"] == "win"
-            assert final["coverage"]["exact_count"] == 1
+            exact = account_battle_delta == 1
+            assert final["outcome"] == ("win" if exact else "unknown")
+            assert final["rating_model_version"] == "v2"
+            assert final["coverage"]["exact_count"] == int(exact)
+            assert final["coverage"]["diluted_count"] == int(not exact)
             assert final["coverage"]["hidden_count"] == 1
             hero_final = next(p for p in final["players"] if p["nickname"] == "HeroPlayer")
-            assert hero_final["post_status"] == "exact"
+            assert hero_final["post_status"] == ("exact" if exact else "diluted")
+            assert hero_final["signal_tier"] == ("api_exact" if exact else "api_diluted")
+            assert hero_final["actual_base_xp"] is None
+            assert hero_final["actual_raw_xp"] is None
+            assert hero_final["actual_pr"] == hero_final["actual_classic_pr"] > 0
+            assert hero_final["actual_impact_pr"] > 0
+            assert hero_final["actual_breakdown"]["factors"]
             assert hero_final["actual_damage"] == 200000
             assert hero_final["actual_frags"] == 2
             assert hero_final["actual_rating"] is not None and hero_final["actual_rating"] >= 7.5
-            assert "mvp" in hero_final["highlight_tags"]
+            assert ("mvp" in hero_final["highlight_tags"]) == exact
 
             # Client serializer must NEVER leak pre_ship_snapshot
             serialized = serialize_match_for_client(final)

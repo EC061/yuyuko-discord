@@ -28,6 +28,14 @@
             <span class="player-name">{{ rec.nickname }}</span>
             <span class="realm-pill">{{ t("realms." + group.realm) }}</span>
             <span class="mode-pill">{{ t("battle_types." + group.battle_type) }}</span>
+            {% set sig = rec.signal_tier | default("api_diluted" if rec.battles_delta > 1 else "api_exact") %}
+            {% if sig == "replay_verified" %}
+              <span class="signal-pill signal-pill-replay">🎯 {{ t("cards.signal_replay") }}</span>
+            {% elif sig == "api_diluted" %}
+              <span class="signal-pill signal-pill-diluted">⚠️ {{ t("cards.signal_diluted", count=rec.battles_delta) if rec.battles_delta > 1 else t("cards.signal_diluted_short") }}</span>
+            {% else %}
+              <span class="signal-pill signal-pill-api">📡 {{ t("cards.signal_api_exact") }}</span>
+            {% endif %}
           </div>
           <div class="meta-line">{{ battle_time_str }} · Match #{{ group.id }}</div>
         </div>
@@ -54,12 +62,31 @@
         </div>
       </div>
 
-      <div class="pr-hero" style="--pr-color: {{ rec.pr_color }};">
+      {% set rec_impact_pr = rec.impact_pr_int | default(rec.impact_pr | default(None)) %}
+      {% set rec_classic_pr = rec.classic_pr_int | default(rec.classic_pr | default(rec.pr_int)) %}
+      {% set hero_pr = rec_impact_pr if rec_impact_pr else rec_classic_pr %}
+      {% set hero_pr_col = rec.impact_pr_color | default(hero_pr | pr_color) if rec_impact_pr else rec.pr_color %}
+      {% set hero_tier_key = rec.impact_pr_tier_key | default(rec.pr_tier_key) %}
+      {% set rec_rating = rec.impact_rating if rec.impact_rating is defined and rec.impact_rating is not none else (hero_pr | rating_from_pr) %}
+      {% set rec_rating_col = rec.impact_rating_color | default(rec_rating | rating_color) %}
+      <div class="pr-hero" style="--pr-color: {{ hero_pr_col }};">
         <div class="pr-hero-left">
-          <div class="pr-score-big">{{ rec.pr_int }}</div>
+          <div class="rating-pill" style="--rating-color: {{ rec_rating_col }};">
+            <span class="rating-pill-val">{{ "%.1f" | format(rec_rating) }}</span>
+            <span class="rating-pill-lbl">{{ t("cards.impact_rating") }}</span>
+          </div>
+          <div class="pr-score-big">{{ hero_pr | intcomma }}</div>
           <div class="pr-meta">
-            <span class="pr-tier-badge">{{ t("pr_ratings." + rec.pr_tier_key) }}</span>
-            <span class="pr-next-hint">{{ t("cards.pr") }}</span>
+            <span class="pr-tier-badge">
+              {{ t("cards.impact_pr") if rec_impact_pr else t("cards.classic_pr") }} · {{ t("pr_ratings." + hero_tier_key) }}
+            </span>
+            <span class="pr-next-hint">
+              {% if rec_impact_pr %}
+                {{ t("cards.classic_pr") }}: <strong>{{ rec_classic_pr | intcomma }}</strong>
+              {% else %}
+                {{ t("cards.classic_pr") }}
+              {% endif %}
+            </span>
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:14px;">
@@ -77,7 +104,7 @@
         </div>
       </div>
 
-      <div class="kpi-grid kpi-grid-5">
+      <div class="kpi-grid kpi-grid-6">
         <div class="kpi-card">
           <div class="kpi-label">{{ t("cards.damage") }}</div>
           <div class="kpi-value">{{ rec.damage_delta | intcomma }}</div>
@@ -87,12 +114,21 @@
           <div class="kpi-value">{{ rec.frags_delta }}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">{{ t("cards.xp") }}</div>
-          <div class="kpi-value">{{ rec.xp_delta | intcomma }}</div>
+          {% if rec.base_xp is defined and rec.base_xp %}
+            <div class="kpi-label">{{ t("cards.base_xp") }}</div>
+            <div class="kpi-value">{{ rec.base_xp | intcomma }}</div>
+          {% else %}
+            <div class="kpi-label">{{ t("cards.xp_with_prem") }}</div>
+            <div class="kpi-value">{{ rec.xp_delta | intcomma }}</div>
+          {% endif %}
         </div>
         <div class="kpi-card">
           <div class="kpi-label">{{ t("cards.spotting") }}</div>
           <div class="kpi-value">{{ rec.spotting_delta | intcomma }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">{{ t("cards.potential") }}</div>
+          <div class="kpi-value">{{ rec.potential_delta | default(0) | intcomma }}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">{{ t("cards.hit_ratio") }}</div>
@@ -103,7 +139,7 @@
 
       <div class="footer">
         <span class="footer-brand">{{ t("cards.brand_name") }} · {{ t("cards.footer_generated") }}</span>
-        <span>Match #{{ group.id }} · {{ group.realm | upper }}</span>
+        <span>{{ t("cards.baseline_exact") }} · Match #{{ group.id }} · {{ group.realm | upper }}</span>
       </div>
     </div>
   </div>

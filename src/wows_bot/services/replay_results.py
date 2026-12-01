@@ -78,6 +78,40 @@ MAX_RIBBONS_TOTAL = 20_000
 MAX_BATTLE_DURATION_SEC = 7_200
 MAX_PRIVATE_CREDITS = 50_000_000
 MAX_PRIVATE_XP = 500_000
+MAX_TPDS_SPOTTED = 1_024
+MAX_SCENARIO_NAME_LEN = 128
+MAX_CONTEXT_ID = (1 << 31) - 1
+# Scoreboard XP is rounded from raw XP x win/rank multipliers (>= 1.0); allow rounding slack only.
+RAW_XP_TOLERANCE = 2
+
+# Bumped whenever normalize_results() starts extracting new fields or changes a derived value.
+# v1: original public rows. v2: cp_* objective points, richer spotting/HP/killer fields,
+#     potential includes air/depth-charge aggro, battle_context.
+NORMALIZATION_VERSION = 2
+
+# Public per-player fields first extracted in v2; merge_results() backfills them into v1 rows.
+V2_PLAYER_BACKFILL_FIELDS = (
+    "dropped_capture_points",
+    "cp_capture_points",
+    "cp_dropped_points",
+    "first_ships_spotted_by_ship",
+    "first_ships_spotted_by_plane",
+    "tpds_spotted",
+    "remained_hp",
+    "prebattle_id",
+    "killer_db_id",
+    "team_damage",
+)
+# Derived fields whose v2 definition supersedes v1 (same raw inputs, more of them summed).
+V2_PLAYER_RECOMPUTED_FIELDS = ("potential",)
+_COMMON_CONTEXT_INT_FIELDS = (
+    "game_mode",
+    "team_build_type_id",
+    "map_type_id",
+    "pve_operation_id",
+    "event_operation_id",
+    "win_type_id",
+)
 
 # Sub-variants rolled up into an aggregate field (e.g. damage_bomb = _avia + _alt + _airsupport).
 _VARIANT_SUFFIXES = ("_avia", "_alt", "_airsupport")
@@ -357,6 +391,19 @@ def _bounded_sum(
     return out
 
 
+def _bounded_float(v: Any, *, field: str, max_val: float) -> float:
+    f = _finite_num(v, field=field)
+    if f > max_val:
+        raise ReplayResultsError(f"value_out_of_bounds:{field}")
+    return f
+
+
+def _opt_context_int(common: dict[str, Any], name: str) -> int | None:
+    if name not in common or common[name] is None:
+        return None
+    return _bounded_int(common[name], field=name, min_val=-1, max_val=MAX_CONTEXT_ID)
+
+
 def _counted_damage_keys(indices: dict[str, int]) -> list[str]:
     keys: list[str] = []
     for k in indices:
@@ -419,6 +466,7 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
     plane_keys = [k for k in indices if k.startswith("planes_killed_") and not k.startswith("planes_killed_by_")]
 
     players: list[dict[str, Any]] = []
+    team_objectives: dict[str, dict[str, float | None]] = {}
     mismatched = 0
     for row in ppi.values():
         if not isinstance(row, list) or len(row) <= max_index:
@@ -461,6 +509,36 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         if ribbon_total > MAX_RIBBONS_TOTAL:
             raise ReplayResultsError("value_out_of_bounds:ribbons")
 
+        def opt_int(field: str, max_val: int, row: list[Any] = row) -> int | None:
+            """`None` when this build publishes no such field, else the bounded value (0 if null)."""
+            if field not in indices:
+                return None
+            return _bounded_int(row[indices[field]], field=field, max_val=max_val)
+
+        def opt_float(field: str, max_val: float, row: list[Any] = row) -> float | None:
+            if field not in indices:
+                return None
+            return _bounded_float(row[indices[field]], field=field, max_val=max_val)
+
+        xp = _bounded_int(g("exp"), field="exp", max_val=MAX_PLAYER_XP)
+        raw_xp = opt_int("raw_exp", MAX_PLAYER_XP)
+        if raw_xp is not None and raw_xp > xp + RAW_XP_TOLERANCE:
+            raise ReplayResultsError("value_out_of_bounds:raw_exp")
+        max_health = opt_int("max_health", MAX_PLAYER_HEALTH)
+        remained_hp = opt_int("remained_hp", MAX_PLAYER_HEALTH)
+        if remained_hp is not None and max_health is not None and remained_hp > max_health:
+            raise ReplayResultsError("value_out_of_bounds:remained_hp")
+        team_id = _bounded_int(g("team_id"), field="team_id", max_val=MAX_TEAM_ID)
+        for field, bucket in (("team_captured_points", "captured"), ("team_dropped_points", "dropped")):
+            team_val = opt_float(field, float(MAX_CAPTURE_POINTS))
+            if team_val is None:
+                continue
+            obj = team_objectives.setdefault(str(team_id), {"captured": None, "dropped": None})
+            # Every teammate's row repeats the team total: dedupe, never sum across players.
+            prev = obj[bucket]
+            obj[bucket] = team_val if prev is None else max(prev, team_val)
+        potential_keys = ["agro_art", "agro_tpd", *(k for k in ("agro_air", "agro_dbomb") if k in indices)]
+
         players.append(
             {
                 "account_db_id": _bounded_int(
@@ -472,17 +550,15 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 "name": name,
                 "clan_tag": str(clan_tag_val or ""),
                 "ship_id": _bounded_int(g("vehicle_type_id"), field="vehicle_type_id", max_val=MAX_SQLITE_INT),
-                "team_id": _bounded_int(g("team_id"), field="team_id", max_val=MAX_TEAM_ID),
+                "team_id": team_id,
                 "is_hidden": bool(g("is_hidden")) if "is_hidden" in indices else False,
                 "damage": total,
                 "frags": _bounded_int(g("ships_killed"), field="ships_killed", max_val=MAX_PLAYER_FRAGS),
-                "xp": _bounded_int(g("exp"), field="exp", max_val=MAX_PLAYER_XP),
-                "raw_xp": _bounded_int(g("raw_exp"), field="raw_exp", max_val=MAX_PLAYER_XP)
-                if "raw_exp" in indices
-                else None,
+                "xp": xp,
+                "raw_xp": raw_xp,
                 "spotting": _bounded_int(g("scouting_damage"), field="scouting_damage", max_val=MAX_PLAYER_DAMAGE),
                 "potential": _bounded_sum(
-                    [g("agro_art"), g("agro_tpd")], field="potential", max_val=MAX_PLAYER_POTENTIAL
+                    [g(k) for k in potential_keys], field="potential", max_val=MAX_PLAYER_POTENTIAL
                 ),
                 "planes": _bounded_sum([g(k) for k in plane_keys], field="planes", max_val=MAX_PLAYER_PLANES),
                 "survived": bool(g("is_alive")),
@@ -492,14 +568,27 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 "damage_received": _bounded_sum(
                     [g(k) for k in recv_keys], field="damage_received", max_val=MAX_PLAYER_DAMAGE
                 ),
-                "max_health": _bounded_int(g("max_health"), field="max_health", max_val=MAX_PLAYER_HEALTH)
-                if "max_health" in indices
-                else None,
+                "max_health": max_health,
+                "remained_hp": remained_hp,
                 "capture_points": _bounded_int(
                     g("capture_points"), field="capture_points", max_val=MAX_CAPTURE_POINTS
                 )
                 if "capture_points" in indices
                 else 0,
+                "dropped_capture_points": opt_int("dropped_capture_points", MAX_CAPTURE_POINTS) or 0,
+                # Domination base capture / defense points (the legacy fields above stay 0 there).
+                "cp_capture_points": opt_float("cp_capture_points", float(MAX_CAPTURE_POINTS)),
+                "cp_dropped_points": opt_float("cp_dropped_points", float(MAX_CAPTURE_POINTS)),
+                "first_ships_spotted_by_ship": opt_int("first_ships_spotted_by_ship", MAX_PLAYERS),
+                "first_ships_spotted_by_plane": opt_int("first_ships_spotted_by_plane", MAX_PLAYERS),
+                "tpds_spotted": opt_int("tpds_spotted", MAX_TPDS_SPOTTED),
+                "prebattle_id": opt_int("prebattle_id", MAX_SQLITE_INT),
+                "killer_db_id": _bounded_int(
+                    g("killer_db_id"), field="killer_db_id", min_val=MIN_ACCOUNT_DB_ID, max_val=MAX_SQLITE_INT
+                )
+                if "killer_db_id" in indices
+                else None,
+                "team_damage": opt_int("team_damage", MAX_PLAYER_DAMAGE) or 0,
                 "damage_breakdown": breakdown,
                 "shots_main": pair("shots_", mb),
                 "hits_main": pair("hits_", mb),
@@ -520,6 +609,16 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
     if uploader <= 0 or not any(p["account_db_id"] == uploader for p in players):
         raise ReplayResultsError("uploader_not_in_roster")
 
+    priv_flags = _private_status_flags(raw, constants)
+    if priv_flags["is_afk"] or priv_flags["is_leaver"]:
+        for p in players:
+            if p["account_db_id"] == uploader:
+                if priv_flags["is_afk"]:
+                    p["is_afk"] = True
+                if priv_flags["is_leaver"]:
+                    p["is_leaver"] = True
+                break
+
     raw_arena_id = raw.get("arenaUniqueID")
     if raw_arena_id is None:
         raw_arena_id = common.get("arena_id")
@@ -538,7 +637,18 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
     if isinstance(start_dt_raw, int) and not isinstance(start_dt_raw, bool) and 0 < start_dt_raw <= MAX_SQLITE_INT:
         start_dt = start_dt_raw
 
+    scenario_raw = common.get("scenario_name")
+    battle_context: dict[str, Any] = {
+        "scenario_name": scenario_raw[:MAX_SCENARIO_NAME_LEN] if isinstance(scenario_raw, str) else None,
+        **{name: _opt_context_int(common, name) for name in _COMMON_CONTEXT_INT_FIELDS},
+        "team_objectives": team_objectives,
+    }
+    xp_verified = _verify_xp_multiplier(
+        players, winner_team_id=winner_team_id, game_mode=battle_context.get("game_mode")
+    )
+
     return {
+        "normalization_version": NORMALIZATION_VERSION,
         "arena_unique_id": arena_unique_id,
         "start_dt": start_dt,
         "duration_sec": duration_sec,
@@ -547,7 +657,48 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         "players": players,
         "private": {str(uploader): _private_earnings(raw, constants)},
         "damage_mismatches": mismatched,
+        "battle_context": battle_context,
+        "xp_verified": xp_verified,
     }
+
+
+def _private_status_flags(raw: dict[str, Any], constants: dict[str, Any]) -> dict[str, bool]:
+    out = {"is_afk": False, "is_leaver": False}
+    pdl = raw.get("privateDataList")
+    pidx = constants.get("PLAYER_PRIVATE_RESULTS_INDICES") or {}
+    if not isinstance(pdl, list):
+        return out
+    for key in ("is_afk", "is_leaver"):
+        idx = pidx.get(key)
+        if isinstance(idx, int) and 0 <= idx < len(pdl) and bool(pdl[idx]):
+            out[key] = True
+    return out
+
+
+def _verify_xp_multiplier(
+    players: list[dict[str, Any]],
+    *,
+    winner_team_id: int | None,
+    game_mode: int | None,
+) -> bool:
+    """Verify scoreboard exp vs raw_exp follows WoWS 1.0x loss / 1.5x win multiplier in Random/PvP."""
+    with_raw = [p for p in players if p.get("raw_xp") is not None and int(p.get("raw_xp") or 0) > 0]
+    if len(with_raw) < 4:
+        return False
+    if winner_team_id is None or winner_team_id < 0 or game_mode not in (None, 7):
+        return True
+    mismatches = 0
+    for p in with_raw:
+        xp = int(p.get("xp") or 0)
+        raw_xp = int(p.get("raw_xp") or 0)
+        if xp == 0 and (p.get("is_afk") or p.get("is_leaver")):
+            continue
+        is_winner = int(p.get("team_id") or -1) == int(winner_team_id)
+        expected_xp = raw_xp * 1.5 if is_winner else float(raw_xp)
+        slack = max(3.0, expected_xp * 0.03)
+        if abs(xp - expected_xp) > slack:
+            mismatches += 1
+    return mismatches <= max(1, int(len(with_raw) * 0.15))
 
 
 def canonical_public_fingerprint(normalized: dict[str, Any]) -> str:
@@ -602,7 +753,10 @@ def merge_results(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> 
         out = dict(incoming)
         out["uploader_account_db_ids"] = [inc_id]
         return out
-    if canonical_public_fingerprint(existing) != canonical_public_fingerprint(incoming):
+    if _version(existing) == _version(incoming):
+        if canonical_public_fingerprint(existing) != canonical_public_fingerprint(incoming):
+            raise ReplayConflictError("replay_public_results_conflict")
+    elif not _same_battle(existing, incoming):
         raise ReplayConflictError("replay_public_results_conflict")
     merged = dict(existing)
     merged_private: dict[str, dict[str, Any]] = {
@@ -630,4 +784,60 @@ def merge_results(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> 
         ids = set()
     ids.add(inc_id)
     merged["uploader_account_db_ids"] = sorted(ids)
+    if _version(incoming) > _version(existing) and _same_battle(existing, incoming):
+        _backfill_newer_normalization(merged, existing, incoming)
     return merged
+
+
+def _version(results: dict[str, Any]) -> int:
+    v = results.get("normalization_version")
+    return v if isinstance(v, int) and not isinstance(v, bool) else 1
+
+
+def _same_battle(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    """Immutable facts (roster, winner, duration, per-player damage) agree between both uploads."""
+    if existing.get("winner_team_id") != incoming.get("winner_team_id"):
+        return False
+    if existing.get("duration_sec") != incoming.get("duration_sec"):
+        return False
+    old_rows = existing.get("players") or []
+    new_rows = incoming.get("players") or []
+    if len(old_rows) != len(new_rows):
+        return False
+    try:
+        old = {int(p["account_db_id"]): p for p in old_rows}
+        new = {int(p["account_db_id"]): p for p in new_rows}
+    except (KeyError, TypeError, ValueError):
+        return False
+    if old.keys() != new.keys() or len(old) != len(old_rows):
+        return False
+    return all(
+        old[k].get("damage") == new[k].get("damage")
+        and old[k].get("frags") == new[k].get("frags")
+        and old[k].get("xp") == new[k].get("xp")
+        and old[k].get("ship_id") == new[k].get("ship_id")
+        and old[k].get("team_id") == new[k].get("team_id")
+        for k in old
+    )
+
+
+def _backfill_newer_normalization(
+    merged: dict[str, Any], existing: dict[str, Any], incoming: dict[str, Any]
+) -> None:
+    """Fill public fields an older normalizer never extracted; keep every field it did extract."""
+    new_by_id = {int(p["account_db_id"]): p for p in incoming.get("players") or []}
+    players: list[dict[str, Any]] = []
+    for row in existing.get("players") or []:
+        src = new_by_id.get(int(row["account_db_id"])) or {}
+        out = dict(row)
+        for field in V2_PLAYER_BACKFILL_FIELDS:
+            if out.get(field) is None and field in src:
+                out[field] = src[field]
+        for field in V2_PLAYER_RECOMPUTED_FIELDS:
+            if field in src:
+                out[field] = src[field]
+        players.append(out)
+    merged["players"] = players
+    if not merged.get("battle_context") and incoming.get("battle_context"):
+        merged["battle_context"] = incoming["battle_context"]
+    merged["normalization_version"] = _version(incoming)

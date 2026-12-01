@@ -123,6 +123,51 @@ export interface ParsedArenaInfo {
   source_file: string;
 }
 
+export type ExpectedBaselineSource = "wows_numbers_exact" | "tier_class_median" | "prior_fallback";
+
+export type SignalTier =
+  | "replay_verified"
+  | "api_exact"
+  | "api_diluted"
+  | "estimated_fallback"
+  | "pending"
+  | "hidden";
+
+export type PrFocusMode = "impact" | "classic";
+
+export interface ScoreFactorItem {
+  key: string; // "base_xp" | "damage" | "frags" | "spotting" | "objectives" | "tanking_survival" | "planes" | "win_adj" (or "X"|"D"|"K"|"S"|"O"|"T"|"A")
+  name?: string;
+  weight: number;
+  ratio: number | null;
+  score_contribution?: number;
+  contribution?: number;
+  raw?: Record<string, number | string | boolean | null>;
+}
+
+export interface ActualBreakdownV2 {
+  model_version?: string;
+  signal_tier?: SignalTier | string | null;
+  expected_source?: ExpectedBaselineSource | string | null;
+  expected_damage?: number;
+  expected_frags?: number;
+  classic_pr?: number;
+  impact_pr?: number | null;
+  composite_ratio?: number;
+  win_adjustment?: number;
+  raw_xp?: number | null;
+  base_xp?: number | null;
+  base_xp_team_rank?: number | null;
+  base_xp_match_rank?: number | null;
+  lobby_median_raw_xp?: number | null;
+  team_median_raw_xp?: number | null;
+  short_game?: boolean;
+  is_afk?: boolean;
+  expected_fallback?: boolean;
+  factors?: ScoreFactorItem[];
+  [key: string]: unknown;
+}
+
 export interface RadarPlayer {
   team: "friendly" | "enemy";
   relation: number;
@@ -144,6 +189,7 @@ export interface RadarPlayer {
   account_battles: number | null;
   account_wr: number | null;
   account_pr: number | null;
+  account_ship_norm_pr?: number | null;
   weighted_wr: number | null;
   stats_status?: "ok" | "unavailable" | "retrying" | null;
   stats_retry_at?: number | null;
@@ -151,6 +197,7 @@ export interface RadarPlayer {
   ship_wr: number | null;
   ship_avg_damage: number | null;
   ship_pr: number | null;
+  expected_source?: ExpectedBaselineSource | null;
   predicted_rating: number | null;
   predicted_tier: string;
   predicted_color: string;
@@ -161,18 +208,25 @@ export interface RadarPlayer {
   actual_damage: number | null;
   actual_frags: number | null;
   actual_xp: number | null;
+  actual_base_xp?: number | null;
+  actual_raw_xp?: number | null;
   actual_spotting: number | null;
   actual_potential: number | null;
   actual_planes: number | null;
   actual_survived: boolean | null;
   actual_win: boolean | null;
   actual_pr: number | null;
+  actual_classic_pr?: number | null;
+  actual_impact_pr?: number | null;
   actual_rating: number | null;
   actual_tier: string | null;
+  actual_tier_key?: string | null;
+  actual_confidence?: string | null;
   actual_color: string | null;
   rating_delta: number | null;
   performance_tag: "overperformer" | "underperformer" | "as_expected" | null;
   highlight_tags: string[];
+  signal_tier?: SignalTier | null;
   /** Present when the post-game numbers came from a `.wowsreplay` (exact, single battle). */
   post_source?: "replay" | "wg_api";
   actual_damage_received?: number | null;
@@ -185,8 +239,10 @@ export interface RadarPlayer {
   actual_shots_torpedo?: number | null;
   actual_hits_torpedo?: number | null;
   actual_capture_points?: number | null;
+  actual_dropped_capture_points?: number | null;
   /** Ribbon counts keyed by lower-case ribbon name (citadel, burn, flood, base_capture, ...). */
   actual_ribbons?: Record<string, number> | null;
+  actual_breakdown?: ActualBreakdownV2 | null;
   /** Only for squadmates who uploaded their own replay. */
   earned_xp?: number | null;
   earned_credits?: number | null;

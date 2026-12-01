@@ -120,3 +120,73 @@ export function formatSurvivalCell(p: RadarPlayer, zh: boolean, verbose = false)
   if (p.actual_survived) return verbose ? (zh ? "✓ 存活" : "✓ Survived") : "✓";
   return formatDuration(p.actual_life_time_sec);
 }
+
+/** Resolve Premium-invariant Base XP when replay-backed or explicitly provided by Rating v2. */
+export function resolveBaseXp(p: RadarPlayer): number | null {
+  if (typeof p.actual_base_xp === "number" && Number.isFinite(p.actual_base_xp)) {
+    return Math.round(p.actual_base_xp);
+  }
+  const bdBxp = p.actual_breakdown?.base_xp;
+  if (typeof bdBxp === "number" && Number.isFinite(bdBxp)) {
+    return Math.round(bdBxp);
+  }
+  if (isReplaySourced(p) && typeof p.actual_xp === "number" && Number.isFinite(p.actual_xp)) {
+    return Math.round(p.actual_xp);
+  }
+  return null;
+}
+
+/**
+ * Compute 1-based tie-aware team Base XP ranks (`team:nickname` -> rank) for replay rows,
+ * preferring server-supplied `actual_breakdown.base_xp_team_rank` when available.
+ */
+export function computeTeamBaseXpRanks(rows: readonly RadarPlayer[]): Map<string, number> {
+  const result = new Map<string, number>();
+  const scored: Array<{ key: string; bxp: number; explicitRank: number | null }> = [];
+  for (const p of rows) {
+    const key = `${p.team}:${p.nickname}`;
+    const explicit = p.actual_breakdown?.base_xp_team_rank;
+    const bxp = resolveBaseXp(p);
+    if (typeof explicit === "number" && explicit > 0) {
+      result.set(key, explicit);
+    } else if (bxp !== null && bxp > 0) {
+      scored.push({ key, bxp, explicitRank: null });
+    }
+  }
+  if (scored.length > 0 && result.size === 0) {
+    const sortedVals = [...scored.map((s) => s.bxp)].sort((a, b) => b - a);
+    const firstPos = new Map<number, number>();
+    sortedVals.forEach((v, idx) => {
+      if (!firstPos.has(v)) firstPos.set(v, idx + 1);
+    });
+    for (const s of scored) {
+      const r = firstPos.get(s.bxp);
+      if (r !== undefined) result.set(s.key, r);
+    }
+  }
+  return result;
+}
+
+export interface RowPrPair {
+  impactPr: number | null;
+  classicPr: number | null;
+  divergence: number | null;
+  hasFlashDivergence: boolean;
+}
+
+/** Extract Impact PR and Classic PR (with v1 `actual_pr` fallback) plus divergence flags. */
+export function resolveRowPrPair(p: RadarPlayer): RowPrPair {
+  const rawImpact = p.actual_impact_pr ?? p.actual_breakdown?.impact_pr ?? null;
+  const rawClassic = p.actual_classic_pr ?? p.actual_breakdown?.classic_pr ?? p.actual_pr ?? null;
+  const impactPr =
+    typeof rawImpact === "number" && Number.isFinite(rawImpact) && rawImpact >= 0 ? Math.round(rawImpact) : null;
+  const classicPr =
+    typeof rawClassic === "number" && Number.isFinite(rawClassic) && rawClassic >= 0 ? Math.round(rawClassic) : null;
+  const divergence = impactPr !== null && classicPr !== null ? impactPr - classicPr : null;
+  return {
+    impactPr,
+    classicPr,
+    divergence,
+    hasFlashDivergence: divergence !== null && Math.abs(divergence) >= 350,
+  };
+}
