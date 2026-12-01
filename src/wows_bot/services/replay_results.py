@@ -17,6 +17,7 @@ published yet), the upload is rejected and the WG API post-game diff stays in ch
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import math
@@ -87,7 +88,9 @@ RAW_XP_TOLERANCE = 2
 # Bumped whenever normalize_results() starts extracting new fields or changes a derived value.
 # v1: original public rows. v2: cp_* objective points, richer spotting/HP/killer fields,
 #     potential includes air/depth-charge aggro, battle_context.
-NORMALIZATION_VERSION = 2
+# v3: ASW airstrike damage_adbomb / damage_dbomb_airsupport deduplicated and categorized under
+#     depth_charge; received_damage_adbomb / received_damage_dbomb_airsupport deduplicated via alias.
+NORMALIZATION_VERSION = 3
 
 # Public per-player fields first extracted in v2; merge_results() backfills them into v1 rows.
 V2_PLAYER_BACKFILL_FIELDS = (
@@ -102,8 +105,9 @@ V2_PLAYER_BACKFILL_FIELDS = (
     "killer_db_id",
     "team_damage",
 )
-# Derived fields whose v2 definition supersedes v1 (same raw inputs, more of them summed).
+# Derived fields whose newer definition supersedes older versions (same raw inputs, corrected rollup).
 V2_PLAYER_RECOMPUTED_FIELDS = ("potential",)
+V3_PLAYER_RECOMPUTED_FIELDS = ("damage_breakdown", "damage_received")
 _COMMON_CONTEXT_INT_FIELDS = (
     "game_mode",
     "team_build_type_id",
@@ -115,6 +119,14 @@ _COMMON_CONTEXT_INT_FIELDS = (
 
 # Sub-variants rolled up into an aggregate field (e.g. damage_bomb = _avia + _alt + _airsupport).
 _VARIANT_SUFFIXES = ("_avia", "_alt", "_airsupport")
+# Sub-variants whose aggregate field name does not match stripping `_airsupport`/`_avia`/`_alt`.
+# In WoWS, ASW airstrike depth-charge damage is reported identically in BOTH `damage_adbomb` and
+# `damage_dbomb_airsupport` (and likewise for `received_damage_*`), while `received_damage_dbomb`
+# tracks ship-dropped depth charges (`damage_dbomb_direct`/`_splash`), not airstrikes.
+_AGGREGATE_VARIANT_ALIASES: dict[str, str] = {
+    "damage_dbomb_airsupport": "damage_adbomb",
+    "received_damage_dbomb_airsupport": "received_damage_adbomb",
+}
 # Damage to planes / shields is not ship damage and is not part of `damage`.
 _NON_SHIP_DAMAGE_PREFIXES = (
     "damage_fighters",
@@ -135,10 +147,10 @@ DAMAGE_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fire", ("damage_fire",)),
     ("flood", ("damage_flood",)),
     ("ram", ("damage_ram",)),
-    ("depth_charge", ("damage_dbomb_direct", "damage_dbomb_splash")),
+    ("depth_charge", ("damage_dbomb_direct", "damage_dbomb_splash", "damage_dbomb_airsupport", "damage_adbomb")),
     (
         "aircraft",
-        ("damage_bomb", "damage_tbomb", "damage_rocket", "damage_skip", "damage_dbomb_airsupport", "damage_adbomb"),
+        ("damage_bomb", "damage_tbomb", "damage_rocket", "damage_skip"),
     ),
 )
 
@@ -404,13 +416,21 @@ def _opt_context_int(common: dict[str, Any], name: str) -> int | None:
     return _bounded_int(common[name], field=name, min_val=-1, max_val=MAX_CONTEXT_ID)
 
 
+def _is_rolled_up_variant(key: str, indices: dict[str, int]) -> bool:
+    """Return True if `key` is a sub-variant already included in an aggregate field present in `indices`."""
+    alias_parent = _AGGREGATE_VARIANT_ALIASES.get(key)
+    if alias_parent is not None:
+        return alias_parent in indices
+    variant = next((s for s in _VARIANT_SUFFIXES if key.endswith(s)), None)
+    return bool(variant and key[: -len(variant)] in indices)
+
+
 def _counted_damage_keys(indices: dict[str, int]) -> list[str]:
     keys: list[str] = []
     for k in indices:
         if not k.startswith("damage_") or k.startswith(_NON_SHIP_DAMAGE_PREFIXES):
             continue
-        variant = next((s for s in _VARIANT_SUFFIXES if k.endswith(s)), None)
-        if variant and k[: -len(variant)] in indices:
+        if _is_rolled_up_variant(k, indices):
             continue  # already included in the aggregate field
         keys.append(k)
     return keys
@@ -428,8 +448,7 @@ def _received_damage_keys(indices: dict[str, int]) -> list[str]:
     for k in indices:
         if not k.startswith("received_damage_") or "from_buildings" in k or k == "received_damage_shield":
             continue
-        variant = next((s for s in _VARIANT_SUFFIXES if k.endswith(s)), None)
-        if variant and k[: -len(variant)] in indices:
+        if _is_rolled_up_variant(k, indices):
             continue
         keys.append(k)
     return keys
@@ -824,7 +843,9 @@ def _same_battle(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
 def _backfill_newer_normalization(
     merged: dict[str, Any], existing: dict[str, Any], incoming: dict[str, Any]
 ) -> None:
-    """Fill public fields an older normalizer never extracted; keep every field it did extract."""
+    """Fill public fields an older normalizer never extracted and refresh recomputed derived fields."""
+    old_ver = _version(existing)
+    new_ver = _version(incoming)
     new_by_id = {int(p["account_db_id"]): p for p in incoming.get("players") or []}
     players: list[dict[str, Any]] = []
     for row in existing.get("players") or []:
@@ -836,8 +857,14 @@ def _backfill_newer_normalization(
         for field in V2_PLAYER_RECOMPUTED_FIELDS:
             if field in src:
                 out[field] = src[field]
+        if old_ver < 3 <= new_ver:
+            for field in V3_PLAYER_RECOMPUTED_FIELDS:
+                if field in src:
+                    out[field] = copy.deepcopy(src[field]) if isinstance(src[field], dict) else src[field]
         players.append(out)
     merged["players"] = players
+    if old_ver < 3 <= new_ver and "damage_mismatches" in incoming:
+        merged["damage_mismatches"] = incoming["damage_mismatches"]
     if not merged.get("battle_context") and incoming.get("battle_context"):
         merged["battle_context"] = incoming["battle_context"]
-    merged["normalization_version"] = _version(incoming)
+    merged["normalization_version"] = new_ver

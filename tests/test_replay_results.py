@@ -97,6 +97,71 @@ def test_normalize_resolves_every_player_and_passes_damage_check() -> None:
     assert sum(cv["damage_breakdown"].values()) == cv["damage"]
 
 
+def test_asw_airstrike_adbomb_and_dbomb_airsupport_not_double_counted() -> None:
+    """WoWS reports ASW airstrike damage identically in both `damage_adbomb` and `damage_dbomb_airsupport`
+    (and likewise for `received_damage_*`), while `received_damage_dbomb` is ship-dropped depth charges.
+    """
+    raw = _raw()
+    consts = _constants()
+    idx = consts["CLIENT_PUBLIC_RESULTS_INDICES"]
+    baseline = normalize_results(_raw(), consts)
+    base_by_id = {p["account_db_id"]: p for p in baseline["players"]}
+
+    # Mutate 8 players (>= 33% > MAX_MISMATCH_RATIO) to deal ASW airstrike damage in both alias fields,
+    # also add ship-dropped depth-charge splash damage on player 0 to test combining both sources,
+    # and mutate one submarine-like target to take both ASW airstrike + ship-dropped depth charge damage.
+    rows = list(raw["playersPublicInfo"].values())
+    mutated_ids: list[int] = []
+    for i in range(8):
+        row = rows[i]
+        mutated_ids.append(int(row[idx["account_db_id"]]))
+        row[idx["damage_adbomb"]] = 4165
+        row[idx["damage_dbomb_airsupport"]] = 4165
+        extra_splash = 3000 if i == 0 else 0
+        if extra_splash:
+            row[idx["damage_dbomb_splash"]] = int(row[idx["damage_dbomb_splash"]]) + extra_splash
+        row[idx["damage"]] = int(row[idx["damage"]]) + 4165 + extra_splash
+
+    sub_row = rows[8]
+    sub_id = int(sub_row[idx["account_db_id"]])
+    sub_row[idx["received_damage_adbomb"]] = 4165
+    sub_row[idx["received_damage_dbomb_airsupport"]] = 4165
+    sub_row[idx["received_damage_dbomb"]] = 12064
+    base_recv_before = int(base_by_id[sub_id]["damage_received"])
+
+    out = normalize_results(raw, consts)
+    assert out["damage_mismatches"] == 0
+    out_by_id = {p["account_db_id"]: p for p in out["players"]}
+    for i, acc_id in enumerate(mutated_ids):
+        p = out_by_id[acc_id]
+        base_p = base_by_id[acc_id]
+        expected_dc_delta = 4165 + (3000 if i == 0 else 0)
+        assert sum(p["damage_breakdown"].values()) == p["damage"]
+        assert p["damage_breakdown"].get("depth_charge", 0) == (
+            base_p["damage_breakdown"].get("depth_charge", 0) + expected_dc_delta
+        )
+        assert p["damage_breakdown"].get("aircraft", 0) == base_p["damage_breakdown"].get("aircraft", 0)
+    # Submarine received both ASW airstrike (4165, counted once) AND ship-dropped depth charge (12064)
+    assert out_by_id[sub_id]["damage_received"] == base_recv_before + 4165 + 12064
+
+    # Fallback when a build omits `damage_adbomb`/`received_damage_adbomb`: keep `*_dbomb_airsupport`
+    consts_legacy = copy.deepcopy(consts)
+    consts_legacy["CLIENT_PUBLIC_RESULTS_INDICES"].pop("damage_adbomb", None)
+    consts_legacy["CLIENT_PUBLIC_RESULTS_INDICES"].pop("received_damage_adbomb", None)
+    out_legacy = normalize_results(raw, consts_legacy)
+    assert out_legacy["damage_mismatches"] == 0
+    legacy_by_id = {p["account_db_id"]: p for p in out_legacy["players"]}
+    for i, acc_id in enumerate(mutated_ids):
+        p = legacy_by_id[acc_id]
+        base_p = base_by_id[acc_id]
+        expected_dc_delta = 4165 + (3000 if i == 0 else 0)
+        assert p["damage_breakdown"].get("depth_charge", 0) == (
+            base_p["damage_breakdown"].get("depth_charge", 0) + expected_dc_delta
+        )
+        assert p["damage_breakdown"].get("aircraft", 0) == base_p["damage_breakdown"].get("aircraft", 0)
+    assert legacy_by_id[sub_id]["damage_received"] == base_recv_before + 4165 + 12064
+
+
 def test_shifted_layout_is_rejected() -> None:
     constants = _constants()
     shifted = {k: v + 1 for k, v in constants["CLIENT_PUBLIC_RESULTS_INDICES"].items()}
@@ -1394,7 +1459,7 @@ def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
 
 def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
     out = normalize_results(_raw(), _constants())
-    assert out["normalization_version"] == NORMALIZATION_VERSION == 2
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 3
     by_id = {p["account_db_id"]: p for p in out["players"]}
 
     me = by_id[out["uploader_account_db_id"]]
@@ -1541,7 +1606,7 @@ def test_merge_backfills_v2_fields_into_v1_store() -> None:
     incoming = normalize_results(raw_b, _constants())
     merged = merge_results(existing, incoming)
 
-    assert merged["normalization_version"] == 2
+    assert merged["normalization_version"] == 3
     assert merged["battle_context"] == v2["battle_context"]
     assert merged["uploader_account_db_ids"] == [1015, 1021]
     assert set(merged["private"]) == {"1015", "1021"}
@@ -1555,6 +1620,63 @@ def test_merge_backfills_v2_fields_into_v1_store() -> None:
         assert p["damage"] == want[acc]["damage"] and p["raw_xp"] == want[acc]["raw_xp"]
     assert merged["players"][0]["earned_marker"] == "keep-me"
     assert existing["players"][0].get("cp_capture_points", "absent") == "absent"  # input not mutated
+
+
+def test_merge_upgrades_v2_asw_double_count_to_v3_without_conflict() -> None:
+    """A battle with 1-4 ASW players accepted under v2 (double-counted under aircraft) must merge
+    cleanly with a v3 upload without raising ReplayConflictError, while v3-vs-v3 tampering still conflicts.
+    """
+    raw = _raw()
+    consts = _constants()
+    idx = consts["CLIENT_PUBLIC_RESULTS_INDICES"]
+    rows = list(raw["playersPublicInfo"].values())
+    for i in range(2):  # 2/24 < 20% -> previously accepted under v2
+        rows[i][idx["damage_adbomb"]] = 4165
+        rows[i][idx["damage_dbomb_airsupport"]] = 4165
+        rows[i][idx["damage"]] = int(rows[i][idx["damage"]]) + 4165
+    rows[2][idx["received_damage_adbomb"]] = 4165
+    rows[2][idx["received_damage_dbomb_airsupport"]] = 4165
+
+    v3_a = normalize_results(raw, consts)
+    # Simulate what v2 previously persisted: normalization_version=2, ASW double-counted under aircraft/received
+    v2_stored = copy.deepcopy(v3_a)
+    v2_stored["normalization_version"] = 2
+    v2_stored["damage_mismatches"] = 2
+    for i in range(2):
+        bd = dict(v2_stored["players"][i]["damage_breakdown"])
+        dc = bd.get("depth_charge", 0) - 4165
+        if dc > 0:
+            bd["depth_charge"] = dc
+        else:
+            bd.pop("depth_charge", None)
+        bd["aircraft"] = bd.get("aircraft", 0) + 8330
+        v2_stored["players"][i]["damage_breakdown"] = bd
+    v2_stored["players"][2]["damage_received"] += 4165
+    existing = merge_results(None, v2_stored)
+
+    raw_b = copy.deepcopy(raw)
+    raw_b["accountDBID"] = 1021
+    v3_b = normalize_results(raw_b, consts)
+
+    merged = merge_results(existing, v3_b)
+    assert merged["normalization_version"] == 3
+    assert merged["damage_mismatches"] == 0
+    assert merged["uploader_account_db_ids"] == [1015, 1021]
+    assert set(merged["private"]) == {"1015", "1021"}
+    for i in range(2):
+        assert merged["players"][i]["damage_breakdown"] == v3_b["players"][i]["damage_breakdown"]
+    assert merged["players"][2]["damage_received"] == v3_b["players"][2]["damage_received"]
+
+    # Same-version v3 re-upload with tampered damage_breakdown or damage_received must still conflict
+    tampered_bd = copy.deepcopy(v3_b)
+    tampered_bd["players"][0]["damage_breakdown"]["aircraft"] = 99999
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(merged, tampered_bd)
+
+    tampered_recv = copy.deepcopy(v3_b)
+    tampered_recv["players"][2]["damage_received"] += 100
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(merged, tampered_recv)
 
 
 def test_merge_rejects_conflicting_public_facts() -> None:

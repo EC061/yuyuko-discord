@@ -896,6 +896,10 @@ function formatScanError(code: ReplayScanErrorCode, zh: boolean): string {
       return zh ? "回放上传频率达到上限，请稍后再试" : "Replay upload rate limit reached; please retry shortly";
     case "unsupported_server":
       return zh ? "当前服务端版本暂不支持录像补全接口" : "Server does not support replay attachment yet";
+    case "validation_rejected":
+      return zh
+        ? "服务端回放字段校验未通过（可能因版本字段变化或数据异常，可在服务端更新后重新扫描）"
+        : "Server replay field validation failed (build layout may have changed; rescan after server update)";
     case "corrupt_replay":
       return zh ? "无法解析该回放文件（可能已损坏或格式异常）" : "Failed to parse replay file (corrupted or invalid format)";
     default:
@@ -1107,14 +1111,32 @@ function ReplayEnrichmentBar({
           </>
         )}
 
-        {state.phase === "error" && (
-          <>
-            <AlertCircle className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--danger)" }} />
-            <span className="min-w-0 break-words text-[var(--text-primary)] font-medium">
-              {formatScanError(state.code, zh)}
-            </span>
-          </>
-        )}
+        {state.phase === "error" && (() => {
+          const safeValidationDetail =
+            state.code === "validation_rejected" && state.detail
+              ? state.detail
+                  .replace(/^replay_results_rejected:/, "")
+                  .replace(/[\u0000-\u001f\u007f]/g, "")
+                  .trim()
+                  .slice(0, 80)
+              : "";
+          return (
+            <>
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--danger)" }} />
+              <span
+                className="min-w-0 break-words text-[var(--text-primary)] font-medium"
+                title={safeValidationDetail || undefined}
+              >
+                {formatScanError(state.code, zh)}
+                {safeValidationDetail && (
+                  <span className="ml-1.5 font-mono text-[10.5px] text-[var(--text-muted)] break-all">
+                    ({safeValidationDetail})
+                  </span>
+                )}
+              </span>
+            </>
+          );
+        })()}
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5 shrink-0">

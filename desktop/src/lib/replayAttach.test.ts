@@ -218,6 +218,22 @@ describe("replayAttach helpers", () => {
     expect(classifyServerReplayRejection(409, "replay_match_ambiguous").code).toBe("ambiguous_candidates");
     expect(classifyServerReplayRejection(422, "replay_results_rejected:no_constants_available").retryAfterMs).toBeGreaterThan(0);
     expect(classifyServerReplayRejection(422, "replay_results_rejected:roster_mismatch").terminalForFile).toBe(true);
+    expect(classifyServerReplayRejection(422, "replay_results_rejected:damage_check_failed:6/24")).toEqual({
+      code: "validation_rejected",
+      retryAfterMs: 30 * 60_000,
+    });
+    expect(classifyServerReplayRejection(422, "replay_results_rejected:invalid_number:life_time_sec")).toEqual({
+      code: "validation_rejected",
+      retryAfterMs: 30 * 60_000,
+    });
+    expect(classifyServerReplayRejection(422, "replay_results_rejected:invalid_payload")).toEqual({
+      code: "corrupt_replay",
+      terminalForFile: true,
+    });
+    expect(classifyServerReplayRejection(422, "invalid_replay_results")).toEqual({
+      code: "corrupt_replay",
+      terminalForFile: true,
+    });
     expect(classifyServerReplayRejection(404, "Not Found").disableForSession).toBe(true);
   });
 });
