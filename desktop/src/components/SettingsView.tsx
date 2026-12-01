@@ -13,11 +13,14 @@ import {
   Gamepad2,
   SlidersHorizontal,
   Sparkles,
+  ShieldCheck,
 } from "lucide-react";
 import { ModeToggle, ThemePicker } from "./ThemeSwitcher";
+import { usePrFocus } from "./SignalQualityBadge";
 import { WowsPathNotice } from "./WowsPathNotice";
 import { UpdateProgressBar } from "./UpdatePopup";
 import { MarkdownNotes } from "./MarkdownNotes";
+import { WgAuthModal } from "./festive/WgAuthModal";
 import { formatBytes, updateProgressPct, type AppUpdaterState } from "../lib/updater";
 import {
   apiRequest,
@@ -25,10 +28,12 @@ import {
   setServerUrl,
   startDiscordOAuth,
 } from "../lib/bridge";
-import type { AppAccount, Lang, Realm, WowsBinding, WowsPathStatus } from "../types";
+import type { AppAccount, CurrencyCode, Lang, Realm, WowsBinding, WowsPathStatus } from "../types";
+import type { WgAuthorizationItem } from "../types/festive";
 
 interface Props {
   lang: Lang;
+  currency: CurrencyCode;
   updater: AppUpdaterState;
   account: AppAccount;
   bindings: WowsBinding[];
@@ -39,13 +44,18 @@ interface Props {
   onPickWowsFolder: () => Promise<void>;
   onDismissPathNotice: () => void;
   onChangeLang: (l: Lang) => Promise<void>;
+  onChangeCurrency: (c: CurrencyCode) => Promise<void>;
   onSelectWowsPath: (dir: string) => Promise<void>;
   onRefreshAccount: () => Promise<void>;
   onLogout: () => Promise<void>;
+  wgAuthEventSeq?: number;
+  autoScanReplay?: boolean;
+  onChangeAutoScanReplay?: (enabled: boolean) => void;
 }
 
 export const SettingsView: React.FC<Props> = ({
   lang,
+  currency,
   updater,
   account,
   bindings,
@@ -56,13 +66,33 @@ export const SettingsView: React.FC<Props> = ({
   onPickWowsFolder,
   onDismissPathNotice,
   onChangeLang,
+  onChangeCurrency,
   onSelectWowsPath,
   onRefreshAccount,
   onLogout,
+  wgAuthEventSeq = 0,
+  autoScanReplay = true,
+  onChangeAutoScanReplay,
 }) => {
   const zh = lang === "zh";
+  const [prFocus, setPrFocusMode] = usePrFocus();
   const [bindRealm, setBindRealm] = useState<Realm>("na");
   const [bindNick, setBindNick] = useState("");
+  const [wgAuths, setWgAuths] = useState<WgAuthorizationItem[]>([]);
+  const [wgModalOpen, setWgModalOpen] = useState(false);
+
+  async function loadWgAuths() {
+    try {
+      const res = await apiRequest<{ enabled: boolean; accounts: WgAuthorizationItem[] }>("GET", "/api/v1/wg-auth/accounts");
+      if (res.ok && res.body?.accounts) setWgAuths(res.body.accounts);
+    } catch {
+      /* ignore transient network error */
+    }
+  }
+
+  useEffect(() => {
+    void loadWgAuths();
+  }, [account.id, wgAuthEventSeq]);
   const [addEmail, setAddEmail] = useState("");
   const [addPass, setAddPass] = useState("");
   const [serverInput, setServerInput] = useState("");
@@ -166,6 +196,46 @@ export const SettingsView: React.FC<Props> = ({
               <option value="zh">简体中文</option>
               <option value="en">English</option>
             </select>
+          </div>
+          <div className="flex items-center justify-between pt-3 border-t border-[var(--border-color)] text-xs">
+            <div>
+              <div className="font-semibold">{zh ? "首选货币（圣诞模拟与规划）" : "Preferred Currency (Festive Simulator)"}</div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                {zh ? "与「扫雪与船池」页内切换实时同步" : "Synced with the inline switcher in Festive & Santa"}
+              </div>
+            </div>
+            <select value={currency} onChange={(e) => void onChangeCurrency(e.target.value as CurrencyCode)} className="field font-semibold">
+              <option value="USD">USD ($)</option>
+              <option value="EUR">EUR (€)</option>
+              <option value="CNY">CNY (¥)</option>
+              <option value="JPY">JPY (¥)</option>
+            </select>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[var(--border-color)] text-xs">
+            <div>
+              <div className="font-semibold">{zh ? "默认 PR 口径" : "Default PR Focus"}</div>
+              <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                {zh
+                  ? "两类 PR 与 0–10 评分均会同时显示，此项决定哪一个 PR 排在首位"
+                  : "Both PRs and 0–10 Rating stay visible; chooses which PR sits first"}
+              </div>
+            </div>
+            <div className="segmented" role="group" aria-label={zh ? "默认 PR 口径" : "Default PR Focus"}>
+              <button
+                type="button"
+                aria-pressed={prFocus === "impact"}
+                onClick={() => setPrFocusMode("impact")}
+              >
+                {zh ? "均权 / 贡献 PR" : "Impact / Ship-Norm PR"}
+              </button>
+              <button
+                type="button"
+                aria-pressed={prFocus === "classic"}
+                onClick={() => setPrFocusMode("classic")}
+              >
+                {zh ? "经典 PR (WN)" : "Classic PR (WN)"}
+              </button>
+            </div>
           </div>
         </section>
 
@@ -344,21 +414,72 @@ export const SettingsView: React.FC<Props> = ({
             </div>
           ) : (
             <div className="rounded-xl border border-[var(--border-color)] divide-y divide-[var(--border-color)] text-xs overflow-hidden">
-              {bindings.map((b) => (
-                <div key={b.id} className="px-3 py-2 flex items-center justify-between bg-[var(--bg-card)]">
-                  <div>
-                    <span className="font-semibold">{b.nickname}</span>
-                    <span className="ml-2 text-[var(--text-muted)] uppercase tnum">
-                      {b.realm} · AID {b.account_id}
-                    </span>
+              {bindings.map((b) => {
+                const wgAuth = wgAuths.find((a) => a.realm === b.realm && a.account_id === b.account_id);
+                return (
+                  <div key={b.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-card)]">
+                    <div>
+                      <span className="font-semibold">{b.nickname}</span>
+                      <span className="ml-2 text-[var(--text-muted)] uppercase tnum">
+                        {b.realm} · AID {b.account_id}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {wgAuth ? (
+                        <span
+                          className={`chip ${
+                            wgAuth.status === "active" || wgAuth.status === "expiring"
+                              ? "bg-[var(--friendly)]/15 text-[var(--friendly)]"
+                              : "bg-amber-500/15 text-amber-500"
+                          }`}
+                          title={
+                            zh
+                              ? "服务端每 6 小时自动续期；修改 WG 密码或官方撤销时需重新授权"
+                              : "Auto-renewed every 6h server-side; password reset or WG revocation requires re-auth"
+                          }
+                        >
+                          {wgAuth.status === "active" || wgAuth.status === "expiring"
+                            ? zh
+                              ? "港口已授权 · 永久保活"
+                              : "Port Authorized · Keep-Alive"
+                            : zh
+                              ? `授权已失效 (${wgAuth.status})`
+                              : `Auth ${wgAuth.status}`}
+                        </span>
+                      ) : (
+                        <span className="chip bg-[var(--bg-subtle)] text-[var(--text-muted)]">
+                          {zh ? "未授权港口" : "Port Unverified"}
+                        </span>
+                      )}
+                      {b.is_default && (
+                        <span className="chip bg-[var(--accent-soft)] text-[var(--accent-text)]">{zh ? "默认" : "Default"}</span>
+                      )}
+                    </div>
                   </div>
-                  {b.is_default && (
-                    <span className="chip bg-[var(--accent-soft)] text-[var(--accent-text)]">{zh ? "默认" : "Default"}</span>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
+          <div className="flex items-center justify-between pt-2 text-xs">
+            <span className="text-[var(--text-muted)]">
+              {zh ? "授权 Wargaming 港口以获取 0 场战舰与达布隆余额" : "Authorize Wargaming port for exact 0-battle ships & Doubloons"}
+            </span>
+            <button type="button" onClick={() => setWgModalOpen(true)} className="btn text-xs flex items-center gap-1">
+              <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+              {zh ? "管理 WG 港口授权" : "Manage WG Port Auth"}
+            </button>
+          </div>
+          <WgAuthModal
+            open={wgModalOpen}
+            lang={lang}
+            defaultRealm={bindRealm}
+            authorizations={wgAuths}
+            onClose={() => setWgModalOpen(false)}
+            onAuthorized={async () => {
+              await loadWgAuths();
+              await onRefreshAccount();
+            }}
+          />
         </section>
 
         {/* Game Path & Server URL */}
@@ -415,6 +536,39 @@ export const SettingsView: React.FC<Props> = ({
               {zh ? "选择目录" : "Browse"}
             </button>
           </div>
+
+          {onChangeAutoScanReplay && (
+            <div className="flex items-center justify-between gap-4 pt-3 border-t border-[var(--border-color)]">
+              <div className="min-w-0">
+                <div className="font-semibold">
+                  {zh ? "战后自动扫描补全回放" : "Auto-Scan Replay After Battle"}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                  {zh
+                    ? "当战后总结未包含录像数据时，自动在游戏 replays 目录（含或不含版本子目录）检索匹配的 .wowsreplay 并补全隐藏玩家、勋章与伤害构成。"
+                    : "Automatically scan your WoWS replays folder (flat or versioned subfolders) when a post-game summary is missing replay data."}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoScanReplay}
+                aria-label={zh ? "战后自动扫描补全回放" : "Auto-Scan Replay After Battle"}
+                onClick={() => onChangeAutoScanReplay(!autoScanReplay)}
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                  autoScanReplay
+                    ? "bg-[var(--accent)] border-transparent"
+                    : "bg-[var(--bg-subtle)] border-[var(--border-color)]"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                    autoScanReplay ? "translate-x-4" : "translate-x-0.5"
+                  }`}
+                />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center gap-2 pt-3 border-t border-[var(--border-color)]">
             <span className="font-semibold shrink-0">{zh ? "后端地址" : "Server URL"}</span>

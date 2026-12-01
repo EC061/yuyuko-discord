@@ -1,5 +1,6 @@
 export type Realm = "na" | "eu" | "asia";
 export type Lang = "zh" | "en";
+export type CurrencyCode = "USD" | "EUR" | "CNY" | "JPY";
 
 export interface ServerMeta {
   name: string;
@@ -7,6 +8,7 @@ export interface ServerMeta {
   api_version?: number;
   registration_mode: "guild_or_invite" | "open";
   discord_oauth_enabled: boolean;
+  wg_openid_enabled?: boolean;
   smtp_enabled: boolean;
   supported_realms: Realm[];
   internal_notice: string;
@@ -96,6 +98,8 @@ export interface WowsBinding {
 export interface AuthMeResponse {
   account: AppAccount;
   language: Lang;
+  preferred_currency?: CurrencyCode;
+  preferred_currency_updated_at?: number;
   bindings: WowsBinding[];
 }
 
@@ -123,6 +127,51 @@ export interface ParsedArenaInfo {
   source_file: string;
 }
 
+export type ExpectedBaselineSource = "wows_numbers_exact" | "tier_class_median" | "prior_fallback";
+
+export type SignalTier =
+  | "replay_verified"
+  | "api_exact"
+  | "api_diluted"
+  | "estimated_fallback"
+  | "pending"
+  | "hidden";
+
+export type PrFocusMode = "impact" | "classic";
+
+export interface ScoreFactorItem {
+  key: string; // "base_xp" | "damage" | "frags" | "spotting" | "objectives" | "tanking_survival" | "planes" | "win_adj" (or "X"|"D"|"K"|"S"|"O"|"T"|"A")
+  name?: string;
+  weight: number;
+  ratio: number | null;
+  score_contribution?: number;
+  contribution?: number;
+  raw?: Record<string, number | string | boolean | null>;
+}
+
+export interface ActualBreakdownV2 {
+  model_version?: string;
+  signal_tier?: SignalTier | string | null;
+  expected_source?: ExpectedBaselineSource | string | null;
+  expected_damage?: number;
+  expected_frags?: number;
+  classic_pr?: number;
+  impact_pr?: number | null;
+  composite_ratio?: number;
+  win_adjustment?: number;
+  raw_xp?: number | null;
+  base_xp?: number | null;
+  base_xp_team_rank?: number | null;
+  base_xp_match_rank?: number | null;
+  lobby_median_raw_xp?: number | null;
+  team_median_raw_xp?: number | null;
+  short_game?: boolean;
+  is_afk?: boolean;
+  expected_fallback?: boolean;
+  factors?: ScoreFactorItem[];
+  [key: string]: unknown;
+}
+
 export interface RadarPlayer {
   team: "friendly" | "enemy";
   relation: number;
@@ -144,11 +193,15 @@ export interface RadarPlayer {
   account_battles: number | null;
   account_wr: number | null;
   account_pr: number | null;
+  account_ship_norm_pr?: number | null;
   weighted_wr: number | null;
+  stats_status?: "ok" | "unavailable" | "retrying" | null;
+  stats_retry_at?: number | null;
   ship_battles: number | null;
   ship_wr: number | null;
   ship_avg_damage: number | null;
   ship_pr: number | null;
+  expected_source?: ExpectedBaselineSource | null;
   predicted_rating: number | null;
   predicted_tier: string;
   predicted_color: string;
@@ -159,18 +212,25 @@ export interface RadarPlayer {
   actual_damage: number | null;
   actual_frags: number | null;
   actual_xp: number | null;
+  actual_base_xp?: number | null;
+  actual_raw_xp?: number | null;
   actual_spotting: number | null;
   actual_potential: number | null;
   actual_planes: number | null;
   actual_survived: boolean | null;
   actual_win: boolean | null;
   actual_pr: number | null;
+  actual_classic_pr?: number | null;
+  actual_impact_pr?: number | null;
   actual_rating: number | null;
   actual_tier: string | null;
+  actual_tier_key?: string | null;
+  actual_confidence?: string | null;
   actual_color: string | null;
   rating_delta: number | null;
   performance_tag: "overperformer" | "underperformer" | "as_expected" | null;
   highlight_tags: string[];
+  signal_tier?: SignalTier | null;
   /** Present when the post-game numbers came from a `.wowsreplay` (exact, single battle). */
   post_source?: "replay" | "wg_api";
   actual_damage_received?: number | null;
@@ -183,8 +243,10 @@ export interface RadarPlayer {
   actual_shots_torpedo?: number | null;
   actual_hits_torpedo?: number | null;
   actual_capture_points?: number | null;
+  actual_dropped_capture_points?: number | null;
   /** Ribbon counts keyed by lower-case ribbon name (citadel, burn, flood, base_capture, ...). */
   actual_ribbons?: Record<string, number> | null;
+  actual_breakdown?: ActualBreakdownV2 | null;
   /** Only for squadmates who uploaded their own replay. */
   earned_xp?: number | null;
   earned_credits?: number | null;
@@ -214,7 +276,135 @@ export interface MatchCoverage {
   coverage_pct: number;
   result_source?: "replay";
   battle_duration_sec?: number;
+  replay_attached_at?: number;
+  replay_source?: "watcher" | "auto_scan" | "manual" | "squad_shared";
+  replay_arena_unique_id?: number | string;
+  replay_player_count?: number;
 }
+
+export type ScanReason =
+  | "wows_path_missing"
+  | "replays_dir_missing"
+  | "replays_disabled"
+  | "unsupported_path"
+  | "replay_not_found"
+  | "replay_still_writing"
+  | "replay_locked"
+  | "replay_incomplete_no_results"
+  | "replay_parse_error"
+  | "roster_mismatch"
+  | "self_mismatch"
+  | "map_mismatch"
+  | "mode_mismatch"
+  | "time_mismatch"
+  | "ambiguous_candidates";
+
+export interface ReplayMatchQuery {
+  match_id: string;
+  map_name: string;
+  match_group: string;
+  started_at: number;
+  self_name: string;
+  roster: Array<{ name: string; ship_id: number }>;
+}
+
+export interface ReplayHeaderMeta {
+  map_name: string;
+  match_group: string;
+  started_at: number;
+}
+
+export interface ReplayCandidateInfo {
+  path: string;
+  started_at: number;
+  mtime: number;
+  size: number;
+  map_name: string;
+  player_name: string;
+  roster_overlap: number;
+  failed_checks: ScanReason[];
+}
+
+export interface ScanDiagnostics {
+  replays_dir: string | null;
+  dirs_scanned: number;
+  files_seen: number;
+  files_in_window: number;
+  near_misses: ReplayCandidateInfo[];
+  elapsed_ms: number;
+}
+
+export type ReplayScanOutcome =
+  | {
+      status: "found";
+      replay_path: string;
+      file_name: string;
+      fingerprint: string;
+      client_version: string;
+      arena_unique_id: string | null;
+      replay_header: ReplayHeaderMeta;
+      results_json: string;
+      diagnostics: ScanDiagnostics;
+    }
+  | {
+      status: "pending";
+      reason: ScanReason;
+      replay_path: string | null;
+      file_name: string | null;
+      retry_after_ms: number;
+      diagnostics: ScanDiagnostics;
+    }
+  | {
+      status: "failed";
+      reason: ScanReason;
+      terminal: boolean;
+      replay_path: string | null;
+      file_name: string | null;
+      diagnostics: ScanDiagnostics;
+    };
+
+export type ReplayScanErrorCode =
+  | "roster_mismatch"
+  | "uploader_mismatch"
+  | "map_mismatch"
+  | "mode_mismatch"
+  | "time_mismatch"
+  | "arena_conflict"
+  | "ambiguous_candidates"
+  | "validation_rejected"
+  | "corrupt_replay"
+  | "no_constants"
+  | "quota_exceeded"
+  | "unsupported_server"
+  | "network_or_server";
+
+export interface ReplayUpgradeDiff {
+  newlyExactCount: number;
+  unlockedHiddenCount: number;
+  undilutedCount: number;
+  resolvedPendingCount: number;
+  unlockedUnsupportedMode: boolean;
+  hasSelfCredits: boolean;
+  source: "auto_scan" | "manual" | "file_picker" | "watcher" | "squad_ws";
+  upgradedAt: number;
+}
+
+export type MatchReplayScanState =
+  | { phase: "idle" }
+  | { phase: "auto-scanning"; attempt: number; maxAttempts: number; nextRetryAt: number | null }
+  | { phase: "manual-scanning" }
+  | { phase: "found-and-uploading"; fileName: string; source: "auto_scan" | "manual" | "file_picker" | "watcher" }
+  | { phase: "upgraded"; diff: ReplayUpgradeDiff; dismissed: boolean }
+  | { phase: "not-found"; reason: ScanReason; scannedFiles: number }
+  | {
+      phase: "incomplete-replay";
+      fileName: string | null;
+      filePath: string | null;
+      awaitingBattleEnd: boolean;
+      stillWriting?: boolean;
+    }
+  | { phase: "path-not-configured"; reason: "no_path" | "invalid_path" | "browser_runtime" }
+  | { phase: "error"; code: ReplayScanErrorCode; detail?: string };
 
 export interface LiveMatch {
   id: string;

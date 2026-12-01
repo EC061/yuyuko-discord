@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Literal
 
@@ -10,10 +11,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Realm = Literal["na", "eu", "asia"]
 Language = Literal["zh", "en"]
+CurrencyCode = Literal["USD", "EUR", "CNY", "JPY"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 RegistrationMode = Literal["guild_or_invite", "open"]
 
 SUPPORTED_REALMS: tuple[Realm, ...] = ("na", "eu", "asia")
+SUPPORTED_CURRENCIES: tuple[CurrencyCode, ...] = ("USD", "EUR", "CNY", "JPY")
 REALM_ALIASES: dict[str, Realm] = {
     "na": "na",
     "us": "na",
@@ -32,6 +35,18 @@ WG_API_BASES: dict[Realm, str] = {
     "na": "https://api.worldofwarships.com/wows",
     "eu": "https://api.worldofwarships.eu/wows",
     "asia": "https://api.worldofwarships.asia/wows",
+}
+
+WG_AUTH_BASES: dict[Realm, str] = {
+    "na": "https://api.worldoftanks.com/wot/auth",
+    "eu": "https://api.worldoftanks.eu/wot/auth",
+    "asia": "https://api.worldoftanks.asia/wot/auth",
+}
+
+WG_OPENID_HOSTS: dict[Realm, str] = {
+    "na": "na.wargaming.net",
+    "eu": "eu.wargaming.net",
+    "asia": "asia.wargaming.net",
 }
 
 WG_VORTEX_BASES: dict[Realm, str] = {
@@ -107,6 +122,16 @@ class Settings(BaseSettings):
     # Wargaming Developer API (NA / EU / ASIA)
     wg_application_id: str = ""
 
+    # Wargaming OpenID Private Port Auth (Permanent server-side keep-alive)
+    wg_openid_enabled: bool = False
+    wg_token_keys: str = ""
+    wg_auth_origin: Literal["prod", "staging"] = "prod"
+    wg_auth_maintenance_enabled: bool | None = None
+    wg_auth_token_ttl_days: int = Field(default=14, ge=1, le=14)
+    wg_auth_logout_callback_token: bool = False
+    wg_port_cache_seconds: int = Field(default=600, ge=30, le=86400)
+    wg_auth_redirect_base: str = ""
+
     # Bot defaults
     command_prefix: str = "wws"
     default_language: Language = "zh"
@@ -141,12 +166,18 @@ class Settings(BaseSettings):
     def _upper_log_level(cls, v: object) -> object:
         return v.strip().upper() if isinstance(v, str) else v
 
-    @field_validator("default_guild_id", "default_auto_post_channel_id", mode="before")
+    @field_validator("default_guild_id", "default_auto_post_channel_id", "wg_auth_maintenance_enabled", mode="before")
     @classmethod
     def _empty_to_none(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
             return None
         return v
+
+    @property
+    def resolved_wg_auth_maintenance_enabled(self) -> bool:
+        if self.wg_auth_maintenance_enabled is not None:
+            return bool(self.wg_auth_maintenance_enabled)
+        return self.wg_auth_origin == "prod" and self.workers_enabled
 
     @property
     def admin_user_id_set(self) -> set[str]:
@@ -169,6 +200,18 @@ class Settings(BaseSettings):
         if self.discord_oauth_redirect_uri.strip():
             return self.discord_oauth_redirect_uri.strip()
         return f"{self.api_public_url.rstrip('/')}/api/v1/auth/discord/callback"
+
+    @property
+    def resolved_wg_redirect_base(self) -> str:
+        base = self.wg_auth_redirect_base.strip() or self.api_public_url.strip()
+        return base.rstrip("/")
+
+    @property
+    def wg_application_id_hash(self) -> str:
+        raw = self.wg_application_id.strip()
+        if not raw:
+            return ""
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     @property
     def image_file_ext(self) -> str:

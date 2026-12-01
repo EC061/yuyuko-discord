@@ -1,0 +1,511 @@
+// @vitest-environment jsdom
+import React from "react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
+import { PostGameView } from "./PostGameView";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makePlayer(overrides: Partial<RadarPlayer> = {}): RadarPlayer {
+  return {
+    team: "friendly",
+    relation: 1,
+    is_self: false,
+    is_bot: false,
+    is_guildmate: false,
+    account_id: 1001,
+    nickname: "Alpha",
+    clan_tag: "CLAN",
+    ship_id: 1,
+    ship_name_zh: "萨摩",
+    ship_name_en: "Satsuma",
+    ship_tier: 11,
+    ship_type: "Battleship",
+    ship_icon: "",
+    hidden_profile: false,
+    last_battle_time: 0,
+    last_battle_days: 1,
+    account_battles: 2500,
+    account_wr: 56,
+    account_pr: 1700,
+    weighted_wr: 55.5,
+    ship_battles: 60,
+    ship_wr: 58,
+    ship_avg_damage: 135000,
+    ship_pr: 1750,
+    predicted_rating: 4.1,
+    predicted_tier: "average",
+    predicted_color: "#f59e0b",
+    predicted_confidence: "high",
+    predicted_breakdown: {},
+    post_status: "exact",
+    actual_battles_delta: 1,
+    actual_damage: 195400,
+    actual_frags: 4,
+    actual_xp: 2800,
+    actual_spotting: 52300,
+    actual_potential: 1_850_000,
+    actual_planes: 16,
+    actual_survived: true,
+    actual_win: true,
+    actual_pr: 2250,
+    actual_rating: 8.9,
+    actual_tier: "unicum",
+    actual_color: "#7c3aed",
+    rating_delta: 4.8,
+    performance_tag: "overperformer",
+    highlight_tags: [],
+    post_source: "replay",
+    actual_damage_received: 64200,
+    actual_life_time_sec: 920,
+    actual_max_health: 120000,
+    actual_damage_breakdown: { ap: 145000, fire: 50400 },
+    actual_shots_main: 90,
+    actual_hits_main: 38,
+    actual_ribbons: { citadel: 5, burn: 4 },
+    ...overrides,
+  };
+}
+
+function makeMatch(withReplay = true): LiveMatch {
+  const self = makePlayer({
+    nickname: "CaptainCarry",
+    is_self: true,
+    post_source: withReplay ? "replay" : "wg_api",
+  });
+  const diluted = makePlayer({
+    nickname: "DilutedAlly",
+    is_guildmate: true,
+    post_status: "diluted",
+    actual_battles_delta: 3,
+    actual_rating: 6.1,
+    rating_delta: null,
+    performance_tag: null,
+    actual_damage: 88200,
+    actual_frags: 1,
+    post_source: withReplay ? "replay" : "wg_api",
+  });
+  const enemy = makePlayer({
+    team: "enemy",
+    nickname: "EnemyAce",
+    highlight_tags: ["clanmate"],
+    actual_damage: 112000,
+    actual_frags: 2,
+    actual_rating: 7.2,
+    actual_survived: false,
+    actual_life_time_sec: 545,
+    actual_planes: 0,
+    actual_ribbons: {},
+    post_source: withReplay ? "replay" : "wg_api",
+  });
+
+  return {
+    id: "match-1",
+    realm: "na",
+    map_name: "Sea of Fortune",
+    map_display_name: "幸运之海",
+    match_group: "pvp",
+    game_logic: "Domination",
+    started_at: 1700000000,
+    ended_at: 1700000900,
+    status: "completed",
+    outcome: "win",
+    rating_model_version: "v2",
+    coverage: {
+      total_humans: 3,
+      exact_count: 2,
+      diluted_count: 1,
+      hidden_count: 0,
+      pending_count: 0,
+      unresolved_count: 0,
+      unsupported_mode: false,
+      coverage_pct: 67,
+      ...(withReplay ? { result_source: "replay" as const } : {}),
+    },
+    summary: {
+      friendly: {
+        total_players: 2,
+        observed_count: 2,
+        hidden_count: 0,
+        avg_account_wr: 55,
+        avg_weighted_wr: 55,
+        avg_battles: 2000,
+        avg_predicted_rating: 5.5,
+        imputed_predicted_rating: 5.5,
+        avg_actual_rating: 7.5,
+        actual_exact_count: 1,
+      },
+      enemy: {
+        total_players: 1,
+        observed_count: 1,
+        hidden_count: 0,
+        avg_account_wr: 52,
+        avg_weighted_wr: 52,
+        avg_battles: 1500,
+        avg_predicted_rating: 5.1,
+        imputed_predicted_rating: 5.1,
+        avg_actual_rating: 7.2,
+        actual_exact_count: 1,
+      },
+      rating_diff: 0.4,
+      edge: "slight_friendly",
+      briefing_zh: "",
+      briefing_en: "",
+    },
+    players: [self, diluted, enemy],
+  };
+}
+
+function makeHistory(match: LiveMatch): MatchSummaryItem[] {
+  return [
+    {
+      id: match.id,
+      realm: match.realm,
+      map_name: match.map_name,
+      map_display_name: match.map_display_name,
+      match_group: match.match_group,
+      started_at: match.started_at,
+      ended_at: match.ended_at,
+      status: match.status,
+      outcome: match.outcome,
+      coverage: match.coverage,
+      summary: match.summary,
+      player_count: match.players.length,
+      self_ship_tier: 11,
+      self_ship_name_zh: "萨摩",
+      self_ship_name_en: "Satsuma",
+    },
+  ];
+}
+
+describe("PostGameView responsive boards", () => {
+  it("never uses overflow-x-auto and renders container-queried wide/medium/narrow densities", () => {
+    const match = makeMatch(true);
+    const { container } = render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    expect(container.querySelector(".overflow-x-auto")).toBeNull();
+    const friendlyBoard = screen.getByTestId("team-board-friendly");
+    expect(friendlyBoard.className).toContain("@container");
+    expect(friendlyBoard.querySelector('[data-density="wide"]')).not.toBeNull();
+    expect(friendlyBoard.querySelector('[data-density="medium"]')).not.toBeNull();
+    expect(friendlyBoard.querySelector('[data-density="narrow"]')).not.toBeNull();
+  });
+
+  it("toggles per-row details and board-level expand-all in narrow mode", () => {
+    const match = makeMatch(true);
+    render(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const friendlyBoard = screen.getByTestId("team-board-friendly");
+    const narrow = within(friendlyBoard.querySelector('[data-density="narrow"]') as HTMLElement);
+    const rowButtons = narrow.getAllByRole("button");
+    expect(rowButtons).toHaveLength(2);
+    expect(rowButtons[0].getAttribute("aria-expanded")).toBe("false");
+    expect(narrow.queryByText("Spotting")).toBeNull();
+
+    // Expand first row
+    fireEvent.click(rowButtons[0]);
+    expect(rowButtons[0].getAttribute("aria-expanded")).toBe("true");
+    expect(narrow.getByText("Spotting")).toBeTruthy();
+    expect(narrow.getByText("Damage Taken")).toBeTruthy();
+    expect(narrow.getByText("✓ Survived")).toBeTruthy();
+
+    // Expand all via board header toggle
+    const expandAllBtn = screen.getByTestId("expand-all-friendly");
+    expect(expandAllBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(expandAllBtn);
+    expect(expandAllBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(expandAllBtn.textContent).toContain("Collapse all");
+
+    // Both rows are now expanded
+    const expandedRowButtons = narrow.getAllByRole("button", { expanded: true });
+    expect(expandedRowButtons.length).toBeGreaterThanOrEqual(2);
+
+    // Collapse all
+    fireEvent.click(expandAllBtn);
+    expect(expandAllBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(narrow.queryByText("Spotting")).toBeNull();
+  });
+
+  it("caps medium and narrow TagPills at 2 with a +N toggle to reveal all tags", () => {
+    const match = makeMatch(true);
+    render(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const friendlyBoard = screen.getByTestId("team-board-friendly");
+    const medium = within(friendlyBoard.querySelector('[data-density="medium"]') as HTMLElement);
+
+    // CaptainCarry earns > 2 tags (mvp, damage_king, reaper, scout_pro, tank, dark_horse, citadel_king, etc.)
+    const plusBtn = medium.getByRole("button", { name: /^\+\d+$/ });
+    expect(plusBtn.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(plusBtn);
+    expect(medium.queryByRole("button", { name: /^\+\d+$/ })).toBeNull();
+    const lessBtn = medium.getByRole("button", { name: "Less" });
+    expect(lessBtn.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(lessBtn);
+    expect(medium.getByRole("button", { name: /^\+\d+$/ })).toBeTruthy();
+  });
+
+  it("preserves diluted chip, damage breakdown tooltip, and omits replay columns when hasReplay is false", () => {
+    const replayMatch = makeMatch(true);
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={replayMatch}
+        history={makeHistory(replayMatch)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const friendlyBoard = screen.getByTestId("team-board-friendly");
+    const wide = within(friendlyBoard.querySelector('[data-density="wide"]') as HTMLElement);
+    expect(wide.getByText("承伤")).toBeTruthy();
+    expect(wide.getByText("存活")).toBeTruthy();
+    expect(wide.getByText("3局均值")).toBeTruthy();
+    const dmgCell = wide.getByText("195,400");
+    expect(dmgCell.getAttribute("title")).toContain("穿甲 145,000");
+
+    // Non-replay match omits replay-only columns
+    const standardMatch = makeMatch(false);
+    rerender(
+      <PostGameView
+        lang="zh"
+        match={standardMatch}
+        history={makeHistory(standardMatch)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const wideAfter = within(screen.getByTestId("team-board-friendly").querySelector('[data-density="wide"]') as HTMLElement);
+    expect(wideAfter.queryByText("承伤")).toBeNull();
+    expect(wideAfter.queryByText("存活")).toBeNull();
+  });
+
+  it("toggles the narrow history drawer and selects a match", () => {
+    const match = makeMatch(true);
+    const onSelectMatch = vi.fn();
+    render(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={onSelectMatch}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const toggle = screen.getByTestId("history-drawer-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    const drawer = document.getElementById("postgame-history-drawer") as HTMLElement;
+    expect(drawer).not.toBeNull();
+    fireEvent.click(within(drawer).getByRole("button"));
+    expect(onSelectMatch).toHaveBeenCalledWith("match-1");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("displays both Rating (0-10) and dual PR simultaneously and opens PlayerBreakdownDrawer with divergence banner", () => {
+    const match = makeMatch(true);
+    match.players[0] = makePlayer({
+      nickname: "CaptainCarry",
+      is_self: true,
+      post_source: "replay",
+      actual_base_xp: 2640,
+      actual_classic_pr: 1180,
+      actual_impact_pr: 2040,
+      signal_tier: "replay_verified",
+      actual_breakdown: {
+        model_version: "v2",
+        signal_tier: "replay_verified",
+        expected_source: "wows_numbers_exact",
+        classic_pr: 1180,
+        impact_pr: 2040,
+        base_xp_team_rank: 1,
+        factors: [
+          { key: "base_xp", weight: 0.4, ratio: 1.95, score_contribution: 0.78, raw: { base_xp: 2640, team_rank: 1 } },
+          { key: "objectives", weight: 0.12, ratio: 1.8, score_contribution: 0.22 },
+        ],
+      },
+    });
+
+    render(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    // Score cells show PR micro-lines alongside 0-10 ratings
+    expect(screen.getAllByTestId("row-pr-micro").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/2,040/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/1,180/).length).toBeGreaterThan(0);
+
+    // Spotlight "Why?" button opens the shared PlayerBreakdownDrawer
+    fireEvent.click(screen.getByTestId("spotlight-why-CaptainCarry"));
+    const drawer = screen.getByTestId("player-breakdown-drawer");
+    expect(drawer).toBeTruthy();
+    expect(within(drawer).getByTestId("pr-divergence-banner")).toBeTruthy();
+    expect(within(drawer).getByTestId("factor-bars")).toBeTruthy();
+  });
+});
+
+
+describe("PostGameView replay enrichment bar and history indicators", () => {
+  it("shows missing-replay badge and manual scan / pick buttons when replay data is absent", () => {
+    const match = makeMatch(false);
+    const onScan = vi.fn();
+    const onPick = vi.fn();
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{}}
+        onScanReplay={onScan}
+        onPickReplayFile={onPick}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("缺少本地回放数据");
+    fireEvent.click(within(bar).getByText("扫描本地回放"));
+    expect(onScan).toHaveBeenCalledWith(match);
+    fireEvent.click(within(bar).getByText("选择回放文件…"));
+    expect(onPick).toHaveBeenCalledWith(match);
+  });
+
+  it("shows upgraded diff banner when replay attaches and allows dismissal", () => {
+    const match = makeMatch(true);
+    const onDismiss = vi.fn();
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "upgraded",
+            dismissed: false,
+            diff: {
+              newlyExactCount: 5,
+              unlockedHiddenCount: 2,
+              undilutedCount: 3,
+              resolvedPendingCount: 0,
+              unlockedUnsupportedMode: false,
+              hasSelfCredits: true,
+              source: "auto_scan",
+              upgradedAt: Date.now(),
+            },
+          },
+        }}
+        onDismissUpgrade={onDismiss}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("已补全回放数据");
+    expect(bar.textContent).toContain("+隐藏破译 2");
+    expect(bar.textContent).toContain("+多局还原 3");
+    fireEvent.click(within(bar).getByLabelText("关闭提示"));
+    expect(onDismiss).toHaveBeenCalledWith(match.id);
+  });
+
+  it("shows sanitized validation code for validation_rejected and hides raw detail for corrupt_replay", () => {
+    const match = makeMatch(false);
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "error",
+            code: "validation_rejected",
+            detail: "replay_results_rejected:damage_check_failed:6/24",
+          },
+        }}
+        onScanReplay={vi.fn()}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("服务端回放字段校验未通过");
+    expect(bar.textContent).toContain("(damage_check_failed:6/24)");
+    expect(bar.textContent).not.toContain("replay_results_rejected:");
+
+    rerender(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "error",
+            code: "corrupt_replay",
+            detail: "internal_raw_error_should_not_leak",
+          },
+        }}
+        onScanReplay={vi.fn()}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+
+    const barAfter = screen.getByTestId("replay-enrichment-bar");
+    expect(barAfter.textContent).toContain("Failed to parse replay file");
+    expect(barAfter.textContent).not.toContain("internal_raw_error_should_not_leak");
+  });
+});

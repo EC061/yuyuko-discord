@@ -16,6 +16,7 @@ from wows_bot.config import Language, Realm, Settings, normalize_realm
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import AccountAlreadyBoundError, Repository, ShipMeta
 from wows_bot.i18n import I18n
+from wows_bot.services.festive.service import FestiveService
 from wows_bot.services.queries import (
     AmbiguousShipError,
     HiddenProfileError,
@@ -23,6 +24,7 @@ from wows_bot.services.queries import (
     QueryService,
 )
 from wows_bot.services.renderer import CardRenderer
+from wows_bot.services.wg_auth import WgAuthError, WgAuthService
 
 MENTION_RE = re.compile(r"<@!?(\d+)>")
 
@@ -40,6 +42,31 @@ _ME_PROMOTABLE_SUBCOMMANDS = frozenset(
         "track",
         "追踪",
         "推送",
+        "snow",
+        "snowflake",
+        "扫雪",
+        "圣诞扫雪",
+        "santa",
+        "pool",
+        "船池",
+        "圣诞船池",
+    }
+)
+_DM_ALLOWED_CMDS = frozenset(
+    {
+        "wgauth",
+        "授权",
+        "wg授权",
+        "snow",
+        "snowflake",
+        "扫雪",
+        "圣诞扫雪",
+        "santa",
+        "pool",
+        "船池",
+        "圣诞船池",
+        "help",
+        "帮助",
     }
 )
 _CHANNEL_BIND_CMDS = frozenset({"channel", "setchannel", "设置频道"})
@@ -76,11 +103,14 @@ class WoWSDiscordBot(discord.Client):
         i18n: I18n,
         queries: QueryService | None = None,
         accounts_repo: AccountsRepository | None = None,
+        wg_auth: WgAuthService | None = None,
+        festive: FestiveService | None = None,
         on_ready_hook=None,
     ) -> None:
         intents = discord.Intents.default()
         intents.guilds = True
         intents.guild_messages = True
+        intents.dm_messages = True
         intents.message_content = True
         super().__init__(
             intents=intents,
@@ -95,12 +125,18 @@ class WoWSDiscordBot(discord.Client):
         self.yuyuko_rank = yuyuko_rank
         self.renderer = renderer
         self.i18n = i18n
-        self.queries = queries or QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank)
+        self.queries = queries or QueryService(
+            repo=repo, wg=wg, yuyuko_rank=yuyuko_rank, accounts_repo=accounts_repo
+        )
         self.accounts_repo = accounts_repo
+        self.wg_auth = wg_auth
+        self.festive = festive
         self._on_ready_hook = on_ready_hook
         self._ready_once = False
         self._bot_mention_re: re.Pattern[str] | None = None
         self._cooldowns: dict[str, float] = {}
+        self._wgauth_rate: dict[str, list[float]] = {}
+        self._guild_member_cache: dict[int, tuple[bool, float]] = {}
 
     def is_gateway_healthy(self) -> bool:
         return not self.is_closed() and self.is_ready()
@@ -164,10 +200,45 @@ class WoWSDiscordBot(discord.Client):
         account = self.accounts_repo.get_account_by_discord_id(user_id)
         return account is not None and not account.is_active
 
-    def _should_accept_channel(self, message: discord.Message, first_token: str) -> bool:
-        """Enforce guild-only, default-guild, and bound-channel restrictions."""
-        if message.guild is None:
+    async def _is_member_of_default_guild(self, user_id: int) -> bool:
+        if not self.settings.default_guild_id:
+            return True
+        guild = self.get_guild(int(self.settings.default_guild_id))
+        if guild is None:
             return False
+        if guild.get_member(user_id) is not None:
+            return True
+        now = time.monotonic()
+        cached = self._guild_member_cache.get(user_id)
+        if cached is not None and cached[1] > now:
+            return cached[0]
+        is_member = False
+        try:
+            member = await guild.fetch_member(user_id)
+            is_member = member is not None
+        except (discord.NotFound, discord.HTTPException):
+            is_member = False
+        if len(self._guild_member_cache) > 2000:
+            self._guild_member_cache.clear()
+        self._guild_member_cache[user_id] = (is_member, now + 300.0)
+        return is_member
+
+    def _should_accept_channel(self, message: discord.Message, first_token: str) -> bool:
+        """Synchronous channel & DM-allowlist gate (preserved for backward-compat callers & tests)."""
+        if message.guild is None:
+            if first_token not in _DM_ALLOWED_CMDS:
+                return False
+            if self.settings.registration_mode == "guild_or_invite" and self.settings.default_guild_id:
+                guild = self.get_guild(int(self.settings.default_guild_id))
+                if guild is None:
+                    return False
+                if guild.get_member(message.author.id) is not None:
+                    return True
+                cached = self._guild_member_cache.get(message.author.id)
+                if cached is not None and cached[1] > time.monotonic():
+                    return cached[0]
+                return False
+            return True
         guild_id = str(message.guild.id)
         if self.settings.default_guild_id and guild_id != str(self.settings.default_guild_id):
             return False
@@ -180,6 +251,16 @@ class WoWSDiscordBot(discord.Client):
             return True
         # Allow explicit bot admins to rebind the channel from another channel
         return first_token in _CHANNEL_BIND_CMDS and self._is_admin(message)
+
+    async def _should_accept_message_channel(self, message: discord.Message, first_token: str) -> bool:
+        """Full async channel gate: resolves uncached DM senders via guild.fetch_member when intents.members is off."""
+        if message.guild is None:
+            if first_token not in _DM_ALLOWED_CMDS:
+                return False
+            if self.settings.registration_mode == "guild_or_invite":
+                return await self._is_member_of_default_guild(message.author.id)
+            return True
+        return self._should_accept_channel(message, first_token)
 
     def _check_cooldown(self, user_id: str) -> float:
         now = time.monotonic()
@@ -221,10 +302,9 @@ class WoWSDiscordBot(discord.Client):
             return
         if self.user is not None and message.author.id == self.user.id:
             return
-        if message.guild is None:
-            return
         if (
-            self.settings.default_guild_id
+            message.guild is not None
+            and self.settings.default_guild_id
             and str(message.guild.id) != str(self.settings.default_guild_id)
         ):
             return
@@ -241,11 +321,13 @@ class WoWSDiscordBot(discord.Client):
             return
 
         raw_args = content[len(prefix) :].strip()
-        first_token = raw_args.split()[0].lower() if raw_args.split() else ""
-        if not self._should_accept_channel(message, first_token):
+        raw_split = raw_args.split()
+        norm_first, _ = normalize_command_tokens(raw_split)
+        first_token = norm_first or (raw_split[0].lower() if raw_split else "")
+        if not await self._should_accept_message_channel(message, first_token):
             return
 
-        guild_id = str(message.guild.id)
+        guild_id = str(message.guild.id) if message.guild is not None else ""
         user_id = str(message.author.id)
         if self._is_banned_discord_user(user_id):
             return
@@ -480,6 +562,11 @@ class WoWSDiscordBot(discord.Client):
             )
             return
 
+        # --- Wargaming OpenID read-only port auth (caller-only; ignores @mentions) ---
+        if cmd in ("wgauth", "授权", "wg授权"):
+            await self._handle_wgauth(message, rest, user_id, lang, prefix)
+            return
+
         # --- Heavy / render commands: apply per-user cooldown ---
         remaining = self._check_cooldown(user_id)
         if remaining > 0:
@@ -655,6 +742,20 @@ class WoWSDiscordBot(discord.Client):
             )
             return
 
+        # --- Holiday Snowflakes (`wws snow`) & Santa Ship Pool (`wws santa`) ---
+        if cmd in ("snow", "snowflake", "扫雪", "圣诞扫雪", "santa", "pool", "船池", "圣诞船池"):
+            is_santa = cmd in ("santa", "pool", "船池", "圣诞船池")
+            await self._handle_festive_card(
+                message,
+                rest=rest,
+                user_id=user_id,
+                mentioned_user_id=mentioned_user_id,
+                lang=lang,
+                prefix=prefix,
+                is_santa=is_santa,
+            )
+            return
+
         # --- Default: Player overview (`wws me` or `wws <realm> <nickname>`) ---
         query_tokens = [] if cmd in _SELF_TOKENS else tokens
         resolved = await self._resolve_target_account(query_tokens, read_target_uid, lang)
@@ -741,3 +842,263 @@ class WoWSDiscordBot(discord.Client):
             choices = "\n".join(f"• T{m.tier} {m.name_zh} ({m.name_en})" for m in exc.matches)
             await self._safe_reply(message, self.i18n.t("bot.ship_multiple", lang=lang, choices=choices))
             return None
+
+    def _wgauth_rate_remaining(self, user_id: str) -> float:
+        now = time.monotonic()
+        window = 600.0
+        stamps = [t for t in self._wgauth_rate.get(user_id, []) if now - t < window]
+        self._wgauth_rate[user_id] = stamps
+        if len(stamps) >= 3:
+            return max(1.0, window - (now - stamps[0]))
+        return 0.0
+
+    def _record_wgauth_dm_sent(self, user_id: str) -> None:
+        now = time.monotonic()
+        stamps = [t for t in self._wgauth_rate.get(user_id, []) if now - t < 600.0]
+        stamps.append(now)
+        self._wgauth_rate[user_id] = stamps
+
+    async def _handle_wgauth(
+        self,
+        message: discord.Message,
+        rest: list[str],
+        user_id: str,
+        lang: Language,
+        prefix: str,
+    ) -> None:
+        if self.wg_auth is None or not self.wg_auth.enabled:
+            await self._safe_reply(message, self.i18n.t("bot.wgauth_disabled", lang=lang))
+            return
+
+        sub = rest[0].lower() if rest else ""
+
+        if sub in ("confirm", "确认"):
+            if len(rest) < 2:
+                await self._safe_reply(message, self.i18n.t("bot.wgauth_usage", lang=lang, prefix=prefix))
+                return
+            try:
+                saved = await self.wg_auth.confirm_discord_by_code(
+                    discord_user_id=user_id,
+                    confirm_code=rest[1],
+                )
+            except WgAuthError as exc:
+                await self._safe_reply(
+                    message,
+                    self.i18n.t("bot.wgauth_confirm_failed", lang=lang, code=exc.code, prefix=prefix),
+                )
+                return
+            await self._safe_reply(
+                message,
+                self.i18n.t(
+                    "bot.wgauth_confirmed",
+                    lang=lang,
+                    realm=self.i18n.t(f"realms.{saved['realm']}", lang=lang),
+                    nickname=_sanitize_echo(str(saved["nickname"])),
+                    prefix=prefix,
+                ),
+            )
+            return
+
+        if sub in ("status", "list", "状态", "列表"):
+            auths = self.wg_auth.list_authorizations(owner_key=user_id, fallback_owner_key=None)
+            if not auths:
+                await self._safe_reply(message, self.i18n.t("bot.wgauth_none", lang=lang, prefix=prefix))
+                return
+            lines = []
+            for a in auths:
+                realm_lbl = self.i18n.t(f"realms.{a['realm']}", lang=lang)
+                ro = ("（只读）" if lang == "zh" else " (read-only)") if a.get("read_only") else ""
+                if lang == "zh":
+                    lines.append(
+                        f"• **{realm_lbl}** `{_sanitize_echo(str(a['nickname']))}` "
+                        f"— 状态: `{a['status']}` · 剩余 `{a['expires_in_days']}` 天{ro}"
+                    )
+                else:
+                    lines.append(
+                        f"• **{realm_lbl}** `{_sanitize_echo(str(a['nickname']))}` "
+                        f"— status: `{a['status']}` · expires in `{a['expires_in_days']}d`{ro}"
+                    )
+            await self._safe_reply(message, "\n".join(lines))
+            return
+
+        if sub in ("revoke", "解除", "取消", "remove"):
+            auths = self.wg_auth.list_authorizations(owner_key=user_id, fallback_owner_key=None)
+            if not auths:
+                await self._safe_reply(message, self.i18n.t("bot.wgauth_none", lang=lang, prefix=prefix))
+                return
+            filter_tok = rest[1].lower() if len(rest) > 1 else ""
+            targets = list(auths)
+            if filter_tok and filter_tok != "all":
+                f_realm = normalize_realm(filter_tok)
+                if f_realm is not None:
+                    targets = [a for a in auths if a["realm"] == f_realm]
+                elif filter_tok.isdigit():
+                    targets = [a for a in auths if int(a["account_id"]) == int(filter_tok)]
+                else:
+                    targets = [a for a in auths if str(a["nickname"]).lower() == filter_tok]
+            elif not filter_tok and len(auths) > 1:
+                default_b = self.repo.get_default_binding(user_id)
+                matched = (
+                    [
+                        a
+                        for a in auths
+                        if a["realm"] == default_b.realm and int(a["account_id"]) == default_b.account_id
+                    ]
+                    if default_b is not None
+                    else []
+                )
+                if len(matched) == 1:
+                    targets = matched
+                else:
+                    await self._safe_reply(
+                        message, self.i18n.t("bot.wgauth_revoke_ambiguous", lang=lang, prefix=prefix)
+                    )
+                    return
+
+            if not targets:
+                await self._safe_reply(message, self.i18n.t("bot.wgauth_none", lang=lang, prefix=prefix))
+                return
+
+            revoked_msgs: list[str] = []
+            for item in targets:
+                try:
+                    await self.wg_auth.revoke_authorization(
+                        owner_key=user_id,
+                        fallback_owner_key=None,
+                        realm=item["realm"],
+                        wg_account_id=int(item["account_id"]),
+                        audit_actor_id=f"discord:{user_id}",
+                    )
+                except WgAuthError as exc:
+                    await self._safe_reply(message, f"⚠️ `{exc.code}`")
+                    return
+                revoked_msgs.append(
+                    self.i18n.t(
+                        "bot.wgauth_revoked",
+                        lang=lang,
+                        realm=self.i18n.t(f"realms.{item['realm']}", lang=lang),
+                        nickname=_sanitize_echo(str(item["nickname"])),
+                    )
+                )
+            await self._safe_reply(message, "\n".join(revoked_msgs))
+            return
+
+        # Default: start Discord DM auth flow (`wws wgauth [na|eu|asia]`)
+        realm: Realm | None = None
+        if rest:
+            realm = normalize_realm(rest[0])
+            if realm is None:
+                await self._safe_reply(message, self.i18n.t("bot.wgauth_usage", lang=lang, prefix=prefix))
+                return
+        if realm is None:
+            default_b = self.repo.get_default_binding(user_id)
+            realm = default_b.realm if default_b is not None else "na"
+
+        wait_s = self._wgauth_rate_remaining(user_id)
+        if wait_s > 0:
+            await self._safe_reply(
+                message,
+                self.i18n.t("bot.cooldown_active", lang=lang, seconds=max(1, int(round(wait_s)))),
+            )
+            return
+
+        try:
+            ticket, auth_url, _confirm_code = self.wg_auth.create_discord_ticket(
+                discord_user_id=user_id,
+                discord_username=str(message.author),
+                realm=realm,
+            )
+        except WgAuthError as exc:
+            await self._safe_reply(message, f"⚠️ `{exc.code}`")
+            return
+
+        dm_text = self.i18n.t(
+            "bot.wgauth_dm_body",
+            lang=lang,
+            realm=self.i18n.t(f"realms.{realm}", lang=lang),
+            url=auth_url,
+            prefix=prefix,
+        )
+        try:
+            await message.author.send(dm_text)
+        except (discord.Forbidden, discord.HTTPException):
+            self.wg_auth.discard_discord_ticket(ticket)
+            await self._safe_reply(message, self.i18n.t("bot.wgauth_dm_failed", lang=lang, prefix=prefix))
+            return
+
+        self._record_wgauth_dm_sent(user_id)
+        if message.guild is not None:
+            await self._safe_reply(message, self.i18n.t("bot.wgauth_dm_sent", lang=lang))
+
+    async def _handle_festive_card(
+        self,
+        message: discord.Message,
+        *,
+        rest: list[str],
+        user_id: str,
+        mentioned_user_id: str | None,
+        lang: Language,
+        prefix: str,
+        is_santa: bool,
+    ) -> None:
+        if self.festive is None:
+            await self._safe_reply(message, self.i18n.t("bot.wgauth_disabled", lang=lang))
+            return
+
+        read_target_uid = mentioned_user_id or user_id
+        is_self_query = mentioned_user_id in (None, user_id)
+
+        resolved = await self._resolve_target_account(rest, read_target_uid, lang)
+        if isinstance(resolved, str):
+            # If caller has a WG auth without a manual default binding, use it on bare self-query
+            if is_self_query and not rest and self.wg_auth is not None:
+                auths = self.wg_auth.repo.list_for_owner(user_id)
+                if auths:
+                    resolved = (auths[0].realm, auths[0].wg_account_id, auths[0].nickname)
+                else:
+                    await self._safe_reply(message, resolved)
+                    return
+            else:
+                await self._safe_reply(message, resolved)
+                return
+
+        realm, aid, nick = resolved
+        # Strict caller-only privacy gate: allow private port ONLY when caller owns the WG auth for (realm, aid)
+        caller_owns_target = bool(
+            is_self_query
+            and self.wg_auth is not None
+            and self.wg_auth.repo.get_for_owner(user_id, realm, aid) is not None
+        )
+        clan_tag: str | None = None
+        try:
+            clan = await self.wg.get_account_clan(realm, aid)
+            if isinstance(clan, dict) and clan.get("tag"):
+                clan_tag = str(clan["tag"])
+        except WGApiError:
+            clan_tag = None
+
+        snapshot = await self.festive.build_snapshot(
+            realm=realm,
+            account_id=aid,
+            nickname=nick,
+            clan_tag=clan_tag,
+            caller_owner_key=user_id if caller_owns_target else None,
+            caller_fallback_owner_key=None,
+            allow_private=caller_owns_target,
+            include_wallet=False,  # NEVER render private wallet values on Discord cards
+        )
+
+        target_info = snapshot.get("target") or {}
+        if target_info.get("mode") != "authorized" and target_info.get("hidden_profile"):
+            await self._safe_reply(
+                message,
+                self.i18n.t("bot.hidden_profile", lang=lang, nickname=_sanitize_echo(nick)),
+            )
+            return
+
+        if is_santa:
+            img = await self.renderer.render_santa_pool_card(snapshot, lang=lang)
+            await self._send_image_reply(message, img, f"santa_{realm}_{aid}")
+        else:
+            img = await self.renderer.render_snowflake_card(snapshot, lang=lang)
+            await self._send_image_reply(message, img, f"snow_{realm}_{aid}")

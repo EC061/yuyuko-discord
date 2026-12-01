@@ -552,6 +552,52 @@ class AccountsRepository:
                 )
             tx.execute("DELETE FROM user_preferences WHERE discord_user_id = ?", [synthetic_owner])
 
+            # Reconcile canonical owner_key on festive preferences & WG authorizations (v7)
+            discord_fpref = tx.query(
+                "SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?",
+                [did],
+            )
+            app_fpref = tx.query(
+                "SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?",
+                [synthetic_owner],
+            )
+            if not discord_fpref and app_fpref:
+                tx.execute(
+                    """
+                    INSERT INTO user_festive_preferences (owner_key, preferred_currency, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(owner_key) DO NOTHING
+                    """,
+                    [did, str(app_fpref[0]["preferred_currency"]), now],
+                )
+            tx.execute("DELETE FROM user_festive_preferences WHERE owner_key = ?", [synthetic_owner])
+            if merged_from_id:
+                tx.execute(
+                    "DELETE FROM user_festive_preferences WHERE owner_key = ?",
+                    [f"app:{merged_from_id}"],
+                )
+
+            rekey_sources = [synthetic_owner]
+            if merged_from_id:
+                rekey_sources.append(f"app:{merged_from_id}")
+            for src_key in rekey_sources:
+                rekeyed = tx.query(
+                    "SELECT id FROM wg_authorizations WHERE owner_key = ?",
+                    [src_key],
+                )
+                if rekeyed:
+                    tx.execute(
+                        "UPDATE wg_authorizations SET owner_key = ?, updated_at = ? WHERE owner_key = ?",
+                        [did, now, src_key],
+                    )
+                    self._write_audit_tx(
+                        tx,
+                        app_account_id,
+                        "wg_auth_rekeyed",
+                        {"from_owner_key": src_key, "to_owner_key": did, "count": len(rekeyed)},
+                        now,
+                    )
+
             # Migrate app:<id> WoWS bindings -> discord_user_id with strictly ONE is_default=1
             discord_existing_default = tx.query(
                 "SELECT id FROM user_bindings WHERE discord_user_id = ? AND is_default = 1 ORDER BY updated_at DESC LIMIT 1",
@@ -659,6 +705,20 @@ class AccountsRepository:
                     """,
                     [synthetic_owner, pref[0]["lang"], now],
                 )
+            fpref = tx.query(
+                "SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?",
+                [old_did],
+            )
+            if fpref:
+                tx.execute(
+                    """
+                    INSERT OR REPLACE INTO user_festive_preferences (owner_key, preferred_currency, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    [synthetic_owner, fpref[0]["preferred_currency"], now],
+                )
+            # Note: wg_authorizations remain on old_did (same contract as user_bindings);
+            # desktop loses access immediately and shows "re-authorize". Never duplicate token rows.
 
             tx.execute(
                 """
@@ -821,9 +881,18 @@ class AccountsRepository:
             tx.execute("DELETE FROM email_action_tokens WHERE account_id = ?", [app_account_id])
             tx.execute("DELETE FROM app_follows WHERE app_account_id = ?", [app_account_id])
             tx.execute("DELETE FROM live_matches WHERE owner_account_id = ?", [app_account_id])
-            # Delete ONLY synthetic desktop-only bindings/prefs; strictly preserve real Discord user rows!
+            # Delete ONLY synthetic desktop-only bindings/prefs/WG auths; strictly preserve real Discord user rows!
             tx.execute("DELETE FROM user_bindings WHERE discord_user_id = ?", [synthetic_owner])
             tx.execute("DELETE FROM user_preferences WHERE discord_user_id = ?", [synthetic_owner])
+            tx.execute("DELETE FROM user_festive_preferences WHERE owner_key = ?", [synthetic_owner])
+            tx.execute(
+                """
+                DELETE FROM wg_private_snapshots
+                WHERE authorization_id IN (SELECT id FROM wg_authorizations WHERE owner_key = ?)
+                """,
+                [synthetic_owner],
+            )
+            tx.execute("DELETE FROM wg_authorizations WHERE owner_key = ?", [synthetic_owner])
             tx.execute("DELETE FROM app_accounts WHERE id = ?", [app_account_id])
             self._write_audit_tx(tx, app_account_id, "admin_delete_account", snapshot, now)
             return snapshot
@@ -1613,6 +1682,7 @@ class AccountsRepository:
                     deadline_at = excluded.deadline_at,
                     status = excluded.status,
                     outcome = excluded.outcome,
+                    rating_model_version = excluded.rating_model_version,
                     coverage_json = excluded.coverage_json,
                     summary_json = excluded.summary_json,
                     players_json = excluded.players_json,
@@ -1648,8 +1718,120 @@ class AccountsRepository:
             with self.db.transaction() as new_tx:
                 _write(new_tx)
 
-    def get_live_match_for_owner(self, match_id: str, owner_account_id: str) -> dict[str, Any] | None:
-        rows = self.db.query(
+    def upsert_player_match_scores(self, rows: list[dict[str, Any]]) -> int:
+        """Persist normalized public score fields for each player and match."""
+        if not rows:
+            return 0
+        with self.db.transaction() as tx:
+            for row in rows:
+                tx.execute(
+                    """
+                    INSERT INTO radar_player_match_scores (
+                        realm, roster_key, arena_unique_id, account_id, model_version,
+                        played_at, ship_id, ship_type, tier, mode, signal_tier,
+                        actual_raw_xp, actual_base_xp, actual_impact_pr, actual_classic_pr,
+                        actual_rating_v2, lobby_median_raw_xp, short_game, is_afk, snapshot_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(realm, roster_key, arena_unique_id, account_id, model_version)
+                    DO UPDATE SET
+                        played_at = excluded.played_at,
+                        ship_id = excluded.ship_id,
+                        ship_type = excluded.ship_type,
+                        tier = excluded.tier,
+                        mode = excluded.mode,
+                        signal_tier = excluded.signal_tier,
+                        actual_raw_xp = excluded.actual_raw_xp,
+                        actual_base_xp = excluded.actual_base_xp,
+                        actual_impact_pr = excluded.actual_impact_pr,
+                        actual_classic_pr = excluded.actual_classic_pr,
+                        actual_rating_v2 = excluded.actual_rating_v2,
+                        lobby_median_raw_xp = excluded.lobby_median_raw_xp,
+                        short_game = excluded.short_game,
+                        is_afk = excluded.is_afk,
+                        snapshot_id = excluded.snapshot_id
+                    """,
+                    [
+                        str(row["realm"]),
+                        str(row["roster_key"]),
+                        int(row.get("arena_unique_id") or 0),
+                        int(row["account_id"]),
+                        str(row.get("model_version") or "v2"),
+                        int(row["played_at"]),
+                        int(row["ship_id"]),
+                        str(row.get("ship_type") or ""),
+                        int(row.get("tier") or 0),
+                        str(row.get("mode") or "pvp"),
+                        str(row["signal_tier"]),
+                        row.get("actual_raw_xp"),
+                        row.get("actual_base_xp"),
+                        row.get("actual_impact_pr"),
+                        row.get("actual_classic_pr"),
+                        row.get("actual_rating_v2"),
+                        row.get("lobby_median_raw_xp"),
+                        int(bool(row.get("short_game"))),
+                        int(bool(row.get("is_afk"))),
+                        row.get("snapshot_id"),
+                    ],
+                )
+        return len(rows)
+
+    def delete_player_match_scores(self, realm: str, account_id: int) -> int:
+        """Purge stored score observations for a player whose profile is hidden."""
+        with self.db.transaction() as tx:
+            cur = tx.execute(
+                "DELETE FROM radar_player_match_scores WHERE realm = ? AND account_id = ?",
+                [realm, int(account_id)],
+            )
+            return int(cur.rowcount or 0)
+
+    def get_player_match_scores(
+        self,
+        realm: str,
+        account_id: int,
+        *,
+        mode: str | None = None,
+        model_version: str = "v2",
+        since_ts: int | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        filters = ["realm = ?", "account_id = ?", "model_version = ?"]
+        params: list[Any] = [realm, account_id, model_version]
+        if mode is not None:
+            filters.append("mode = ?")
+            params.append(mode)
+        if since_ts is not None:
+            filters.append("played_at >= ?")
+            params.append(since_ts)
+        return self.db.query(
+            f"""
+            WITH ranked AS (
+                SELECT rowid AS score_id, ROW_NUMBER() OVER (
+                    PARTITION BY arena_unique_id,
+                                 CASE WHEN arena_unique_id = 0 THEN roster_key END
+                    ORDER BY CASE signal_tier
+                                 WHEN 'replay_verified' THEN 0 WHEN 'api_exact' THEN 1 ELSE 2
+                             END, played_at DESC, roster_key
+                ) AS position
+                FROM radar_player_match_scores
+                WHERE {" AND ".join(filters)}
+            )
+            SELECT s.realm, s.roster_key, s.arena_unique_id, s.account_id, s.model_version,
+                   s.played_at, s.ship_id, s.ship_type, s.tier, s.mode, s.signal_tier,
+                   s.actual_raw_xp, s.actual_base_xp, s.actual_impact_pr, s.actual_classic_pr,
+                   s.actual_rating_v2, s.lobby_median_raw_xp, s.short_game, s.is_afk, s.snapshot_id
+            FROM ranked r JOIN radar_player_match_scores s ON s.rowid = r.score_id
+            WHERE r.position = 1
+            ORDER BY s.played_at DESC, s.arena_unique_id DESC, s.roster_key
+            LIMIT ?
+            """,
+            [*params, max(0, limit)],
+        )
+
+    def get_live_match_for_owner(
+        self, match_id: str, owner_account_id: str, *, tx: Any | None = None
+    ) -> dict[str, Any] | None:
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
             "SELECT * FROM live_matches WHERE id = ? AND owner_account_id = ?",
             [match_id, owner_account_id],
         )
@@ -1671,6 +1853,56 @@ class AccountsRepository:
             [owner_account_id, max(1, min(100, limit))],
         )
         return [self._decode_live_match(r) for r in rows]
+
+    def list_recent_live_matches_for_owner(
+        self, owner_account_id: str, realm: str, *, since: int, until: int, tx: Any | None = None
+    ) -> list[dict[str, Any]]:
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
+            """
+            SELECT * FROM live_matches
+            WHERE owner_account_id = ? AND realm = ? AND started_at >= ? AND started_at <= ?
+            ORDER BY started_at DESC LIMIT 50
+            """,
+            [owner_account_id, realm, since, until],
+        )
+        return [self._decode_live_match(r) for r in rows]
+
+    def owner_has_attached_arena(
+        self,
+        owner_account_id: str,
+        realm: str,
+        arena_unique_id: int,
+        *,
+        exclude_match_id: str,
+        tx: Any | None = None,
+    ) -> bool:
+        """True if `owner_account_id` already has a different match in `realm` bound to `arena_unique_id`."""
+        if arena_unique_id <= 0:
+            return False
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
+            """
+            SELECT id, coverage_json FROM live_matches
+            WHERE owner_account_id = ? AND realm = ? AND id != ?
+              AND coverage_json LIKE '%"replay_arena_unique_id"%'
+            ORDER BY started_at DESC LIMIT 200
+            """,
+            [owner_account_id, realm, exclude_match_id],
+        )
+        for r in rows:
+            try:
+                cov = json.loads(r["coverage_json"])
+            except ValueError:
+                continue
+            existing = cov.get("replay_arena_unique_id")
+            if existing is not None:
+                try:
+                    if int(existing) == int(arena_unique_id):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False
 
     def list_recent_live_matches(
         self, realm: str, *, since: int, until: int | None = None
@@ -1746,12 +1978,14 @@ class AccountsRepository:
         constants_build: int,
         incoming: dict[str, Any],
         merger: Callable[[dict[str, Any] | None, dict[str, Any]], dict[str, Any]],
+        tx: Any | None = None,
     ) -> dict[str, Any]:
         """Atomically read, merge private earnings, and persist replay results in one SQLite transaction."""
         now = int(time.time())
         arena_id = int(arena_unique_id)
-        with self.db.transaction() as tx:
-            rows = tx.query(
+
+        def _do(cur_tx: Any) -> dict[str, Any]:
+            rows = cur_tx.query(
                 """
                 SELECT results_json, match_started_at FROM radar_replay_results
                 WHERE roster_key = ? AND arena_unique_id = ?
@@ -1765,7 +1999,9 @@ class AccountsRepository:
                 else int(match_started_at)
             )
             merged = merger(existing, incoming)
-            tx.execute(
+            if existing is not None and merged == existing:
+                return existing
+            cur_tx.execute(
                 """
                 INSERT INTO radar_replay_results (
                     roster_key, arena_unique_id, realm, match_started_at, game_build, constants_build,
@@ -1788,6 +2024,11 @@ class AccountsRepository:
                 ],
             )
             return merged
+
+        if tx is not None:
+            return _do(tx)
+        with self.db.transaction() as new_tx:
+            return _do(new_tx)
 
     def save_replay_results(
         self,
@@ -1826,7 +2067,9 @@ class AccountsRepository:
                 ],
             )
 
-    def prune_account_tables(self, *, live_match_days: int = 60, name_cache_days: int = 30) -> None:
+    def prune_account_tables(
+        self, *, live_match_days: int = 60, name_cache_days: int = 30, player_match_score_days: int = 180
+    ) -> None:
         now = int(time.time())
         with self.db.transaction() as tx:
             tx.execute(
@@ -1848,6 +2091,10 @@ class AccountsRepository:
             tx.execute(
                 "DELETE FROM radar_replay_results WHERE created_at < ?",
                 [now - live_match_days * 86400],
+            )
+            tx.execute(
+                "DELETE FROM radar_player_match_scores WHERE played_at < ?",
+                [now - player_match_score_days * 86400],
             )
 
     @staticmethod

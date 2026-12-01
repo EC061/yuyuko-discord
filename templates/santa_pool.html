@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https://*.wgcdn.co https://*.gcdn.co https://*.worldofwarships.com https://*.worldofwarships.eu https://*.worldofwarships.asia;" />
+  <style>{{ base_css | safe }}
+    .auth-pill { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; padding:4px 10px; border-radius:999px; }
+    .auth-ok { background:#dcfce7; color:#166534; border:1px solid #86efac; }
+    .auth-est { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; }
+    .prog-bar-wrap { height:12px; background:#e2e8f0; border-radius:999px; overflow:hidden; margin-top:8px; }
+    .prog-bar-fill { height:100%; background:#0d9488; border-radius:999px; }
+    .pool-strip { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:14px; }
+    .pool-box { background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:12px 14px; min-width:0; }
+    .pool-head { display:flex; justify-content:space-between; align-items:center; font-size:13px; font-weight:800; color:#0f172a; }
+    .rate-line { font-size:12px; color:#334155; margin-top:6px; font-variant-numeric:tabular-nums; }
+    .boost-pill { display:inline-block; background:#dbeafe; color:#1d4ed8; font-weight:800; font-size:11px; padding:1px 6px; border-radius:999px; margin-left:4px; }
+    .done-pill { display:inline-block; background:#dcfce7; color:#166534; font-weight:800; font-size:11px; padding:2px 8px; border-radius:999px; }
+    .chip-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin-top:10px; }
+    .ship-chip { background:#fff; border:1px solid #cbd5e1; border-radius:8px; padding:5px 8px; display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:11px; min-width:0; }
+    .ship-chip-name { font-weight:700; color:#0f172a; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .acq-tag { font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; white-space:nowrap; }
+    .acq-coal { background:#ccfbf1; color:#0f766e; }
+    .acq-dub { background:#fef3c7; color:#b45309; }
+    .acq-crate { background:#fee2e2; color:#b91c1c; }
+    .verdict-row { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-top:14px; }
+    .verdict-box { background:#eff6ff; border:1px solid #bfdbfe; border-radius:10px; padding:10px 12px; font-size:12px; }
+    .verdict-title { font-weight:800; color:#1e3a8a; margin-bottom:4px; }
+  </style>
+</head>
+<body>
+  <div class="card-root">
+    <div class="top-stripe"></div>
+    <div class="card-inner">
+      <div class="masthead">
+        <div class="identity-block">
+          <div class="brand-eyebrow">
+            <span class="brand-dot"></span>
+            <span>{{ t("cards.brand_name") }} · {{ t("cards.festive_santa_title") }} ({{ snap.season.patch }})</span>
+          </div>
+          <div class="title-row">
+            {% if snap.target.clan_tag %}<span class="clan-tag">[{{ snap.target.clan_tag }}]</span>{% endif %}
+            <span class="player-name">{{ snap.target.nickname }}</span>
+            <span class="realm-pill">{{ t("realms." + snap.target.realm) }}</span>
+            {% if snap.target.mode == "authorized" and not snap.target.stale %}
+              <span class="auth-pill auth-ok">{{ t("cards.festive_auth_verified") }}</span>
+            {% elif snap.target.mode == "authorized" and snap.target.stale %}
+              <span class="auth-pill auth-est">{{ t("cards.festive_auth_stale") }}</span>
+            {% else %}
+              <span class="auth-pill auth-est">{{ t("cards.festive_auth_estimate") }}</span>
+            {% endif %}
+          </div>
+          <div class="meta-line">
+            {{ "已拥有" if lang == "zh" else "Owned" }} {{ snap.santa_pool.owned_ships }} / {{ snap.santa_pool.total_ships }} ({{ snap.santa_pool.progress_pct }}%) ·
+            {{ "剩余" if lang == "zh" else "Remaining" }} {{ snap.santa_pool.remaining_ships }}
+          </div>
+        </div>
+        <div class="police-crest">
+          {% if brand_icon_uri %}<img class="crest-badge-img" src="{{ brand_icon_uri }}" alt="" />{% endif %}
+          <div class="crest-text">
+            <span class="crest-title">{{ t("cards.brand_name") }}</span>
+            <span class="crest-sub">{{ t("cards.brand_tagline") }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="prog-bar-wrap">
+        <div class="prog-bar-fill" style="width:{{ snap.santa_pool.progress_pct }}%"></div>
+      </div>
+
+      <div class="pool-strip">
+        {% for p in pool_cards %}
+          <div class="pool-box">
+            <div class="pool-head">
+              <span>{{ p.title }}</span>
+              <span>{{ p.owned }}/{{ p.total }}</span>
+            </div>
+            <div class="rate-line">
+              {% if p.exhausted %}
+                <span class="done-pill">{{ "✓ 已搬空 · 概率按比例分摊" if lang == "zh" else "✓ Cleared · Rolled Over" }}</span>
+              {% else %}
+                Ultra: {{ "%.1f"|format(p.ultra_base * 100) }}% → <strong>{{ "%.2f"|format(p.ultra_eff * 100) }}%</strong>
+                {% if p.ultra_mult > 1.01 %}<span class="boost-pill">↑{{ "%.2f"|format(p.ultra_mult) }}×</span>{% endif %}
+                <br />
+                Mega: {{ "%.1f"|format(p.mega_base * 100) }}% → <strong>{{ "%.2f"|format(p.mega_eff * 100) }}%</strong>
+              {% endif %}
+            </div>
+            {% if p.top_unowned %}
+              <div class="chip-grid">
+                {% for s in p.top_unowned %}
+                  <div class="ship-chip">
+                    <span class="ship-chip-name">T{{ s.tier }} {{ s.name_zh if lang == "zh" else s.name_en }}</span>
+                    {% if s.acquisition.armory_coal %}
+                      <span class="acq-tag acq-coal">{{ (s.acquisition.armory_coal // 1000) }}k</span>
+                    {% elif s.acquisition.armory_doubloons %}
+                      <span class="acq-tag acq-dub">{{ "{:,}".format(s.acquisition.armory_doubloons) }}</span>
+                    {% else %}
+                      <span class="acq-tag acq-crate">{{ "箱" if lang == "zh" else "Crate" }}</span>
+                    {% endif %}
+                  </div>
+                {% endfor %}
+              </div>
+            {% endif %}
+            {% if p.overflow > 0 %}
+              <div style="font-size:11px;color:#64748b;margin-top:8px;">
+                +{{ p.overflow }} {{ "艘未拥有（煤炭" if lang == "zh" else "more unowned (Coal" }} {{ p.overflow_coal }} / {{ "达布隆" if lang == "zh" else "Dub" }} {{ p.overflow_dub }})
+              </div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-box">
+          <div class="verdict-title">{{ "1. 煤炭优先清池" if lang == "zh" else "1. Coal Scrub First" }}</div>
+          <div>{{ verdict.coal_summary }}</div>
+        </div>
+        <div class="verdict-box">
+          <div class="verdict-title">{{ "2. 低价达布隆回本线" if lang == "zh" else "2. Direct Dub Cutoff" }}</div>
+          <div>{{ verdict.dub_summary }}</div>
+        </div>
+        <div class="verdict-box">
+          <div class="verdict-title">{{ "3. 免费扫雪礼券" if lang == "zh" else "3. Free Festive Tokens" }}</div>
+          <div>{{ verdict.token_summary }}</div>
+        </div>
+      </div>
+
+      <div class="footer">
+        <span>{{ t("cards.brand_name") }} · {{ snap.season.title_zh if lang == "zh" else snap.season.title_en }}</span>
+        <span>{{ "完整互动模拟与最优预算规划请打开桌面端「扫雪与船池」" if lang == "zh" else "Open Desktop App → Festive & Santa for full simulator & optimizer" }}</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

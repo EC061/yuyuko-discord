@@ -39,12 +39,29 @@
         </div>
       </div>
 
-      <div class="pr-hero" style="--pr-color: {{ view.summary.pr_color }};">
+      {% set r_ship_norm = view.summary.ship_norm_pr if view.summary.ship_norm_pr is defined and view.summary.ship_norm_pr else None %}
+      {% set r_primary_pr = r_ship_norm if r_ship_norm else view.summary.pr %}
+      {% set r_pr_col = (r_ship_norm | pr_color) if r_ship_norm else view.summary.pr_color %}
+      {% set r_pr_tier = (view.summary.ship_norm_pr_tier_key if view.summary.ship_norm_pr_tier_key is defined and view.summary.ship_norm_pr_tier_key else (r_ship_norm | pr_tier_key)) if r_ship_norm else view.summary.pr_tier_key %}
+      {% set r_rating = view.summary.impact_rating if view.summary.impact_rating is defined and view.summary.impact_rating is not none else (r_primary_pr | rating_from_pr) %}
+      {% set r_rating_col = view.summary.impact_rating_color | default(r_rating | rating_color) %}
+      <div class="pr-hero" style="--pr-color: {{ r_pr_col }};">
         <div class="pr-hero-left">
-          <div class="pr-score-big">{{ view.summary.pr }}</div>
+          <div class="rating-pill" style="--rating-color: {{ r_rating_col }};">
+            <span class="rating-pill-val">{{ "%.1f" | format(r_rating) }}</span>
+            <span class="rating-pill-lbl">{{ t("cards.impact_rating") }}</span>
+          </div>
+          <div class="pr-score-big">{{ r_primary_pr | intcomma }}</div>
           <div class="pr-meta">
-            <span class="pr-tier-badge">{{ t("pr_ratings." + view.summary.pr_tier_key) }}</span>
-            <span class="pr-next-hint">{{ view.summary.battles }} {{ t("cards.battles") }}</span>
+            <span class="pr-tier-badge">
+              {{ t("cards.ship_norm_pr") if r_ship_norm else t("cards.classic_pr") }} · {{ t("pr_ratings." + r_pr_tier) }}
+            </span>
+            <span class="pr-next-hint">
+              {% if r_ship_norm %}
+                {{ t("cards.classic_pr") }}: <strong>{{ view.summary.pr | intcomma }}</strong> ·
+              {% endif %}
+              {{ view.summary.battles }} {{ t("cards.battles") }}
+            </span>
           </div>
         </div>
         <div class="meta-line">{{ t("cards.recent_days", days=view.days) }}</div>
@@ -59,7 +76,7 @@
         <div class="kpi-card">
           <div class="kpi-label">{{ t("cards.win_rate") }}</div>
           <div class="kpi-value" style="color:{{ view.summary.win_rate_color }};">{{ view.summary.win_rate }}%</div>
-          <div class="kpi-foot">{{ t("cards.avg_xp") }} {{ view.summary.avg_xp | intcomma }}</div>
+          <div class="kpi-foot">{{ t("cards.avg_xp_with_prem") }} {{ view.summary.avg_xp | intcomma }}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">{{ t("cards.avg_damage") }}</div>
@@ -84,12 +101,15 @@
               <th class="num">{{ t("cards.win_rate") }}</th>
               <th class="num">{{ t("cards.avg_damage") }}</th>
               <th class="num">{{ t("cards.avg_frags") }}</th>
-              <th class="num">{{ t("cards.avg_xp") }}</th>
+              <th class="num">{{ t("cards.avg_xp_with_prem") }}</th>
+              <th class="num">{{ t("cards.impact_rating") }}</th>
               <th class="num">{{ t("cards.pr") }}</th>
             </tr>
           </thead>
           <tbody>
             {% for s in view.ships %}
+            {% set s_pr = s.impact_pr if s.impact_pr is defined and s.impact_pr else s.pr %}
+            {% set s_rating = s.impact_rating if s.impact_rating is defined and s.impact_rating is not none else (s_pr | rating_from_pr(s.win_rate)) %}
             <tr>
               <td><span class="tier-tag">{{ s.tier | roman }}</span><strong>{{ s.name }}</strong></td>
               <td class="num">{{ s.battles }}</td>
@@ -97,7 +117,8 @@
               <td class="num">{{ s.avg_damage | intcomma }}</td>
               <td class="num">{{ s.avg_frags }}</td>
               <td class="num">{{ s.avg_xp | intcomma }}</td>
-              <td class="num"><span class="pr-chip" style="background:{{ s.pr_color }};">{{ s.pr }}</span></td>
+              <td class="num"><span class="rating-chip-sm" style="background:{{ s.impact_rating_color | default(s_rating | rating_color) }};">{{ "%.1f" | format(s_rating) }}</span></td>
+              <td class="num"><span class="pr-chip" style="background:{{ s.pr_color }};">{{ s_pr }}</span></td>
             </tr>
             {% endfor %}
           </tbody>
@@ -106,7 +127,7 @@
 
       <div class="footer">
         <span class="footer-brand">{{ t("cards.brand_name") }} · {{ t("cards.footer_generated") }}</span>
-        <span>{{ view.realm | upper }} · AID {{ view.account_id }}</span>
+        <span>{{ t("cards.baseline_exact") }} · {{ view.realm | upper }} · AID {{ view.account_id }}</span>
       </div>
     </div>
   </div>

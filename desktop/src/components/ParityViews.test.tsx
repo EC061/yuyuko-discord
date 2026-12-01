@@ -234,4 +234,56 @@ describe("ParityViews tab isolation", () => {
     await screen.findByText(/between 1 and 365/);
     expect(apiMock.mock.calls.length).toBe(callsBefore);
   });
+
+  it("renders dual Rating + Ship-Norm/Classic PR, Class Summary, Provenance explainer, and Yuyuko rank header", async () => {
+    const richOverview = {
+      ...OVERVIEW_PAYLOAD,
+      pvp: {
+        pr: 1520,
+        ship_norm_pr: 1790,
+        impact_rating: 8.15,
+        win_rate: 56.8,
+        battles: 1200,
+        avg_damage: 84000,
+      },
+      class_summary: [
+        { ship_type: "Destroyer", battles: 420, win_rate: 59.5, avg_damage: 62000, pr: 1680, ship_norm_pr: 1910, impact_rating: 8.6 },
+      ],
+      pr_provenance: { source: "wows_numbers", exact_ships: 138, total_ships: 142, fallback_ships: 4 },
+      replay_impact: { impact_pr: 1980, impact_rating: 8.7, replay_battles: 12, api_battles: 30, provisional: true },
+    };
+
+    apiMock.mockImplementation(async (_m, path: string) => {
+      if (path.startsWith("/api/v1/stats/overview")) return ok(richOverview) as any;
+      if (path.startsWith("/api/v1/stats/ship-rank")) {
+        return ok({
+          ship: { tier: 10, name: "Yamato" },
+          realm: "na",
+          is_global: true,
+          pr_source_label: "yuyuko",
+          entries: [{ nickname: "TopAce", clan_tag: "YYK", battles: 200, win_rate: 65, avg_damage: 148000, pr: 2700 }],
+        }) as any;
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+
+    const { rerender } = render(<ParityViews lang="en" tab="overview" defaultRealm="na" />);
+    await screen.findByTestId("overview-result");
+
+    expect(screen.getByText("8.15")).toBeTruthy();
+    expect(screen.getByText("1,790")).toBeTruthy();
+    expect(screen.getByText("1520")).toBeTruthy();
+    expect(screen.getByTestId("replay-impact-chip")).toBeTruthy();
+    expect(screen.getByTestId("class-summary-card")).toBeTruthy();
+    expect(screen.getByText(/138\/142 exact/)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("why-prs-differ-btn"));
+    expect(screen.getByTestId("why-prs-differ-popover")).toBeTruthy();
+
+    rerender(<ParityViews lang="en" tab="rank" defaultRealm="na" />);
+    fireEvent.change(screen.getByPlaceholderText(/Ship name/), { target: { value: "Yamato" } });
+    fireEvent.click(searchButton());
+    await screen.findByTestId("rank-result");
+    expect(screen.getByText("PR (Yuyuko)")).toBeTruthy();
+  });
 });

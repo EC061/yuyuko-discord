@@ -190,4 +190,81 @@ describe("replay-sourced badges", () => {
     const c = composeComment(p, [], "win", "m1", "zh");
     expect(c.tone).not.toBe("neutral");
   });
+
+  it("never slaps passenger/sacrifice on high-utility DDs and awards v2 impact tags", () => {
+    const players = [
+      rp({
+        nickname: "UtilityDD",
+        ship_type: "Destroyer",
+        actual_rating: 8.1,
+        actual_damage: 22000,
+        actual_frags: 0,
+        actual_spotting: 115000,
+        actual_xp: 2350,
+        actual_base_xp: 2350,
+        actual_capture_points: 120,
+        actual_dropped_capture_points: 45,
+        actual_survived: false,
+        actual_ribbons: { base_capture: 2, base_defense: 5 },
+      }),
+      rp({
+        nickname: "VipKiller",
+        ship_type: "Cruiser",
+        actual_rating: 8.4,
+        actual_damage: 78000,
+        actual_frags: 3,
+        actual_xp: 2480,
+        actual_base_xp: 2480,
+        actual_classic_pr: 1350,
+        actual_impact_pr: 2050,
+      }),
+      rp({
+        nickname: "BacklineBB",
+        ship_type: "Battleship",
+        actual_rating: 6.2,
+        actual_damage: 145000,
+        actual_frags: 1,
+        actual_xp: 1620,
+        actual_base_xp: 1620,
+      }),
+      rp({
+        nickname: "TruePotato",
+        ship_type: "Battleship",
+        actual_rating: 2.3,
+        actual_damage: 15000,
+        actual_frags: 0,
+        actual_spotting: 2000,
+        actual_xp: 420,
+        actual_base_xp: 420,
+        actual_survived: false,
+      }),
+    ];
+    const tags = computeMatchTags(players, "win");
+    const ids = (name: string) => tagsFor(tags, players.find((p) => p.nickname === name)!).map((t) => t.id);
+
+    // UtilityDD had low damage & 0 kills & died, but high rating/spotting/caps/BXP -> NO passenger or sacrifice!
+    expect(ids("UtilityDD")).not.toContain("passenger");
+    expect(ids("UtilityDD")).not.toContain("sacrifice");
+    expect(ids("UtilityDD")).toContain("unsung_carry");
+    expect(ids("UtilityDD")).toContain("zone_warden");
+
+    // VipKiller topped Base XP and had large Impact PR jump on high-value frags
+    expect(ids("VipKiller")).toContain("xp_ace");
+    expect(ids("VipKiller")).toContain("high_value_hunter");
+
+    // TruePotato with low rating AND low utility still gets passenger
+    expect(ids("TruePotato")).toContain("passenger");
+
+    // High-impact carry never gets negative ship-class jab unless they earned a negative tag, and {bxp} fills cleanly
+    const negativeDdPhrases = new Set(
+      // Check across 40 seeds that composeComment stays purely positive and replaces {bxp}
+      Array.from({ length: 40 }, (_, i) =>
+        composeComment(players[0], tagsFor(tags, players[0]), "win", `seed-${i}`, "en")
+      )
+    );
+    for (const c of negativeDdPhrases) {
+      expect(c.tone).toBe("positive");
+      expect(c.text).not.toMatch(/\{bxp\}/);
+    }
+  });
 });

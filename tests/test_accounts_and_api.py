@@ -8,6 +8,7 @@ import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -26,8 +27,10 @@ from wows_bot.db.schema import MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
 from wows_bot.services.mailer import MailerService
+from wows_bot.services.pr import ExpectedShipValues
 from wows_bot.services.queries import QueryService
 from wows_bot.services.radar import RadarService
+from wows_bot.services.rating import pr_to_rating
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -754,3 +757,230 @@ async def test_event_bus_revocation_never_evicted_under_queue_saturation() -> No
         assert drained[:6] == [{"type": "session.revoked", "family_id": f"fam_{idx}"} for idx in range(6)]
         assert drained[6] == {"type": "account.revoked"}
         assert drained[7:] == [{"type": "feed.battle_finalized", "seq": i} for i in range(16, 20)]
+
+
+def test_replay_rating_v2_is_public_and_indexes_only_visible_players(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_replay_results import CLIENT_VERSION, _constants, _match_doc, _raw
+
+    from wows_bot.services.replay_results import normalize_results
+
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        raw = _raw()
+        constants = _constants()
+        rows = normalize_results(raw, constants)["players"]
+        uploader = next(row for row in rows if row["account_db_id"] == raw["accountDBID"])
+        enemy, hidden_profile, packet_hidden, *_ = [
+            row for row in rows if row["team_id"] != uploader["team_id"]
+        ]
+        ship_id = uploader["ship_id"]
+        container.repo.upsert_ships([
+            ShipMeta(ship_id, "Replay Ship", "测试舰", 10, "Destroyer", "japan", False, False, "", "", ""),
+        ])
+        baselines = Mock(return_value={
+            "snapshot_id": 7,
+            "ship_raw_xp": {ship_id: {"median": 1000.0, "sample_battles": 60}},
+            "k_class": {"Destroyer": 1.1},
+        })
+        monkeypatch.setattr(container.repo, "get_active_rating_baselines", baselines)
+        hidden_idx = constants["CLIENT_PUBLIC_RESULTS_INDICES"]["is_hidden"]
+        account_idx = constants["CLIENT_PUBLIC_RESULTS_INDICES"]["account_db_id"]
+        for row in raw["playersPublicInfo"].values():
+            if row[account_idx] == packet_hidden["account_db_id"]:
+                row[hidden_idx] = 1
+
+        owner = container.accounts.create_email_account(
+            email="score@example.com", password_hash="h", display_name="Score", is_approved=True,
+            email_verified=True,
+        )
+        container.repo.bind_account(
+            discord_user_id=owner.binding_owner_id, realm="na", account_id=uploader["account_db_id"],
+            nickname=uploader["name"],
+        )
+        container.accounts.save_live_match(_match_doc(owner.id, "score", uploader, rows, hidden_profile["name"]))
+        headers = {"Authorization": f"Bearer {container.auth.issue_access_token(owner)}"}
+        path = "/api/v1/radar/matches/score"
+        body = {"client_version": CLIENT_VERSION, "results": raw}
+
+        ticket = client.post("/api/v1/ws/ticket", headers=headers).json()["ticket"]
+        with client.websocket_connect("/api/v1/ws") as ws:
+            ws.send_json({"type": "auth", "ticket": ticket})
+            assert ws.receive_json()["type"] == "auth.ok"
+            uploaded = client.post(f"{path}/replay-results", headers=headers, json=body)
+            assert uploaded.status_code == 200, uploaded.text
+            posted = uploaded.json()["match"]
+            broadcast = ws.receive_json()
+            assert broadcast["type"] == "postgame.updated"
+            assert broadcast["match"]["players"] == posted["players"]
+
+        fetched = client.get(path, headers=headers).json()["match"]
+        assert fetched["players"] == posted["players"]
+        assert fetched["rating_model_version"] == "v2"
+        match_context = fetched["coverage"]["match_context"]
+        assert match_context["lobby_median_raw_xp"] > 0
+        assert match_context["rating_model_version"] == "v2"
+        assert match_context["match_top_tier"] == 10
+        assert match_context["baseline_snapshot_id"] == 7
+        baselines.assert_called_once_with(model_version="v2", mode="pvp")
+
+        by_name = {p["nickname"]: p for p in fetched["players"]}
+        self_row = by_name[uploader["name"]]
+        assert self_row["actual_base_xp"] == uploader["xp"]
+        assert self_row["actual_raw_xp"] == uploader["raw_xp"]
+        assert self_row["actual_capture_points"] == uploader["cp_capture_points"]
+        assert self_row["actual_pr"] == self_row["actual_classic_pr"] > 0
+        assert self_row["actual_impact_pr"] > 0
+        assert 0 <= self_row["actual_rating"] <= 10
+        assert self_row["signal_tier"] == "replay_verified"
+        assert any(f["key"] == "X" for f in self_row["actual_breakdown"]["factors"])
+        assert self_row["actual_breakdown"]["xp_alpha"] == 0.5
+        assert self_row["actual_breakdown"]["k_class"] == 1.1
+        assert "earned_xp" in self_row
+        assert "earned_credits" not in by_name[enemy["name"]]
+        assert "earned_xp" not in by_name[enemy["name"]]
+
+        assert client.post(f"{path}/replay-results", headers=headers, json=body).status_code == 200
+        scores = container.accounts.get_player_match_scores("na", uploader["account_db_id"])
+        assert len(scores) == 1
+        assert scores[0]["actual_impact_pr"] == self_row["actual_impact_pr"]
+        assert scores[0]["actual_base_xp"] == self_row["actual_base_xp"]
+        assert scores[0]["snapshot_id"] == 7
+        assert "earned_xp" not in scores[0]
+        assert container.accounts.get_player_match_scores("na", enemy["account_db_id"])
+        assert container.accounts.get_player_match_scores("na", hidden_profile["account_db_id"]) == []
+        assert container.accounts.get_player_match_scores("na", packet_hidden["account_db_id"]) == []
+    finally:
+        dbm.close()
+
+
+def test_stats_parity_v2_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        owner = container.accounts.create_email_account(
+            email="parity@example.com", password_hash="h", display_name="Parity", is_approved=True,
+            email_verified=True,
+        )
+        sid, fallback_sid, unknown_sid = 4178523856, 4178524144, 99
+        aid = 7001
+        container.repo.bind_account(
+            discord_user_id=owner.binding_owner_id, realm="na", account_id=aid, nickname="StarPlayer",
+        )
+        container.repo.upsert_ships([
+            ShipMeta(sid, "Satsuma", "萨摩", 11, "Battleship", "japan", False, True, "", "", ""),
+            ShipMeta(fallback_sid, "Maine", "缅因", 11, "Battleship", "usa", False, True, "", "", ""),
+        ])
+        now = int(time.time())
+        container.repo.upsert_pr_expected_snapshot(
+            {sid: ExpectedShipValues(sid, 100_000, 1.0, 50.0)}, fetched_at=now, is_fallback=True,
+        )
+        live_stats = {
+            "battles": 11, "wins": 6, "damage_dealt": 1_450_000, "frags": 15,
+            "survived_battles": 6, "xp": 12_000, "damage_scouting": 240_000, "art_agro": 15_000_000,
+            "capture_points": 120, "dropped_capture_points": 60,
+        }
+        unseeded = {"battles": 2, "wins": 1, "damage_dealt": 120_000, "frags": 2}
+        daily_date = (datetime.now(tz=UTC) - timedelta(days=7)).date().isoformat()
+        container.repo.save_ship_snapshots(
+            "na", aid,
+            {sid: {"pvp": {"battles": 10, "wins": 5, "damage_dealt": 1_200_000, "frags": 12}}},
+            last_battle_time=now - 600, daily_snapshot_date=daily_date,
+        )
+        wg = container.queries.wg
+        monkeypatch.setattr(wg, "get_accounts_info_batch", AsyncMock(return_value={
+            aid: {"account_id": aid, "nickname": "StarPlayer", "last_battle_time": now},
+        }))
+        monkeypatch.setattr(wg, "get_account_clan", AsyncMock(return_value=None))
+
+        async def fetch_ships(_realm, _aid, *, ship_id=None, **_kwargs):
+            return [
+                {"ship_id": ship, "pvp": bucket}
+                for ship, bucket in [(sid, live_stats), (fallback_sid, unseeded), (unknown_sid, unseeded)]
+                if ship_id is None or ship == ship_id
+            ]
+
+        monkeypatch.setattr(wg, "get_account_ships_stats", fetch_ships)
+        for battles, battle_time in [(2, now - 600), (1, now)]:
+            container.repo.record_battle_and_coalesce(
+                BattleRecordInput(
+                    realm="na", account_id=aid, nickname="StarPlayer", clan_tag=None,
+                    ship_id=sid, ship_tier=11, battle_type="pvp_solo", battle_time=battle_time,
+                    battles_delta=battles, wins_delta=1, survived_delta=1, damage_delta=250_000,
+                    frags_delta=3, xp_delta=2100, spotting_delta=15_000, potential_delta=1_200_000,
+                    planes_delta=3, main_hits_delta=40, main_shots_delta=120, pr_value=1900,
+                ),
+                enqueue_jobs=False,
+            )
+
+        score = {
+            "realm": "na", "roster_key": "roster", "arena_unique_id": 1, "account_id": aid,
+            "played_at": now + 30, "ship_id": sid, "ship_type": "Battleship", "tier": 11,
+            "signal_tier": "replay_verified", "actual_base_xp": 1450, "actual_impact_pr": 2010,
+            "actual_rating_v2": 8.55, "short_game": True,
+        }
+        container.accounts.upsert_player_match_scores([score])
+        headers = {"Authorization": f"Bearer {container.auth.issue_access_token(owner)}"}
+
+        def get_stats(path):
+            response = client.get(f"/api/v1/stats/{path}", headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        overview = get_stats("overview")
+        ship = get_stats("ship?ship_query=Satsuma")
+        recent = get_stats("recent")
+        for view, stats in ((overview, overview["pvp"]), (ship, ship["pvp"]), (recent, recent["summary"])):
+            assert stats["pr_int"] == stats["pr"] > 0
+            assert isinstance(stats["ship_norm_pr"], int)
+            assert 0 <= stats["impact_rating"] <= 10
+            assert stats["impact_rating_color"]
+            assert view["pr_provenance"]["source"] == "wows_numbers"
+            assert view["pr_provenance"]["fetched_at"] == now
+            assert view["pr_provenance"]["is_fallback"] is True
+            assert view["replay_impact"]["replay_battles"] == 1
+            assert view["replay_impact"]["provisional"] is True
+            assert 0 <= view["replay_impact"]["impact_rating"] <= 10
+            assert view["replay_impact"]["impact_color"]
+        assert overview["pr_provenance"] == {
+            "source": "wows_numbers", "fetched_at": now, "is_fallback": True, "total_ships": 3,
+            "exact_ships": 1, "fallback_ships": 1, "unrated_ships": 1,
+            "covered_battles": 13, "total_battles": 15,
+        }
+        assert overview["class_summary"][0]["ship_norm_pr"] == overview["pvp"]["ship_norm_pr"]
+        assert overview["pvp"]["impact_rating"] == pr_to_rating(overview["pvp"]["ship_norm_pr"])
+        assert ship["pvp"]["impact_pr"] > 0
+        assert ship["pvp"]["expected_source"] == "wows_numbers_exact"
+        assert recent["pr_provenance"]["covered_battles"] == 3
+
+        last = get_stats("last")["records"][0]
+        assert last["signal_tier"] == "replay_verified"
+        assert last["base_xp"] == score["actual_base_xp"]
+        assert last["impact_pr"] == score["actual_impact_pr"]
+        assert last["impact_rating"] == score["actual_rating_v2"]
+        assert last["classic_pr"] > 0
+        assert last["pr_value"] == 1900
+        assert last["potential_delta"] == 1_200_000
+        feed = get_stats("feed")["items"]
+        assert feed[0]["records"][0] == last
+        diluted = feed[1]["records"][0]
+        assert diluted["signal_tier"] == "api_diluted"
+        assert diluted["classic_pr"] > 0 and diluted["impact_pr"] > 0
+        assert 0 <= diluted["impact_rating"] <= 10
+
+        # A second candidate leaves the WG observation intact.
+        container.accounts.upsert_player_match_scores([{**score, "arena_unique_id": 2}])
+        exact = get_stats("last")["records"][0]
+        assert exact["signal_tier"] == "api_exact"
+        assert "base_xp" not in exact
+
+        params = "rank?realm=na&ship_query=Satsuma"
+        assert get_stats(params)["pr_source_label"] == "wows_numbers"
+        monkeypatch.setattr(
+            container.queries.yuyuko_rank, "fetch_ship_rank", AsyncMock(return_value=[{"pr": 2000}]),
+        )
+        rank = get_stats(params)
+        assert rank["is_global"] is True
+        assert rank["pr_source_label"] == rank["entries"][0]["pr_source_label"] == "yuyuko"
+    finally:
+        dbm.close()

@@ -14,6 +14,10 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+
+/// Serialize replay decompression/parsing so concurrent invocations never stack 256 MiB buffers.
+static EXTRACT_BUFFER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 const REPLAY_MAGIC: [u8; 4] = [0x12, 0x32, 0x34, 0x11];
 const REPLAY_KEY: [u8; 16] = [
@@ -139,20 +143,54 @@ pub fn find_results_packet(packets: &[u8]) -> Option<serde_json::Value> {
     found
 }
 
-pub fn extract_from_file(path: &Path) -> Result<Option<ReplayBattleResults>, String> {
-    let file = File::open(path).map_err(|e| format!("Failed to open replay: {e}"))?;
+pub enum ExtractError {
+    SharingViolation(String),
+    Other(String),
+}
+
+impl ExtractError {
+    pub fn into_string(self) -> String {
+        match self {
+            ExtractError::SharingViolation(s) | ExtractError::Other(s) => s,
+        }
+    }
+}
+
+pub fn extract_from_file_detailed(path: &Path) -> Result<Option<ReplayBattleResults>, ExtractError> {
+    let _guard = EXTRACT_BUFFER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = File::open(path).map_err(|e| {
+        if e.raw_os_error() == Some(32) {
+            ExtractError::SharingViolation(format!("Replay file is locked by another process: {e}"))
+        } else {
+            ExtractError::Other(format!("Failed to open replay: {e}"))
+        }
+    })?;
     let len = file
         .metadata()
-        .map_err(|e| format!("Failed to stat replay: {e}"))?
+        .map_err(|e| ExtractError::Other(format!("Failed to stat replay: {e}")))?
         .len();
     if len > MAX_REPLAY_BYTES {
-        return Err("Replay exceeds 256 MiB safety cap".to_string());
+        return Err(ExtractError::Other(
+            "Replay exceeds 256 MiB safety cap".to_string(),
+        ));
     }
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(MAX_REPLAY_BYTES)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read replay: {e}"))?;
-    extract_from_bytes(&bytes)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(32) {
+                ExtractError::SharingViolation(format!(
+                    "Replay file is locked by another process: {e}"
+                ))
+            } else {
+                ExtractError::Other(format!("Failed to read replay: {e}"))
+            }
+        })?;
+    extract_from_bytes(&bytes).map_err(ExtractError::Other)
+}
+
+pub fn extract_from_file(path: &Path) -> Result<Option<ReplayBattleResults>, String> {
+    extract_from_file_detailed(path).map_err(ExtractError::into_string)
 }
 
 #[cfg(test)]

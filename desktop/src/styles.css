@@ -256,6 +256,15 @@ html[data-chrome="frameless"] .chrome-safe-t {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
+  .field-no-spin {
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+  .field-no-spin::-webkit-outer-spin-button,
+  .field-no-spin::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
 
   .btn {
     display: inline-flex;
@@ -435,7 +444,8 @@ html[data-chrome="frameless"] .chrome-safe-t {
   .segmented > button:hover {
     color: var(--text-primary);
   }
-  .segmented > button[aria-pressed="true"] {
+  .segmented > button[aria-pressed="true"],
+  .segmented > button.active {
     background: var(--bg-surface);
     color: var(--accent-text);
     box-shadow: var(--shadow-card);
@@ -556,6 +566,20 @@ html[data-chrome="frameless"] .chrome-safe-t {
   animation: wsp-indeterminate 1.2s ease-in-out infinite;
 }
 
+@keyframes wsp-replay-unlock {
+  from {
+    opacity: 0.25;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.replay-unlock {
+  animation: wsp-replay-unlock 0.24s ease-out both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-in,
   .drawer-in,
@@ -563,7 +587,8 @@ html[data-chrome="frameless"] .chrome-safe-t {
   .radar-sweep,
   .update-overlay,
   .update-overlay-card,
-  .update-overlay-indeterminate {
+  .update-overlay-indeterminate,
+  .replay-unlock {
     animation: none;
   }
 }

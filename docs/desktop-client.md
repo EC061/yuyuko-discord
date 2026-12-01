@@ -104,7 +104,7 @@ Edit `desktop/src-tauri/tauri.conf.json` in your fork:
 
 `.github/workflows/build-windows-client.yml` handles three build modes:
 - **Push to `main`** (or manual `workflow_dispatch` on `main`): runs frontend & Rust tests, auto-increments the semantic version (or uses a bumped `desktop/package.json` version), signs the NSIS installer, and publishes a GitHub Release (`vX.Y.Z`) with `latest.json`.
-- **Push to `dev`** (when `desktop/` or the workflow changed) or **manual `workflow_dispatch` on `dev`**: builds a signed **side-by-side Dev pre-release** under the rolling `desktop-dev` release tag (`WoWS Stats Police Dev`, separate identifier and keyring service) with its own `latest.json`.
+- **Push to `dev`** (when `desktop/` or the workflow changed) or **manual `workflow_dispatch` on `dev`**: builds a signed **side-by-side Dev pre-release** under the rolling `desktop-dev` release tag (`WoWS Stats Police Dev`, separate identifier and keyring service) with its own `latest.json`. Dev versions use `<next-base>-dev.<n>` (for example `0.0.7-dev.0`, `0.0.7-dev.1`, …), where `<n>` is incremented from the currently published `desktop-dev` `latest.json` and restarts at `0` for each new base version.
 - **Manual unsigned build** (`workflow_dispatch` with `publish_release=false`): produces an unsigned Dev installer as a workflow artifact only.
 
 Configure `main` signing keys in **Settings → Environments → `production`** and `dev` signing keys (plus shared variables) at the repository level in **Settings → Secrets and variables → Actions**:

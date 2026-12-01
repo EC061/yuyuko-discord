@@ -86,6 +86,19 @@ server {
         proxy_send_timeout 3600s;
     }
 
+    # CRITICAL when WG_OPENID_ENABLED=true:
+    # Wargaming OpenID redirects return access_token in the query string.
+    # Disable access logging on the callback path so tokens never land in proxy logs.
+    location ^~ /api/v1/wg-auth/callback/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:18085;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:18085;
         proxy_http_version 1.1;
@@ -129,6 +142,10 @@ sqlite3 ./data/wows_bot.db ".backup './backups/wows_bot-$(date +%F-%H%M).db'"
 ```
 
 When a newer version upgrades `SCHEMA_VERSION`, `DatabaseManager` automatically takes a WAL-consistent backup at `/data/wows_bot.db.v<old>.<timestamp>.bak` **before** opening Honker and applying migrations.
+
+> **Wargaming OpenID (`WG_OPENID_ENABLED=true`) Operations:**
+> - Store `WG_TOKEN_KEYS` in a separate secret backup outside `/data` so DB backups alone cannot decrypt `wg_authorizations` or `wg_private_snapshots`.
+> - If you run a **staging** instance against a shared SQLite database, set `WG_AUTH_ORIGIN=staging` and `WG_AUTH_MAINTENANCE_ENABLED=false` in staging `.env` so staging cannot rotate, overwrite, or revoke production WG tokens.
 
 ### Upgrades & Migrations
 
@@ -215,7 +232,10 @@ services:
       WORKERS_ENABLED: "false"
       API_ENABLED: "true"
       API_PUBLIC_URL: https://staging.example.com
+      WG_AUTH_ORIGIN: "staging"
+      WG_AUTH_MAINTENANCE_ENABLED: "false"
       # Share the same JWT_SECRET, WG_APPLICATION_ID, and OAuth/SMTP settings as production
+      # (Use a separate stg-k1:... WG_TOKEN_KEYS keyring for staging!)
       DATA_DIR: /data
       DB_PATH: /data/wows_bot.db
     volumes:

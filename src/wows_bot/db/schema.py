@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -390,6 +390,175 @@ MIGRATION_V6_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_radar_replay_results_roster_time ON radar_replay_results(roster_key, match_started_at)",
 )
 
+MIGRATION_V7_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS pr_baseline_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        realm_scope TEXT NOT NULL DEFAULT 'global',
+        mode TEXT NOT NULL DEFAULT 'pvp',
+        fetched_at INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        is_fallback INTEGER NOT NULL DEFAULT 0,
+        ship_count INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pr_baseline_ships (
+        snapshot_id INTEGER NOT NULL,
+        ship_id INTEGER NOT NULL,
+        average_damage REAL NOT NULL,
+        average_frags REAL NOT NULL,
+        win_rate REAL NOT NULL,
+        PRIMARY KEY (snapshot_id, ship_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rating_baseline_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        model_version TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        sample_arenas INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rating_baseline_metrics (
+        snapshot_id INTEGER NOT NULL,
+        realm_scope TEXT NOT NULL DEFAULT 'global',
+        mode TEXT NOT NULL DEFAULT 'pvp',
+        cohort_key TEXT NOT NULL,
+        match_top_tier INTEGER NOT NULL DEFAULT 0,
+        metric TEXT NOT NULL,
+        sample_battles INTEGER NOT NULL,
+        distinct_arenas INTEGER NOT NULL,
+        median REAL NOT NULL,
+        mean REAL NOT NULL,
+        iqr REAL NOT NULL DEFAULT 0.0,
+        PRIMARY KEY (snapshot_id, realm_scope, mode, cohort_key, match_top_tier, metric)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS radar_player_match_scores (
+        realm TEXT NOT NULL,
+        roster_key TEXT NOT NULL,
+        arena_unique_id INTEGER NOT NULL DEFAULT 0,
+        account_id INTEGER NOT NULL,
+        model_version TEXT NOT NULL,
+        played_at INTEGER NOT NULL,
+        ship_id INTEGER NOT NULL,
+        ship_type TEXT NOT NULL DEFAULT '',
+        tier INTEGER NOT NULL DEFAULT 0,
+        mode TEXT NOT NULL DEFAULT 'pvp',
+        signal_tier TEXT NOT NULL,
+        actual_raw_xp INTEGER,
+        actual_base_xp INTEGER,
+        actual_impact_pr INTEGER,
+        actual_classic_pr INTEGER,
+        actual_rating_v2 REAL,
+        lobby_median_raw_xp REAL,
+        short_game INTEGER NOT NULL DEFAULT 0,
+        is_afk INTEGER NOT NULL DEFAULT 0,
+        snapshot_id INTEGER,
+        PRIMARY KEY (realm, roster_key, arena_unique_id, account_id, model_version)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_radar_player_match_scores_acct
+    ON radar_player_match_scores(realm, account_id, played_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_radar_player_match_scores_cohort
+    ON radar_player_match_scores(mode, signal_tier, ship_id, is_afk)
+    """,
+    """
+    INSERT INTO pr_baseline_snapshots (source, fetched_at, content_hash, ship_count, is_active)
+    SELECT 'wows_numbers', agg.fetched_at, 'legacy_migrated', agg.ship_count, 1
+    FROM (
+        SELECT MAX(updated_at) AS fetched_at, COUNT(*) AS ship_count
+        FROM pr_expected_values
+    ) AS agg
+    WHERE agg.ship_count > 0 AND NOT EXISTS (
+        SELECT 1 FROM pr_baseline_snapshots
+        WHERE source = 'wows_numbers' AND realm_scope = 'global' AND mode = 'pvp'
+    )
+    """,
+    """
+    INSERT OR IGNORE INTO pr_baseline_ships (
+        snapshot_id, ship_id, average_damage, average_frags, win_rate
+    )
+    SELECT s.id, v.ship_id, v.average_damage, v.average_frags, v.win_rate
+    FROM pr_baseline_snapshots s CROSS JOIN pr_expected_values v
+    WHERE s.source = 'wows_numbers' AND s.realm_scope = 'global' AND s.mode = 'pvp'
+      AND s.content_hash = 'legacy_migrated' AND s.is_active = 1
+    """,
+)
+
+MIGRATION_V8_SQL: tuple[str, ...] = (
+    # Permanent server-side WG OpenID authorizations (single canonical owner_key + staging/prod isolation)
+    """
+    CREATE TABLE IF NOT EXISTS wg_authorizations (
+        id TEXT PRIMARY KEY,
+        origin TEXT NOT NULL DEFAULT 'prod',
+        wg_application_id_hash TEXT NOT NULL DEFAULT '',
+        realm TEXT NOT NULL,
+        wg_account_id INTEGER NOT NULL,
+        nickname TEXT NOT NULL DEFAULT '',
+        owner_key TEXT NOT NULL,
+        token_kid TEXT NOT NULL,
+        token_ct TEXT NOT NULL,
+        token_expires_at INTEGER NOT NULL,
+        token_gen INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'active',
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        last_prolonged_at INTEGER NOT NULL DEFAULT 0,
+        prolong_fail_count INTEGER NOT NULL DEFAULT 0,
+        first_invalid_at INTEGER,
+        last_transferred_at INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT NOT NULL DEFAULT '',
+        lease_until INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (realm, wg_account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wg_auth_owner ON wg_authorizations(owner_key)",
+    "CREATE INDEX IF NOT EXISTS idx_wg_auth_maint ON wg_authorizations(origin, status, token_expires_at)",
+    # Encrypted private port + wallet snapshots (cached separately from public _ProjectionCache)
+    """
+    CREATE TABLE IF NOT EXISTS wg_private_snapshots (
+        realm TEXT NOT NULL,
+        wg_account_id INTEGER NOT NULL,
+        authorization_id TEXT NOT NULL,
+        payload_kid TEXT NOT NULL,
+        payload_ct TEXT NOT NULL,
+        ship_count INTEGER NOT NULL DEFAULT 0,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (realm, wg_account_id)
+    )
+    """,
+    # Side table for Vortex ship tags/raw names (never alters encyclopedia_ships for v7 compat)
+    """
+    CREATE TABLE IF NOT EXISTS encyclopedia_ship_tags (
+        ship_id INTEGER PRIMARY KEY,
+        vortex_group TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        raw_name TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    # Festive/currency preferences keyed by canonical owner_key (never alters user_preferences)
+    """
+    CREATE TABLE IF NOT EXISTS user_festive_preferences (
+        owner_key TEXT PRIMARY KEY,
+        preferred_currency TEXT NOT NULL DEFAULT 'USD'
+            CHECK (preferred_currency IN ('USD', 'EUR', 'CNY', 'JPY')),
+        updated_at INTEGER NOT NULL
+    )
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -397,6 +566,8 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     4: MIGRATION_V4_SQL,
     5: MIGRATION_V5_SQL,
     6: MIGRATION_V6_SQL,
+    7: MIGRATION_V7_SQL,
+    8: MIGRATION_V8_SQL,
 }
 
 
@@ -496,8 +667,11 @@ class DatabaseManager:
 
         for target_ver in range(current + 1, SCHEMA_VERSION + 1):
             stmts = MIGRATIONS[target_ver]
-            logger.info("Applying SQLite schema migration v{} to {}", target_ver, self.db_path)
             with self.db.transaction() as tx:
+                # A replica may have migrated the shared database while we waited for the writer.
+                if int(tx.query("PRAGMA user_version")[0]["user_version"]) >= target_ver:
+                    continue
+                logger.info("Applying SQLite schema migration v{} to {}", target_ver, self.db_path)
                 for stmt in stmts:
                     tx.execute(stmt)
                 tx.execute(f"PRAGMA user_version = {target_ver}")

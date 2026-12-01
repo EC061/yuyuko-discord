@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from wows_bot.api.app import ApiContainer, get_approved_account, get_container
 from wows_bot.clients.wg_api import WGApiError
-from wows_bot.config import Language, Realm, normalize_realm
+from wows_bot.config import CurrencyCode, Language, Realm, normalize_realm
 from wows_bot.db.accounts_repo import AppAccount
 from wows_bot.db.repository import AccountAlreadyBoundError
 from wows_bot.services.queries import AmbiguousShipError, HiddenProfileError, QueryNotFoundError
@@ -35,6 +35,10 @@ class BindWowsRequest(BaseModel):
 
 class LanguageRequest(BaseModel):
     lang: Language
+
+
+class CurrencyRequest(BaseModel):
+    currency: CurrencyCode
 
 
 class FollowRequest(BaseModel):
@@ -159,6 +163,28 @@ async def set_language(
     return {"lang": body.lang}
 
 
+@router.put("/preferences/currency")
+async def set_currency(
+    body: CurrencyRequest,
+    account: AppAccount = Depends(get_approved_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    fresh = container.accounts.get_account_by_id(account.id)
+    if fresh is None or not fresh.is_active:
+        raise HTTPException(status_code=401, detail="account_not_active")
+    if not fresh.is_approved:
+        raise HTTPException(status_code=403, detail="account_not_approved")
+    if container.wg_auth is None:
+        raise HTTPException(status_code=503, detail="preferences_unavailable")
+    fallback_owner = f"app:{fresh.id}" if fresh.discord_user_id else None
+    updated_at = container.wg_auth.repo.set_preferred_currency(
+        fresh.binding_owner_id,
+        body.currency,
+        fallback_owner_key=fallback_owner,
+    )
+    return {"currency": body.currency, "updated_at": updated_at}
+
+
 # ------------------------------------------------------------------
 # Personal Follows & Cursor-Based Resumable Battle Feed
 # ------------------------------------------------------------------
@@ -207,6 +233,7 @@ async def remove_follow(
     return {"ok": True}
 
 
+@router.get("/stats/feed")
 @router.get("/feed")
 async def get_battle_feed(
     before_group_id: int | None = Query(default=None),
@@ -222,6 +249,7 @@ async def get_battle_feed(
         before_group_id=before_group_id,
         limit=limit,
     )
+    container.queries.enrich_battle_groups(groups)
     all_sids = list({r["ship_id"] for g in groups for r in g["records"]})
     ships_meta = container.repo.get_ships_map(all_sids)
     for g in groups:
@@ -355,6 +383,7 @@ async def stats_last(
     return group
 
 
+@router.get("/stats/rank")
 @router.get("/stats/ship-rank")
 async def stats_ship_rank(
     realm: str = Query(min_length=2, max_length=16),
@@ -394,6 +423,7 @@ async def stats_ship_rank(
             "icon": ship.icon_medium,
         },
         "is_global": is_global,
+        "pr_source_label": "yuyuko" if is_global else "wows_numbers",
         "entries": entries,
     }
 

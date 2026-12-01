@@ -24,14 +24,17 @@ from wows_bot.config import Settings
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import Repository
 from wows_bot.db.schema import DatabaseManager
+from wows_bot.db.wg_auth_repo import WgAuthRepository
 from wows_bot.i18n import I18n
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
+from wows_bot.services.festive.service import FestiveService
 from wows_bot.services.mailer import MailerService
 from wows_bot.services.poller import PollerService
 from wows_bot.services.queries import QueryService
 from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
+from wows_bot.services.wg_auth import WgAuthService
 from wows_bot.services.worker import WorkerRunner
 
 
@@ -101,7 +104,7 @@ async def run_app(settings: Settings) -> None:
         settings.yuyuko_api_base,
         enabled=settings.enable_yuyuko_ship_rank,
     )
-    queries = QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank)
+    queries = QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank, accounts_repo=accounts_repo)
     events = EventBus()
     mailer = MailerService(settings)
     auth = AuthService(settings, accounts_repo, mailer)
@@ -114,8 +117,29 @@ async def run_app(settings: Settings) -> None:
         constants_cache_dir=settings.data_dir / "wows_constants",
     )
     renderer = CardRenderer(settings, i18n)
+    wg_auth_repo = WgAuthRepository(dbm)
 
     bot_holder: list[WoWSDiscordBot | None] = [None]
+
+    async def _send_discord_dm(discord_user_id: str, content: str) -> None:
+        cur = bot_holder[0]
+        if cur is None or not cur.is_gateway_healthy():
+            return
+        try:
+            user = cur.get_user(int(discord_user_id)) or await cur.fetch_user(int(discord_user_id))
+            if user is not None:
+                await user.send(content)
+        except Exception:
+            pass
+
+    wg_auth = WgAuthService(
+        settings=settings,
+        wg_repo=wg_auth_repo,
+        wg=wg,
+        events=events,
+        dm_notifier=_send_discord_dm,
+    )
+    festive = FestiveService(repo=repo, wg=wg, wg_auth=wg_auth)
 
     def _build_bot() -> WoWSDiscordBot:
         return WoWSDiscordBot(
@@ -127,6 +151,8 @@ async def run_app(settings: Settings) -> None:
             i18n=i18n,
             queries=queries,
             accounts_repo=accounts_repo,
+            wg_auth=wg_auth,
+            festive=festive,
         )
 
     if run_discord:
@@ -206,6 +232,8 @@ async def run_app(settings: Settings) -> None:
             events=events,
             renderer=renderer,
             health_provider=_health_extra,
+            wg_auth=wg_auth,
+            festive=festive,
         )
         api_app = create_api_app(api_container)
         uv_config = uvicorn.Config(
@@ -235,6 +263,17 @@ async def run_app(settings: Settings) -> None:
                         await asyncio.wait_for(shutdown_event.wait(), timeout=5.0)
 
         supervised_tasks.append(asyncio.create_task(_run_api_supervised(), name="api-server"))
+
+    if wg_auth.enabled and not settings.workers_enabled and settings.wg_auth_origin == "prod":
+        logger.warning(
+            "WG_OPENID_ENABLED=true with WORKERS_ENABLED=false and WG_AUTH_ORIGIN=prod — "
+            "if this is a shared-DB staging replica, set WG_AUTH_ORIGIN=staging and WG_AUTH_MAINTENANCE_ENABLED=false!"
+        )
+
+    if wg_auth.enabled and settings.resolved_wg_auth_maintenance_enabled:
+        supervised_tasks.append(
+            asyncio.create_task(wg_auth.maintenance_loop(shutdown_event), name="wg-auth-maintenance")
+        )
 
     if run_discord:
         async def _run_discord_supervised() -> None:

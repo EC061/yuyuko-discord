@@ -9,6 +9,7 @@ import {
   Medal,
   Users,
   Dices,
+  Snowflake,
   Settings,
   Shield,
   ShieldCheck,
@@ -18,6 +19,7 @@ import {
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
+import { FestiveView } from "./components/festive/FestiveView";
 import { PostGameView } from "./components/PostGameView";
 import { SettingsView } from "./components/SettingsView";
 import { AdminView } from "./components/AdminView";
@@ -36,13 +38,19 @@ import {
 } from "./lib/themes";
 import { useAppUpdater } from "./lib/updater";
 import {
+  loadAutoScanReplayPref,
+  mergeMatchPreferReplay,
+  projectMatchIntoHistory,
+  saveAutoScanReplayPref,
+  useReplayAttach,
+} from "./lib/replayAttach";
+import {
   apiRequest,
   connectEventWebSocket,
   detectWowsPath,
   listenWowsEvents,
   logoutSession,
   parseReplayFile,
-  readReplayBattleResults,
   pickDirectoryDialog,
   pickReplayFileDialog,
   readCurrentArena,
@@ -54,6 +62,7 @@ import {
 import type {
   AppAccount,
   AuthMeResponse,
+  CurrencyCode,
   Lang,
   LiveMatch,
   LogEntry,
@@ -64,7 +73,52 @@ import type {
   WowsPathStatus,
 } from "./types";
 
-type ActiveTab = "radar" | "postgame" | ParityTab | "settings" | "admin";
+type ActiveTab = "radar" | "postgame" | "festive" | ParityTab | "settings" | "admin";
+
+const CURRENCY_STORAGE_KEY = "wows_preferred_currency_v2";
+
+interface CurrencyCache {
+  accountId: string;
+  currency: CurrencyCode;
+  dirty: boolean;
+}
+
+function loadSavedCurrency(): CurrencyCache | null {
+  try {
+    const raw = window.localStorage.getItem(CURRENCY_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      typeof parsed?.accountId === "string" &&
+      ["USD", "EUR", "CNY", "JPY"].includes(parsed?.currency)
+    ) {
+      return {
+        accountId: parsed.accountId,
+        currency: parsed.currency,
+        dirty: Boolean(parsed.dirty),
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function saveCurrencyCache(accountId: string, currency: CurrencyCode, dirty: boolean): void {
+  try {
+    window.localStorage.setItem(CURRENCY_STORAGE_KEY, JSON.stringify({ accountId, currency, dirty }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearCurrencyCache(): void {
+  try {
+    window.localStorage.removeItem(CURRENCY_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
 
 const GAME_DIR_STORAGE_KEY = "wows_custom_game_dir";
 
@@ -109,6 +163,9 @@ export const App: React.FC = () => {
   const [account, setAccount] = useState<AppAccount | null>(null);
   const [bindings, setBindings] = useState<WowsBinding[]>([]);
   const [lang, setLang] = useState<Lang>("zh");
+  const [currency, setCurrency] = useState<CurrencyCode>(() => loadSavedCurrency()?.currency || "USD");
+  const currencyReqSeqRef = useRef(0);
+  const [wgAuthEventSeq, setWgAuthEventSeq] = useState(0);
   const [themePrefs, setThemePrefs] = useState<ThemePrefs>(() => loadThemePrefs());
   const [tab, setTab] = useState<ActiveTab>("radar");
   const [realm, setRealm] = useState<Realm>("na");
@@ -128,10 +185,39 @@ export const App: React.FC = () => {
   const [postPolling, setPostPolling] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [autoScanReplay, setAutoScanReplay] = useState<boolean>(() => loadAutoScanReplayPref());
+
+  const handleChangeAutoScanReplay = useCallback((enabled: boolean) => {
+    setAutoScanReplay(enabled);
+    saveAutoScanReplayPref(enabled);
+  }, []);
 
   const pushLog = useCallback((message: string) => {
     setLogs((prev) => [{ time: nowClock(), message }, ...prev].slice(0, 80));
   }, []);
+
+  const handleReplayMatchUpgraded = useCallback((updated: LiveMatch) => {
+    setActiveMatch((cur) => (cur && cur.id === updated.id ? mergeMatchPreferReplay(cur, updated) : cur));
+    setMatchHistory((prev) => projectMatchIntoHistory(prev, updated));
+  }, []);
+
+  const isAnotherBattleLive = useCallback((matchId: string) => {
+    const cur = activeMatchRef.current;
+    return Boolean(cur && cur.status === "live" && cur.id !== matchId);
+  }, []);
+
+  const replayAttach = useReplayAttach({
+    pathStatus,
+    autoScanEnabled: autoScanReplay,
+    lang,
+    isAnotherBattleLive,
+    onMatchUpgraded: handleReplayMatchUpgraded,
+    pushLog,
+  });
+  const replayAttachRef = useRef(replayAttach);
+  replayAttachRef.current = replayAttach;
+  const matchHistoryRef = useRef(matchHistory);
+  matchHistoryRef.current = matchHistory;
 
   const updater = useAppUpdater();
 
@@ -154,13 +240,34 @@ export const App: React.FC = () => {
   const loadAccountAndHistory = useCallback(async () => {
     const me = await apiRequest<AuthMeResponse>("GET", "/api/v1/auth/me");
     if (!me.ok || !me.body?.account) {
-      setAccount(null);
+      if (me.status === 401) {
+        setAccount(null);
+      }
       return;
     }
     setAccount(me.body.account);
     setBindings(me.body.bindings || []);
     if (me.body.language === "zh" || me.body.language === "en") {
       setLang(me.body.language);
+    }
+    const srvCur = me.body.preferred_currency;
+    const accId = me.body.account.id;
+    const localCur = loadSavedCurrency();
+    if (localCur && localCur.accountId === accId && localCur.dirty) {
+      setCurrency(localCur.currency);
+      try {
+        const syncRes = await apiRequest<{ currency: CurrencyCode }>("PUT", "/api/v1/preferences/currency", {
+          currency: localCur.currency,
+        });
+        if (syncRes.ok) {
+          saveCurrencyCache(accId, localCur.currency, false);
+        }
+      } catch {
+        /* keep dirty flag for next reconnect */
+      }
+    } else if (srvCur && ["USD", "EUR", "CNY", "JPY"].includes(srvCur)) {
+      setCurrency(srvCur);
+      saveCurrencyCache(accId, srvCur, false);
     }
     const def = (me.body.bindings || []).find((b) => b.is_default);
     if (def) setRealm(def.realm);
@@ -242,7 +349,8 @@ export const App: React.FC = () => {
         if (!skipPostgame) {
           liveMatchIdRef.current = res.body.match.id;
         }
-        setActiveMatch(res.body.match);
+        replayAttachRef.current.registerMatch(res.body.match);
+        setActiveMatch((cur) => mergeMatchPreferReplay(cur, res.body.match));
         pushLog(lang === "zh" ? "阶段一阵容已载入，正在流式补全单船与 0-10 预测评分..." : "Stage-1 roster loaded; streaming ship stats & 0-10 predictions...");
         const mRes = await apiRequest<{ matches: MatchSummaryItem[] }>("GET", "/api/v1/radar/matches?limit=25");
         if (mRes.ok) setMatchHistory(mRes.body.matches || []);
@@ -254,54 +362,19 @@ export const App: React.FC = () => {
     [realm, lang, pushLog]
   );
 
-  // Exact results for every player (hidden profiles included) straight from the replay; the server
-  // shares them with every squadmate's copy of this match. Falls back to the WG API diff if absent.
-  const uploadReplayResults = useCallback(
-    async (filePath: string, matchId: string) => {
-      const zhNow = latestLangRef.current === "zh";
-      let found;
-      try {
-        found = await readReplayBattleResults(filePath);
-      } catch (e: any) {
-        pushLog(`⚠️ ${zhNow ? "读取录像结算失败" : "Reading replay results failed"}: ${String(e?.message ?? e)}`);
-        return;
-      }
-      if (!found) {
-        pushLog(
-          zhNow
-            ? "录像中没有战斗结算（可能提前退出），继续使用 WG API 战后数据。"
-            : "Replay has no battle results (left early?); using WG API post-game data."
-        );
-        return;
-      }
-      const res = await apiRequest<{ match: LiveMatch }>("POST", `/api/v1/radar/matches/${matchId}/replay-results`, {
-        client_version: found.client_version,
-        results: found.results,
-      });
-      if (res.ok && res.body?.match) {
-        const updated = res.body.match;
-        setActiveMatch((cur) => (cur && cur.id === matchId ? updated : cur));
-        pushLog(zhNow ? "✅ 已从录像载入全部玩家的精确战后数据。" : "✅ Exact post-game stats for all players loaded from replay.");
-      } else {
-        const detail = String((res.body as any)?.detail || `HTTP ${res.status}`);
-        // A bare "Not Found" (not match_not_found) means the server predates the replay endpoint.
-        const reason =
-          res.status === 404 && detail === "Not Found"
-            ? zhNow
-              ? "服务器尚未部署录像结算接口"
-              : "server does not support replay results yet"
-            : detail;
-        pushLog(`⚠️ ${zhNow ? "录像结算未采用" : "Replay results not used"}: ${reason}`);
-      }
-    },
-    [pushLog]
-  );
-  const latestUploadReplayRef = useRef(uploadReplayResults);
-  latestUploadReplayRef.current = uploadReplayResults;
+  const startupCatchUpDoneRef = useRef(false);
+  useEffect(() => {
+    if (!account?.is_approved || !watcherActive || !pathStatus.valid || matchHistory.length === 0) return;
+    if (startupCatchUpDoneRef.current) return;
+    startupCatchUpDoneRef.current = true;
+    void replayAttachRef.current.runStartupCatchUp(matchHistory);
+  }, [account?.is_approved, watcherActive, pathStatus.valid, matchHistory]);
 
   const handleLogout = useCallback(async () => {
     void stopWowsWatcher();
     await logoutSession();
+    clearCurrencyCache();
+    setCurrency("USD");
     setAccount(null);
     setActiveMatch(null);
     setMatchHistory([]);
@@ -311,6 +384,8 @@ export const App: React.FC = () => {
     autoSwitchedPostgameMatchIdRef.current = null;
     lastFinalizeRef.current = null;
     liveMatchIdRef.current = null;
+    startupCatchUpDoneRef.current = false;
+    replayAttachRef.current.resetAll();
   }, []);
 
   const latestIngestRef = useRef(ingestArena);
@@ -347,12 +422,21 @@ export const App: React.FC = () => {
           void latestReloadRef.current();
           return;
         }
+        if (ev.type === "wg_auth.linked" || ev.type === "wg_auth.expired") {
+          setWgAuthEventSeq((n) => n + 1);
+          void latestReloadRef.current();
+          return;
+        }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
+          const prevMatchForId =
+            activeMatchRef.current && activeMatchRef.current.id === ev.match.id ? activeMatchRef.current : null;
           setActiveMatch((cur) => {
-            if (cur) return cur.id === ev.match.id ? ev.match : cur;
+            if (cur) return cur.id === ev.match.id ? mergeMatchPreferReplay(cur, ev.match) : cur;
             if (ev.type === "postgame.updated" && ev.match.status !== "live") return cur;
             return ev.match;
           });
+          setMatchHistory((prev) => projectMatchIntoHistory(prev, ev.match));
+          replayAttachRef.current.registerMatch(ev.match);
           if (ev.type === "radar.completed") {
             pushLog(curLang === "zh" ? "数据获取成功，已开启后台 30 分钟战后追踪。" : "Match data ready; 30-min post-game tracker active.");
           } else if (ev.type === "postgame.updated") {
@@ -362,6 +446,11 @@ export const App: React.FC = () => {
                 ? `战后总结更新：${cov.exact_count}/${cov.total_humans} 精确归因 (${ev.match.status})`
                 : `Post-game updated: ${cov.exact_count}/${cov.total_humans} exact (${ev.match.status})`
             );
+            if (cov?.result_source === "replay") {
+              replayAttachRef.current.notifySquadReplaySync(prevMatchForId, ev.match);
+            } else if (ev.match.status !== "live") {
+              replayAttachRef.current.notifyBattleEndedOrSummary(ev.match);
+            }
             // Auto-switch from Live Radar to Post-Game once per match only when the match actually
             // finished (completed/partial or our own player resolved), never on 1 stray lagged opponent.
             const curMatch = activeMatchRef.current;
@@ -451,10 +540,10 @@ export const App: React.FC = () => {
             setTab("postgame");
           }
           void apiRequest("POST", `/api/v1/radar/matches/${cur.id}/finalize`);
+          replayAttachRef.current.notifyBattleEndedOrSummary(cur);
         },
         (replayPath) => {
-          const liveId = liveMatchIdRef.current;
-          if (liveId) void latestUploadReplayRef.current(replayPath, liveId);
+          void replayAttachRef.current.handleWatcherReplayCreated(replayPath);
         }
       );
       if (cancelled) {
@@ -540,7 +629,7 @@ export const App: React.FC = () => {
       const arena = await parseReplayFile(fp);
       const match = await ingestArena(arena, false, true);
       if (match) {
-        await uploadReplayResults(fp, match.id);
+        await replayAttachRef.current.attachExplicitReplayFile(fp, match);
         setTab("postgame");
       } else {
         setTab("radar");
@@ -568,9 +657,19 @@ export const App: React.FC = () => {
   async function handleSelectHistoryMatch(matchId: string) {
     const res = await apiRequest<{ match: LiveMatch }>("GET", `/api/v1/radar/matches/${matchId}`);
     if (res.ok && res.body?.match) {
-      setActiveMatch(res.body.match);
+      const loaded = res.body.match;
+      setActiveMatch((cur) => mergeMatchPreferReplay(cur, loaded));
+      replayAttachRef.current.notifyMatchSelected(loaded);
     }
   }
+
+  // Trigger a single silent scan when switching to the Post-Game tab on a match missing replay data.
+  useEffect(() => {
+    const cur = activeMatchRef.current;
+    if (tab === "postgame" && cur && cur.status !== "live") {
+      replayAttachRef.current.notifyMatchSelected(cur);
+    }
+  }, [tab]);
 
   async function handleTriggerPostPoll(matchId: string) {
     setPostPolling(true);
@@ -593,6 +692,25 @@ export const App: React.FC = () => {
   async function handleChangeLang(nextLang: Lang) {
     setLang(nextLang);
     await apiRequest("PUT", "/api/v1/preferences/language", { lang: nextLang });
+  }
+
+  async function handleChangeCurrency(nextCur: CurrencyCode) {
+    const seq = ++currencyReqSeqRef.current;
+    setCurrency(nextCur);
+    const accId = account?.id || "";
+    if (accId) saveCurrencyCache(accId, nextCur, true);
+    try {
+      const res = await apiRequest<{ currency: CurrencyCode; updated_at: number }>(
+        "PUT",
+        "/api/v1/preferences/currency",
+        { currency: nextCur }
+      );
+      if (seq === currencyReqSeqRef.current && res.ok && accId) {
+        saveCurrencyCache(accId, nextCur, false);
+      }
+    } catch {
+      /* offline: dirty flag stays true so next /auth/me syncs it */
+    }
   }
 
   useEffect(() => {
@@ -658,6 +776,7 @@ export const App: React.FC = () => {
   const navItems: Array<{ id: ActiveTab; label: string; icon: React.ReactNode }> = [
     { id: "radar", label: zh ? "实时雷达" : "Live Radar", icon: <Radar className="w-4 h-4" /> },
     { id: "postgame", label: zh ? "战后总结" : "Post-Game", icon: <Trophy className="w-4 h-4" /> },
+    { id: "festive", label: zh ? "扫雪与船池" : "Festive & Santa", icon: <Snowflake className="w-4 h-4" /> },
     { id: "overview", label: zh ? "战绩总览" : "Overview", icon: <BarChart3 className="w-4 h-4" /> },
     { id: "ship", label: zh ? "单船查询" : "Ship Stats", icon: <Anchor className="w-4 h-4" /> },
     { id: "recent", label: zh ? "近期战绩" : "Recent", icon: <Clock className="w-4 h-4" /> },
@@ -795,7 +914,26 @@ export const App: React.FC = () => {
               onSelectMatch={handleSelectHistoryMatch}
               onTriggerPoll={handleTriggerPostPoll}
               polling={postPolling}
+              replayScanStates={replayAttach.scanStates}
+              onScanReplay={(m) => void replayAttach.triggerManualScan(m)}
+              onPickReplayFile={(m) => void replayAttach.pickReplayFileForMatch(m)}
+              onCancelAutoScan={replayAttach.cancelAutoScan}
+              onDismissUpgrade={replayAttach.dismissUpgradeBanner}
+              onOpenSettings={() => setTab("settings")}
             />
+          )}
+          {tab === "festive" && (
+            <div className="chrome-safe-t h-full overflow-y-auto p-5">
+              <FestiveView
+                lang={lang}
+                currency={currency}
+                onChangeCurrency={(c) => void handleChangeCurrency(c)}
+                defaultRealm={realm}
+                bindings={bindings}
+                wgAuthEventSeq={wgAuthEventSeq}
+                onRefreshAccount={loadAccountAndHistory}
+              />
+            </div>
           )}
           {(tab === "overview" ||
             tab === "ship" ||
@@ -807,6 +945,7 @@ export const App: React.FC = () => {
           {tab === "settings" && (
             <SettingsView
               lang={lang}
+              currency={currency}
               updater={updater}
               account={account}
               bindings={bindings}
@@ -817,9 +956,13 @@ export const App: React.FC = () => {
               onPickWowsFolder={handlePickWowsFolder}
               onDismissPathNotice={() => setPathNotice(null)}
               onChangeLang={handleChangeLang}
+              onChangeCurrency={handleChangeCurrency}
               onSelectWowsPath={handleSelectWowsPath}
               onRefreshAccount={loadAccountAndHistory}
               onLogout={handleLogout}
+              wgAuthEventSeq={wgAuthEventSeq}
+              autoScanReplay={autoScanReplay}
+              onChangeAutoScanReplay={handleChangeAutoScanReplay}
             />
           )}
           {tab === "admin" && account.is_admin && (
