@@ -389,3 +389,71 @@ describe("PostGameView responsive boards", () => {
     expect(within(drawer).getByTestId("factor-bars")).toBeTruthy();
   });
 });
+
+
+describe("PostGameView replay enrichment bar and history indicators", () => {
+  it("shows missing-replay badge and manual scan / pick buttons when replay data is absent", () => {
+    const match = makeMatch(false);
+    const onScan = vi.fn();
+    const onPick = vi.fn();
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{}}
+        onScanReplay={onScan}
+        onPickReplayFile={onPick}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("缺少本地回放数据");
+    fireEvent.click(within(bar).getByText("扫描本地回放"));
+    expect(onScan).toHaveBeenCalledWith(match);
+    fireEvent.click(within(bar).getByText("选择回放文件…"));
+    expect(onPick).toHaveBeenCalledWith(match);
+  });
+
+  it("shows upgraded diff banner when replay attaches and allows dismissal", () => {
+    const match = makeMatch(true);
+    const onDismiss = vi.fn();
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "upgraded",
+            dismissed: false,
+            diff: {
+              newlyExactCount: 5,
+              unlockedHiddenCount: 2,
+              undilutedCount: 3,
+              resolvedPendingCount: 0,
+              unlockedUnsupportedMode: false,
+              hasSelfCredits: true,
+              source: "auto_scan",
+              upgradedAt: Date.now(),
+            },
+          },
+        }}
+        onDismissUpgrade={onDismiss}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("已补全回放数据");
+    expect(bar.textContent).toContain("+隐藏破译 2");
+    expect(bar.textContent).toContain("+多局还原 3");
+    fireEvent.click(within(bar).getByLabelText("关闭提示"));
+    expect(onDismiss).toHaveBeenCalledWith(match.id);
+  });
+});

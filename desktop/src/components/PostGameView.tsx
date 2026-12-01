@@ -16,9 +16,16 @@ import {
   ChevronsUp,
   History,
   BarChart2,
+  Loader2,
+  FileWarning,
+  FolderOpen,
+  CheckCircle2,
+  AlertCircle,
+  FileSearch,
+  X,
 } from "lucide-react";
 import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPrediction } from "../lib/radarMath";
-import { isReplaySourced } from "../lib/replayStats";
+import { formatDuration, isReplaySourced } from "../lib/replayStats";
 import { computeMatchTags, tagsFor, type PlayerTag } from "../lib/postgameTags";
 import {
   areAllRowsExpanded,
@@ -37,7 +44,16 @@ import {
 import { SquadSpotlight, TagPill } from "./PostGameSpotlight";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { SignalQualityBadge, usePrFocus } from "./SignalQualityBadge";
-import type { Lang, LiveMatch, MatchSummaryItem, PrFocusMode, RadarPlayer, TeamAggregate } from "../types";
+import type {
+  Lang,
+  LiveMatch,
+  MatchReplayScanState,
+  MatchSummaryItem,
+  PrFocusMode,
+  RadarPlayer,
+  ReplayScanErrorCode,
+  TeamAggregate,
+} from "../types";
 
 interface Props {
   lang: Lang;
@@ -46,6 +62,12 @@ interface Props {
   onSelectMatch: (id: string) => void;
   onTriggerPoll: (id: string) => void;
   polling: boolean;
+  replayScanStates?: Record<string, MatchReplayScanState>;
+  onScanReplay?: (match: LiveMatch) => void;
+  onPickReplayFile?: (match: LiveMatch) => void;
+  onCancelAutoScan?: (matchId: string) => void;
+  onDismissUpgrade?: (matchId: string) => void;
+  onOpenSettings?: () => void;
 }
 
 /**
@@ -832,6 +854,358 @@ function formatMatchTime(startedAtSec: number, zh: boolean): string {
   return d.getFullYear() === startOfToday.getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}-${md}`;
 }
 
+function formatScanError(code: ReplayScanErrorCode, zh: boolean): string {
+  switch (code) {
+    case "roster_mismatch":
+      return zh ? "所选回放与本局阵容不一致，已拦截" : "Selected replay does not match this battle's roster";
+    case "uploader_mismatch":
+      return zh ? "所选回放的录制玩家与本局账号不匹配" : "Replay recorder does not match your account in this battle";
+    case "map_mismatch":
+      return zh ? "所选回放的地图与本局不一致" : "Selected replay map does not match this battle";
+    case "mode_mismatch":
+      return zh ? "所选回放的战斗模式与本局不一致" : "Selected replay battle mode does not match this battle";
+    case "time_mismatch":
+      return zh ? "所选回放的对局时间与本局相差过大" : "Selected replay timestamp does not match this battle";
+    case "arena_conflict":
+      return zh ? "该对局已绑定不同的权威回放对局号" : "This match is already bound to a different replay arena ID";
+    case "ambiguous_candidates":
+      return zh
+        ? "本地发现多场相同阵容的匹配回放，请手动选择对应文件"
+        : "Multiple matching replays found for this roster; please pick the exact file";
+    case "no_constants":
+      return zh
+        ? "新游戏版本字段表暂未同步，将在稍后自动重试"
+        : "Game build replay layout constants are not published yet; will retry later";
+    case "quota_exceeded":
+      return zh ? "回放上传频率达到上限，请稍后再试" : "Replay upload rate limit reached; please retry shortly";
+    case "unsupported_server":
+      return zh ? "当前服务端版本暂不支持录像补全接口" : "Server does not support replay attachment yet";
+    case "corrupt_replay":
+      return zh ? "无法解析该回放文件（可能已损坏或格式异常）" : "Failed to parse replay file (corrupted or invalid format)";
+    default:
+      return zh ? "上传回放结算失败，请检查网络后重试" : "Failed to upload replay results; check connection and retry";
+  }
+}
+
+function ReplayEnrichmentBar({
+  match,
+  hasReplay,
+  state,
+  zh,
+  onScanReplay,
+  onPickReplayFile,
+  onCancelAutoScan,
+  onDismissUpgrade,
+  onOpenSettings,
+}: {
+  match: LiveMatch;
+  hasReplay: boolean;
+  state: MatchReplayScanState;
+  zh: boolean;
+  onScanReplay?: (match: LiveMatch) => void;
+  onPickReplayFile?: (match: LiveMatch) => void;
+  onCancelAutoScan?: (matchId: string) => void;
+  onDismissUpgrade?: (matchId: string) => void;
+  onOpenSettings?: () => void;
+}) {
+  if (hasReplay) {
+    if (state.phase !== "upgraded" || state.dismissed) return null;
+    const { diff } = state;
+    const isSquad = diff.source === "squad_ws";
+    return (
+      <div
+        data-testid="replay-enrichment-bar"
+        className="px-3.5 @[560px]:px-4 py-2.5 border-t border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs replay-unlock"
+        style={{ background: "color-mix(in srgb, var(--success) 9%, var(--bg-card))" }}
+      >
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--success)" }} />
+          <span className="font-semibold text-[var(--text-primary)]">
+            {isSquad
+              ? zh
+                ? "已同步队友上传的回放结算"
+                : "Synced squadmate replay results"
+              : zh
+                ? "已补全回放数据"
+                : "Replay data attached"}
+          </span>
+          {diff.unlockedHiddenCount > 0 && (
+            <span
+              className="chip"
+              style={{ color: "var(--success)", background: "color-mix(in srgb, var(--success) 14%, transparent)" }}
+            >
+              {zh ? `+隐藏破译 ${diff.unlockedHiddenCount}` : `+${diff.unlockedHiddenCount} hidden`}
+            </span>
+          )}
+          {diff.undilutedCount > 0 && (
+            <span
+              className="chip"
+              style={{ color: "var(--success)", background: "color-mix(in srgb, var(--success) 14%, transparent)" }}
+            >
+              {zh ? `+多局还原 ${diff.undilutedCount}` : `+${diff.undilutedCount} undiluted`}
+            </span>
+          )}
+          {diff.resolvedPendingCount > 0 && (
+            <span
+              className="chip"
+              style={{ color: "var(--success)", background: "color-mix(in srgb, var(--success) 14%, transparent)" }}
+            >
+              {zh ? `+未解析 ${diff.resolvedPendingCount}` : `+${diff.resolvedPendingCount} resolved`}
+            </span>
+          )}
+          <span className="text-[11px] text-[var(--text-secondary)]">
+            {zh ? "· 已解锁承伤 / 命中率 / 伤害构成 / 勋章" : "· Unlocked taken DMG, accuracy, DMG split & ribbons"}
+          </span>
+        </div>
+        {onDismissUpgrade && (
+          <button
+            type="button"
+            onClick={() => onDismissUpgrade(match.id)}
+            aria-label={zh ? "关闭提示" : "Dismiss"}
+            className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  // Only show missing-replay bar once the match is no longer live (or has summary info)
+  if (match.status === "live") return null;
+
+  let toneBg = "color-mix(in srgb, var(--warning) 8%, var(--bg-card))";
+  if (state.phase === "auto-scanning" || state.phase === "manual-scanning" || state.phase === "found-and-uploading") {
+    toneBg = "color-mix(in srgb, var(--accent) 7%, var(--bg-card))";
+  } else if (state.phase === "error") {
+    toneBg = "color-mix(in srgb, var(--danger) 8%, var(--bg-card))";
+  }
+
+  return (
+    <div
+      data-testid="replay-enrichment-bar"
+      className="px-3.5 @[560px]:px-4 py-2.5 border-t border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2.5 text-xs min-w-0"
+      style={{ background: toneBg }}
+    >
+      <div className="flex items-center gap-2 min-w-0 flex-1">
+        {state.phase === "idle" && (
+          <>
+            <FileWarning className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warning)" }} />
+            <span className="min-w-0 break-words text-[var(--text-secondary)]">
+              <b className="text-[var(--text-primary)]">{zh ? "缺少本地回放数据" : "Missing local replay data"}</b>
+              {" · "}
+              {zh
+                ? "仅显示云端差值，未含隐藏玩家、承伤、命中率、伤害构成与勋章"
+                : "WG API diff only — missing hidden profiles, taken DMG, accuracy, DMG split & ribbons"}
+            </span>
+          </>
+        )}
+
+        {state.phase === "auto-scanning" && (
+          <>
+            <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[var(--accent-text)]" />
+            <span className="min-w-0 break-words text-[var(--text-secondary)]">
+              <b className="text-[var(--text-primary)]">
+                {zh
+                  ? `正在自动扫描本地回放…（第 ${state.attempt}/${state.maxAttempts} 次）`
+                  : `Auto-scanning replays folder… (${state.attempt}/${state.maxAttempts})`}
+              </b>
+              {" · "}
+              {zh ? "等待游戏完成战后写盘" : "Waiting for WoWS to flush post-battle replay"}
+            </span>
+          </>
+        )}
+
+        {state.phase === "manual-scanning" && (
+          <>
+            <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[var(--accent-text)]" />
+            <span className="min-w-0 break-words font-semibold text-[var(--text-primary)]">
+              {zh ? "正在扫描游戏 replays 目录匹配本局录像…" : "Scanning WoWS replays directory for this battle…"}
+            </span>
+          </>
+        )}
+
+        {state.phase === "found-and-uploading" && (
+          <>
+            <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" style={{ color: "var(--success)" }} />
+            <span className="min-w-0 break-words text-[var(--text-secondary)]">
+              <b className="text-[var(--text-primary)]">
+                {zh ? `已匹配 ${state.fileName}` : `Matched ${state.fileName}`}
+              </b>
+              {" · "}
+              {zh ? "正在提取精确战报并更新总结…" : "Extracting exact results and upgrading summary…"}
+            </span>
+          </>
+        )}
+
+        {state.phase === "incomplete-replay" && (
+          <>
+            {state.awaitingBattleEnd ? (
+              <Clock className="w-3.5 h-3.5 shrink-0 animate-pulse text-[var(--accent-text)]" />
+            ) : (
+              <Info className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warning)" }} />
+            )}
+            <span className="min-w-0 break-words text-[var(--text-secondary)]">
+              {state.awaitingBattleEnd
+                ? zh
+                  ? "已定位本局回放，等待对局完全结束写入结算数据（提前回港需等本局结束）…"
+                  : "Replay located; waiting for battle to finish writing results (early exit waits for match end)…"
+                : state.stillWriting
+                  ? zh
+                    ? `本局回放${state.fileName ? `（${state.fileName}）` : ""}仍在写入或被游戏占用，请稍后点击重新检查`
+                    : `Replay${state.fileName ? ` (${state.fileName})` : ""} is still being written or locked by the game; recheck shortly`
+                  : zh
+                    ? `找到本局回放${state.fileName ? `（${state.fileName}）` : ""}，但缺少战后结算块（提前退出或关闭了游戏客户端）`
+                    : `Replay${state.fileName ? ` (${state.fileName})` : ""} has no post-battle results block (left early or closed client)`}
+            </span>
+          </>
+        )}
+
+        {state.phase === "not-found" && (
+          <>
+            <Info className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+            <span className="min-w-0 break-words text-[var(--text-secondary)]">
+              {state.reason === "replays_disabled"
+                ? zh
+                  ? "检测到游戏未开启录像保存（preferences.xml: isReplayEnabled=false），无法自动补全"
+                  : "Replays are disabled in preferences.xml (isReplayEnabled=false)"
+                : zh
+                  ? `未在 replays 目录找到匹配回放（已检查 ${state.scannedFiles} 个文件）`
+                  : `No matching .wowsreplay found (${state.scannedFiles} files checked)`}
+            </span>
+          </>
+        )}
+
+        {state.phase === "path-not-configured" && (
+          <>
+            <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warning)" }} />
+            <span className="min-w-0 break-words text-[var(--text-secondary)]">
+              {state.reason === "browser_runtime"
+                ? zh
+                  ? "本地回放扫描需在桌面客户端运行"
+                  : "Local replay scanning requires the desktop app"
+                : zh
+                  ? "尚未配置有效的战舰世界安装目录，无法自动扫描本地回放"
+                  : "WoWS install folder is not configured; cannot auto-scan local replays"}
+            </span>
+          </>
+        )}
+
+        {state.phase === "error" && (
+          <>
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--danger)" }} />
+            <span className="min-w-0 break-words text-[var(--text-primary)] font-medium">
+              {formatScanError(state.code, zh)}
+            </span>
+          </>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        {state.phase === "auto-scanning" ? (
+          <>
+            {onScanReplay && (
+              <button
+                type="button"
+                onClick={() => onScanReplay(match)}
+                className="btn py-1 px-2.5 text-[11.5px]"
+              >
+                <FileSearch className="w-3.5 h-3.5" />
+                {zh ? "立即重试" : "Scan Now"}
+              </button>
+            )}
+            {onPickReplayFile && (
+              <button
+                type="button"
+                onClick={() => onPickReplayFile(match)}
+                className="btn py-1 px-2.5 text-[11.5px]"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                {zh ? "选择文件…" : "Pick File…"}
+              </button>
+            )}
+            {onCancelAutoScan && (
+              <button
+                type="button"
+                onClick={() => onCancelAutoScan(match.id)}
+                className="px-2 py-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {zh ? "停止" : "Stop"}
+              </button>
+            )}
+          </>
+        ) : state.phase === "manual-scanning" || state.phase === "found-and-uploading" ? (
+          <button type="button" disabled className="btn btn-primary py-1 px-2.5 text-[11.5px]">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            {state.phase === "manual-scanning"
+              ? zh
+                ? "扫描中…"
+                : "Scanning…"
+              : zh
+                ? "补全中…"
+                : "Uploading…"}
+          </button>
+        ) : state.phase === "path-not-configured" ? (
+          <>
+            {state.reason !== "browser_runtime" && onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="btn btn-primary py-1 px-2.5 text-[11.5px]"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                {zh ? "设置游戏目录" : "Set WoWS Folder"}
+              </button>
+            )}
+            {state.reason !== "browser_runtime" && onPickReplayFile && (
+              <button
+                type="button"
+                onClick={() => onPickReplayFile(match)}
+                className="btn py-1 px-2.5 text-[11.5px]"
+              >
+                {zh ? "手动选择 .wowsreplay…" : "Choose .wowsreplay…"}
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            {onScanReplay && (
+              <button
+                type="button"
+                onClick={() => onScanReplay(match)}
+                className="btn btn-primary py-1 px-2.5 text-[11.5px]"
+              >
+                <FileSearch className="w-3.5 h-3.5" />
+                {state.phase === "idle"
+                  ? zh
+                    ? "扫描本地回放"
+                    : "Scan Local Replay"
+                  : state.phase === "incomplete-replay"
+                    ? zh
+                      ? "重新检查回放"
+                      : "Recheck Replay"
+                    : zh
+                      ? "重新扫描"
+                      : "Rescan"}
+              </button>
+            )}
+            {onPickReplayFile && (
+              <button
+                type="button"
+                onClick={() => onPickReplayFile(match)}
+                className="btn py-1 px-2.5 text-[11.5px]"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                {zh ? "选择回放文件…" : "Select File…"}
+              </button>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const PostGameView: React.FC<Props> = ({
   lang,
   match,
@@ -839,6 +1213,12 @@ export const PostGameView: React.FC<Props> = ({
   onSelectMatch,
   onTriggerPoll,
   polling,
+  replayScanStates,
+  onScanReplay,
+  onPickReplayFile,
+  onCancelAutoScan,
+  onDismissUpgrade,
+  onOpenSettings,
 }) => {
   const zh = lang === "zh";
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -908,6 +1288,8 @@ export const PostGameView: React.FC<Props> = ({
   );
 
   const hasReplay = match?.coverage?.result_source === "replay";
+  const activeScanState: MatchReplayScanState = (match && replayScanStates?.[match.id]) || { phase: "idle" };
+  const justUpgraded = activeScanState.phase === "upgraded" && !activeScanState.dismissed;
 
   const outcomeMeta = (outcome: string, status: string) =>
     outcome === "win"
@@ -958,6 +1340,13 @@ export const PostGameView: React.FC<Props> = ({
         {history.map((item) => {
           const active = match?.id === item.id;
           const om = outcomeMeta(item.outcome, item.status);
+          const itemScan = replayScanStates?.[item.id];
+          const itemHasReplay = item.coverage?.result_source === "replay";
+          const itemScanning =
+            itemScan?.phase === "auto-scanning" ||
+            itemScan?.phase === "manual-scanning" ||
+            itemScan?.phase === "found-and-uploading";
+          const itemJustUpgraded = itemScan?.phase === "upgraded" && !itemScan.dismissed;
           return (
             <button
               key={item.id}
@@ -982,19 +1371,59 @@ export const PostGameView: React.FC<Props> = ({
                   {om.short}
                 </span>
               </div>
-              <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex justify-between gap-2 tnum min-w-0">
+              <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex items-center justify-between gap-1.5 tnum min-w-0">
                 <span className="truncate">
                   {item.realm.toUpperCase()} · {item.match_group}
                 </span>
-                <span
-                  className="shrink-0"
-                  title={`${new Date(item.started_at * 1000).toLocaleString(zh ? "zh-CN" : "en-US")} · ${
-                    zh
-                      ? `归因 ${item.coverage.exact_count}/${item.coverage.total_humans} 精确`
-                      : `${item.coverage.exact_count}/${item.coverage.total_humans} exact`
-                  }`}
-                >
-                  {formatMatchTime(item.started_at, zh)}
+                <span className="inline-flex items-center gap-1 shrink-0">
+                  {itemScanning ? (
+                    <Loader2
+                      role="img"
+                      className="w-3 h-3 animate-spin text-[var(--accent-text)] shrink-0"
+                      aria-label={zh ? "正在扫描回放" : "Scanning replay"}
+                    />
+                  ) : itemJustUpgraded ? (
+                    <span
+                      className="chip shrink-0"
+                      style={{
+                        height: "14px",
+                        fontSize: "9.5px",
+                        padding: "0 4px",
+                        color: "var(--success)",
+                        background: "color-mix(in srgb, var(--success) 13%, transparent)",
+                      }}
+                    >
+                      {zh ? "已补全" : "Replay ✓"}
+                    </span>
+                  ) : !itemHasReplay && item.status !== "live" ? (
+                    <span
+                      className="chip shrink-0"
+                      style={{
+                        height: "14px",
+                        fontSize: "9.5px",
+                        padding: "0 4px",
+                        color: "var(--warning)",
+                        background: "color-mix(in srgb, var(--warning) 12%, transparent)",
+                      }}
+                      title={
+                        zh
+                          ? `未解析本地回放（当前仅云端差值 ${item.coverage.exact_count}/${item.coverage.total_humans} 精确）`
+                          : `Missing replay data (WG API diff only: ${item.coverage.exact_count}/${item.coverage.total_humans} exact)`
+                      }
+                    >
+                      {zh ? "缺回放" : "No Replay"}
+                    </span>
+                  ) : null}
+                  <span
+                    className="shrink-0"
+                    title={`${new Date(item.started_at * 1000).toLocaleString(zh ? "zh-CN" : "en-US")} · ${
+                      zh
+                        ? `归因 ${item.coverage.exact_count}/${item.coverage.total_humans} 精确${itemHasReplay ? " · 录像精确" : ""}`
+                        : `${item.coverage.exact_count}/${item.coverage.total_humans} exact${itemHasReplay ? " · Replay" : ""}`
+                    }`}
+                  >
+                    {formatMatchTime(item.started_at, zh)}
+                  </span>
                 </span>
               </div>
             </button>
@@ -1106,6 +1535,9 @@ export const PostGameView: React.FC<Props> = ({
                               <b className="text-[var(--text-primary)]">{match.map_display_name || match.map_name}</b>
                             )}{" "}
                             · {match.realm.toUpperCase()} · {match.match_group}
+                            {match.coverage.battle_duration_sec != null && match.coverage.battle_duration_sec > 0 && (
+                              <span className="tnum"> · {formatDuration(match.coverage.battle_duration_sec)}</span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -1125,52 +1557,94 @@ export const PostGameView: React.FC<Props> = ({
                             </div>
                           </div>
                         </div>
-                        {(match.status === "post_pending" ||
-                          (match.status === "partial" &&
-                            match.coverage.unresolved_count > 0 &&
-                            Date.now() / 1000 - match.started_at <= 86400)) && (
-                          <button onClick={() => onTriggerPoll(match.id)} disabled={polling} className="btn btn-primary">
-                            <RefreshCw className={`w-3.5 h-3.5 ${polling ? "animate-spin" : ""}`} />
-                            {zh ? "立即检查战后数据" : "Check Post-Game Now"}
-                          </button>
-                        )}
+                        {!hasReplay &&
+                          (match.status === "post_pending" ||
+                            (match.status === "partial" &&
+                              match.coverage.unresolved_count > 0 &&
+                              Date.now() / 1000 - match.started_at <= 86400)) && (
+                            <button
+                              onClick={() => onTriggerPoll(match.id)}
+                              disabled={polling}
+                              className="btn py-1 px-2.5 text-[11.5px]"
+                              title={
+                                zh
+                                  ? "重新向 WG 官方云端接口查询未结算玩家差值（不含隐藏玩家、勋章与命中率；完整数据请扫描本地回放）"
+                                  : "Re-poll WG cloud API for pending/unresolved players (excludes hidden profiles, ribbons & accuracy; scan local replay for complete data)"
+                              }
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${polling ? "animate-spin" : ""}`} />
+                              {zh ? "刷新云端差值" : "Check WG API"}
+                            </button>
+                          )}
                       </div>
                     </div>
                     <div className="px-3.5 @[560px]:px-4 py-3 border-t border-[var(--border-color)] bg-[var(--bg-card)] min-w-0">
-                      <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] font-semibold text-[var(--text-secondary)] mb-2 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-[var(--text-secondary)] mb-2 min-w-0">
                         <div className="flex items-start gap-1.5 min-w-0">
                           {match.coverage.unsupported_mode ? (
                             <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                           ) : (
-                            <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <ShieldCheck
+                              className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                              style={hasReplay ? { color: "var(--success)" } : undefined}
+                            />
                           )}
                           <span className="min-w-0 break-words">
                             {match.coverage.unsupported_mode
                               ? zh
-                                ? "该战斗模式不受 WG /ships/stats/ 战后差值支持（仅显示局内预测）。"
-                                : "This battle mode is not tracked by WG /ships/stats/ (pre-match predictions only)."
-                              : zh
-                                ? `归因覆盖率 ${match.coverage.exact_count}/${match.coverage.total_humans} 精确（${match.coverage.coverage_pct}%）· 评分不含高账加成经验，点击任意行可看评分因子明细`
-                                : `Attribution coverage ${match.coverage.exact_count}/${match.coverage.total_humans} exact (${match.coverage.coverage_pct}%) · Premium-XP invariant; click any row for score breakdown`}
+                                ? "该战斗模式不受 WG /ships/stats/ 战后差值支持（扫描本地回放可解锁完整战后数据）。"
+                                : "This battle mode is not tracked by WG /ships/stats/ (scan local replay to unlock full post-game stats)."
+                              : hasReplay
+                                ? zh
+                                  ? `本地回放精确结算 · 全员 ${match.coverage.exact_count}/${match.coverage.total_humans} 单局实测数据（含裸经验、伤害构成与勋章），点击任意行看评分明细`
+                                  : `Exact replay results · ${match.coverage.exact_count}/${match.coverage.total_humans} single-battle records (Base XP, DMG split & ribbons); click any row for score breakdown`
+                                : zh
+                                  ? `归因覆盖率 ${match.coverage.exact_count}/${match.coverage.total_humans} 精确（${match.coverage.coverage_pct}%）· 评分不含高账加成经验，点击任意行看评分明细`
+                                  : `Attribution coverage ${match.coverage.exact_count}/${match.coverage.total_humans} exact (${match.coverage.coverage_pct}%) · Premium-XP invariant; click any row for score breakdown`}
                           </span>
                         </div>
-                        {!match.coverage.unsupported_mode && (
-                          <SignalQualityBadge
-                            signalTier={
-                              hasReplay
-                                ? "replay_verified"
-                                : match.coverage.exact_count > 0
-                                  ? "api_exact"
-                                  : match.coverage.diluted_count > 0
-                                    ? "api_diluted"
-                                    : null
-                            }
-                            lang={lang}
-                          />
-                        )}
+                        <div className="flex items-center gap-2 shrink-0">
+                          {!match.coverage.unsupported_mode && (
+                            <SignalQualityBadge
+                              signalTier={
+                                hasReplay
+                                  ? "replay_verified"
+                                  : match.coverage.exact_count > 0
+                                    ? "api_exact"
+                                    : match.coverage.diluted_count > 0
+                                      ? "api_diluted"
+                                      : null
+                              }
+                              lang={lang}
+                            />
+                          )}
+                          {hasReplay &&
+                            selfPlayer &&
+                            (selfPlayer.earned_credits == null || selfPlayer.earned_xp == null) &&
+                            onScanReplay && (
+                              <button
+                                type="button"
+                                onClick={() => onScanReplay(match)}
+                                className="text-[11px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
+                              >
+                                {zh ? "补全个人银币/经验" : "Attach own credits/XP"}
+                              </button>
+                            )}
+                        </div>
                       </div>
                       {!match.coverage.unsupported_mode && <CoverageStrip c={match.coverage} zh={zh} />}
                     </div>
+                    <ReplayEnrichmentBar
+                      match={match}
+                      hasReplay={hasReplay}
+                      state={activeScanState}
+                      zh={zh}
+                      onScanReplay={onScanReplay}
+                      onPickReplayFile={onPickReplayFile}
+                      onCancelAutoScan={onCancelAutoScan}
+                      onDismissUpgrade={onDismissUpgrade}
+                      onOpenSettings={onOpenSettings}
+                    />
                   </div>
                 );
               })()}
@@ -1183,6 +1657,8 @@ export const PostGameView: React.FC<Props> = ({
                 matchId={match.id}
                 lang={lang}
                 onOpenBreakdown={handleOpenBreakdown}
+                hasReplay={hasReplay}
+                justUpgraded={justUpgraded}
                 title={
                   spotlightPlayers.length > 1
                     ? zh

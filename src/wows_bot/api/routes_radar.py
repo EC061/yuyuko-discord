@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError
@@ -13,7 +13,7 @@ from wows_bot.api.app import ApiContainer, get_approved_account, get_container
 from wows_bot.config import normalize_realm
 from wows_bot.db.accounts_repo import AppAccount
 from wows_bot.services.radar import MatchNotFoundError, serialize_match_for_client
-from wows_bot.services.replay_results import ReplayResultsError
+from wows_bot.services.replay_results import ReplayConflictError, ReplayResultsError
 
 router = APIRouter(prefix="/radar", tags=["radar"])
 
@@ -158,9 +158,19 @@ async def trigger_postgame(
     return {"queued": queued, "status": match["status"]}
 
 
+class ReplayHeaderPayload(BaseModel):
+    map_name: str = Field(default="", max_length=128)
+    match_group: str = Field(default="", max_length=64)
+    started_at: int | None = None
+
+
 class ReplayResultsRequest(BaseModel):
     client_version: str = Field(min_length=3, max_length=64)
-    results: dict[str, Any]
+    results: dict[str, Any] | None = None
+    results_json: str | None = None
+    arena_unique_id: str | None = Field(default=None, max_length=32)
+    source: Literal["watcher", "auto_scan", "manual"] | None = None
+    replay_header: ReplayHeaderPayload | None = None
 
 
 @router.post("/matches/{match_id}/replay-results")
@@ -172,7 +182,11 @@ async def upload_replay_results(
 ) -> dict[str, Any]:
     """Exact end-of-battle results extracted from the uploader's own `.wowsreplay`."""
     if not container.auth.rate_limiter.allow(f"replay_results:{account.id}", limit=20, window_seconds=3600):
-        raise HTTPException(status_code=429, detail="replay_results_quota_exceeded")
+        raise HTTPException(
+            status_code=429,
+            detail="replay_results_quota_exceeded",
+            headers={"Retry-After": "600"},
+        )
 
     raw_cl = request.headers.get("content-length")
     if raw_cl is not None:
@@ -201,13 +215,33 @@ async def upload_replay_results(
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="invalid_replay_results") from exc
 
-    players = body.results.get("playersPublicInfo")
+    parsed_results: dict[str, Any] | None = body.results
+    if body.results_json is not None:
+        try:
+            decoded = json.loads(body.results_json, parse_constant=_reject_non_finite_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_replay_results") from exc
+        if not isinstance(decoded, dict):
+            raise HTTPException(status_code=422, detail="invalid_replay_results")
+        parsed_results = decoded
+    if not isinstance(parsed_results, dict):
+        raise HTTPException(status_code=422, detail="invalid_replay_results")
+
+    expected_arena_id: int | None = None
+    if body.arena_unique_id is not None:
+        trimmed_arena = body.arena_unique_id.strip()
+        if trimmed_arena:
+            if not (trimmed_arena.isascii() and trimmed_arena.isdigit()):
+                raise HTTPException(status_code=422, detail="invalid_replay_results")
+            expected_arena_id = int(trimmed_arena)
+
+    players = parsed_results.get("playersPublicInfo")
     if not isinstance(players, dict) or not (1 <= len(players) <= 64):
         raise HTTPException(status_code=422, detail="invalid_replay_results")
-    common_list = body.results.get("commonList")
+    common_list = parsed_results.get("commonList")
     if common_list is not None and not isinstance(common_list, list):
         raise HTTPException(status_code=422, detail="invalid_replay_results")
-    private_list = body.results.get("privateDataList")
+    private_list = parsed_results.get("privateDataList")
     if private_list is not None and not isinstance(private_list, list):
         raise HTTPException(status_code=422, detail="invalid_replay_results")
 
@@ -216,15 +250,20 @@ async def upload_replay_results(
         fallback=container.settings.default_language,
     )
     try:
-        match = await container.radar.ingest_replay_results(
+        match, attachment = await container.radar.ingest_replay_results_detailed(
             match_id=match_id,
             owner_account_id=account.id,
             client_version=body.client_version,
-            results=body.results,
+            results=parsed_results,
             lang=lang,
+            source=body.source,
+            replay_header=body.replay_header.model_dump() if body.replay_header else None,
+            expected_arena_unique_id=expected_arena_id,
         )
     except MatchNotFoundError as exc:
         raise HTTPException(status_code=404, detail="match_not_found") from exc
+    except ReplayConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ReplayResultsError as exc:
         raise HTTPException(status_code=422, detail=f"replay_results_rejected:{exc}") from exc
-    return {"match": match}
+    return {"match": match, "attachment": attachment}
