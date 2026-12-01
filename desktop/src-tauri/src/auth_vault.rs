@@ -905,6 +905,26 @@ mod tests {
     #[test]
     fn validates_wg_login_url_strictly() {
         let srv = "https://stats.example.com";
+        // Real captured Wargaming nofollow=1 OpenID URLs across NA, EU, and ASIA
+        let dev_srv = "https://wows-dev.edwardcheng.net";
+        assert!(validate_wg_login_url(
+            "https://na.wargaming.net/id/openid/?openid.assoc_handle=%7BHMAC-SHA1%7D%7B6af74a55%7D%7BA0uzJw%3D%3D%7D&openid.ax.if_available=ext0%2Cext1%2Cext2%2Cext3&openid.ax.mode=fetch_request&openid.ax.type.ext0=http%3A%2F%2Faxschema.openid.wargaming.net%2Fidentity%2Fsso%2Fnotifications%2Fdisable&openid.ax.type.ext1=http%3A%2F%2Faxschema.openid.wargaming.net%2Fspa%2Fid&openid.ax.type.ext2=http%3A%2F%2Faxschema.org%2FnamePerson%2Ffriendly&openid.ax.type.ext3=http%3A%2F%2Faxschema.openid.wargaming.net%2Fidentity%2Flanguage&openid.claimed_id=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.identity=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.mode=checkid_setup&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.ns.ax=http%3A%2F%2Fopenid.net%2Fsrv%2Fax%2F1.0&openid.realm=https%3A%2F%2Fapi.worldoftanks.com%2F&openid.return_to=https%3A%2F%2Fapi.worldoftanks.com%2Fid%2Fcomplete%2F%3Fredirect_uri%3Dhttps%253A%252F%252Fwows-dev.edwardcheng.net%252Fapi%252Fv1%252Fwg-auth%252Fcallback%252Fteststate123%26application_id%3DREDACTED_APP_ID%26language%3Den%26expires_at%3D1796135137%26janrain_nonce%3D2026-12-01T13%253A25%253A38ZHMyzZD",
+            "na",
+            dev_srv
+        )
+        .is_ok());
+        assert!(validate_wg_login_url(
+            "https://eu.wargaming.net/id/openid/?openid.assoc_handle=%7BHMAC-SHA1%7D%7B6aef20de%7D%7BEq07Hw%3D%3D%7D&openid.mode=checkid_setup&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.realm=https%3A%2F%2Fapi.worldoftanks.eu%2F&openid.return_to=https%3A%2F%2Fapi.worldoftanks.eu%2Fid%2Fcomplete%2F%3Fredirect_uri%3Dhttps%253A%252F%252Fwows-dev.edwardcheng.net%252Fapi%252Fv1%252Fwg-auth%252Fcallback%252Fteststate123%26application_id%3DREDACTED_APP_ID%26language%3Den%26expires_at%3D1796135137%26janrain_nonce%3D2026-12-01T13%253A25%253A39ZIW0xko",
+            "eu",
+            dev_srv
+        )
+        .is_ok());
+        assert!(validate_wg_login_url(
+            "https://asia.wargaming.net/id/openid/?openid.assoc_handle=%7BHMAC-SHA1%7D%7B6af7476d%7D%7B%2FQwjGQ%3D%3D%7D&openid.mode=checkid_setup&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.realm=https%3A%2F%2Fapi.worldoftanks.asia%2F&openid.return_to=https%3A%2F%2Fapi.worldoftanks.asia%2Fid%2Fcomplete%2F%3Fredirect_uri%3Dhttps%253A%252F%252Fwows-dev.edwardcheng.net%252Fapi%252Fv1%252Fwg-auth%252Fcallback%252Fteststate123%26application_id%3DREDACTED_APP_ID%26language%3Dth%26expires_at%3D1796135137%26janrain_nonce%3D2026-12-01T13%253A25%253A40Z5ylrlm",
+            "asia",
+            dev_srv
+        )
+        .is_ok());
         // Server-resolved nofollow=1 OpenID URLs (regional + apex)
         assert!(validate_wg_login_url(
             "https://na.wargaming.net/id/openid/?openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.return_to=https%3A%2F%2Fapi.worldoftanks.com%2Fwot%2Fauth%2Flogin%2Fopenid%2F%3Fredirect_uri%3Dhttps%253A%252F%252Fstats.example.com%252Fapi%252Fv1%252Fwg-auth%252Fcallback%252Fst123",

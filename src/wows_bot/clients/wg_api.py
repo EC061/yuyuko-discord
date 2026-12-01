@@ -438,10 +438,9 @@ class WGApiClient:
             or not unquoted_path.startswith(allowed_prefixes)
         ):
             raise WGApiError(f"WG API returned unexpected OpenID location on {realm}")
-        if self.application_id and (
-            self.application_id in location or self.application_id in unquote(location)
-        ):
-            raise WGApiError(f"WG API OpenID location unexpectedly exposed application_id on {realm}")
+        # Note: Wargaming's OpenID provider legitimately embeds application_id inside its
+        # openid.return_to query param for the consent screen; IP restrictions on the WG app
+        # still protect server-to-server API endpoints.
         return location
 
     async def auth_prolongate(
