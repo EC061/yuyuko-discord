@@ -21,10 +21,24 @@ const RevealWindowOnMount: React.FC<{ children: React.ReactNode }> = ({ children
   return <>{children}</>;
 };
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <RevealWindowOnMount>
-      <App />
-    </RevealWindowOnMount>
-  </React.StrictMode>
-);
+async function mount() {
+  const root = ReactDOM.createRoot(document.getElementById("root")!);
+  if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("fixture") === "postgame") {
+    const { PostGameFixture } = await import("./dev/PostGameFixture");
+    root.render(
+      <React.StrictMode>
+        <PostGameFixture />
+      </React.StrictMode>
+    );
+    return;
+  }
+  root.render(
+    <React.StrictMode>
+      <RevealWindowOnMount>
+        <App />
+      </RevealWindowOnMount>
+    </React.StrictMode>
+  );
+}
+
+void mount();
