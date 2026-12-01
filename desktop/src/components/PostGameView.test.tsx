@@ -340,4 +340,120 @@ describe("PostGameView responsive boards", () => {
     expect(onSelectMatch).toHaveBeenCalledWith("match-1");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
+
+  it("displays both Rating (0-10) and dual PR simultaneously and opens PlayerBreakdownDrawer with divergence banner", () => {
+    const match = makeMatch(true);
+    match.players[0] = makePlayer({
+      nickname: "CaptainCarry",
+      is_self: true,
+      post_source: "replay",
+      actual_base_xp: 2640,
+      actual_classic_pr: 1180,
+      actual_impact_pr: 2040,
+      signal_tier: "replay_verified",
+      actual_breakdown: {
+        model_version: "v2",
+        signal_tier: "replay_verified",
+        expected_source: "wows_numbers_exact",
+        classic_pr: 1180,
+        impact_pr: 2040,
+        base_xp_team_rank: 1,
+        factors: [
+          { key: "base_xp", weight: 0.4, ratio: 1.95, score_contribution: 0.78, raw: { base_xp: 2640, team_rank: 1 } },
+          { key: "objectives", weight: 0.12, ratio: 1.8, score_contribution: 0.22 },
+        ],
+      },
+    });
+
+    render(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    // Score cells show PR micro-lines alongside 0-10 ratings
+    expect(screen.getAllByTestId("row-pr-micro").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/2,040/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/1,180/).length).toBeGreaterThan(0);
+
+    // Spotlight "Why?" button opens the shared PlayerBreakdownDrawer
+    fireEvent.click(screen.getByTestId("spotlight-why-CaptainCarry"));
+    const drawer = screen.getByTestId("player-breakdown-drawer");
+    expect(drawer).toBeTruthy();
+    expect(within(drawer).getByTestId("pr-divergence-banner")).toBeTruthy();
+    expect(within(drawer).getByTestId("factor-bars")).toBeTruthy();
+  });
+});
+
+
+describe("PostGameView replay enrichment bar and history indicators", () => {
+  it("shows missing-replay badge and manual scan / pick buttons when replay data is absent", () => {
+    const match = makeMatch(false);
+    const onScan = vi.fn();
+    const onPick = vi.fn();
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{}}
+        onScanReplay={onScan}
+        onPickReplayFile={onPick}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("缺少本地回放数据");
+    fireEvent.click(within(bar).getByText("扫描本地回放"));
+    expect(onScan).toHaveBeenCalledWith(match);
+    fireEvent.click(within(bar).getByText("选择回放文件…"));
+    expect(onPick).toHaveBeenCalledWith(match);
+  });
+
+  it("shows upgraded diff banner when replay attaches and allows dismissal", () => {
+    const match = makeMatch(true);
+    const onDismiss = vi.fn();
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "upgraded",
+            dismissed: false,
+            diff: {
+              newlyExactCount: 5,
+              unlockedHiddenCount: 2,
+              undilutedCount: 3,
+              resolvedPendingCount: 0,
+              unlockedUnsupportedMode: false,
+              hasSelfCredits: true,
+              source: "auto_scan",
+              upgradedAt: Date.now(),
+            },
+          },
+        }}
+        onDismissUpgrade={onDismiss}
+      />
+    );
+
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("已补全回放数据");
+    expect(bar.textContent).toContain("+隐藏破译 2");
+    expect(bar.textContent).toContain("+多局还原 3");
+    fireEvent.click(within(bar).getByLabelText("关闭提示"));
+    expect(onDismiss).toHaveBeenCalledWith(match.id);
+  });
 });

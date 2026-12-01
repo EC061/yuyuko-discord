@@ -45,12 +45,30 @@
         </div>
       </div>
 
-      <div class="pr-hero" style="--pr-color: {{ division_totals.avg_pr_color }};">
+      {% set div_impact_pr = division_totals.avg_impact_pr | default(None) %}
+      {% set div_hero_pr = div_impact_pr if div_impact_pr else division_totals.avg_pr %}
+      {% set div_hero_col = division_totals.avg_impact_pr_color | default(division_totals.avg_pr_color) if div_impact_pr else division_totals.avg_pr_color %}
+      {% set div_tier_key = division_totals.avg_impact_pr_tier_key | default(division_totals.avg_pr_tier_key) %}
+      {% set div_rating = division_totals.avg_impact_rating if division_totals.avg_impact_rating is defined and division_totals.avg_impact_rating is not none else (div_hero_pr | rating_from_pr) %}
+      {% set div_rating_col = division_totals.avg_impact_rating_color | default(div_rating | rating_color) %}
+      <div class="pr-hero" style="--pr-color: {{ div_hero_col }};">
         <div class="pr-hero-left">
-          <div class="pr-score-big">{{ division_totals.avg_pr }}</div>
+          <div class="rating-pill" style="--rating-color: {{ div_rating_col }};">
+            <span class="rating-pill-val">{{ "%.1f" | format(div_rating) }}</span>
+            <span class="rating-pill-lbl">{{ t("cards.avg_impact_rating") }}</span>
+          </div>
+          <div class="pr-score-big">{{ div_hero_pr | intcomma }}</div>
           <div class="pr-meta">
-            <span class="pr-tier-badge">{{ t("cards.avg_pr") }} · {{ t("pr_ratings." + division_totals.avg_pr_tier_key) }}</span>
-            <span class="pr-next-hint">{{ t("cards.division_summary") }}</span>
+            <span class="pr-tier-badge">
+              {{ t("cards.avg_impact_pr") if div_impact_pr else t("cards.avg_pr") }} · {{ t("pr_ratings." + div_tier_key) }}
+            </span>
+            <span class="pr-next-hint">
+              {% if div_impact_pr %}
+                {{ t("cards.avg_pr") }} (WN): <strong>{{ division_totals.avg_pr | intcomma }}</strong>
+              {% else %}
+                {{ t("cards.division_summary") }}
+              {% endif %}
+            </span>
           </div>
         </div>
         <div style="display:flex;gap:24px;">
@@ -67,6 +85,12 @@
 
       <div class="division-grid">
         {% for rec in records %}
+        {% set rec_ipr = rec.impact_pr_int | default(rec.impact_pr | default(None)) %}
+        {% set rec_cpr = rec.classic_pr_int | default(rec.classic_pr | default(rec.pr_int)) %}
+        {% set rec_ppr = rec_ipr if rec_ipr else rec_cpr %}
+        {% set rec_pcol = rec.impact_pr_color | default(rec_ppr | pr_color) if rec_ipr else rec.pr_color %}
+        {% set rec_rat = rec.impact_rating if rec.impact_rating is defined and rec.impact_rating is not none else (rec_ppr | rating_from_pr) %}
+        {% set rec_rcol = rec.impact_rating_color | default(rec_rat | rating_color) %}
         <div class="division-member">
           <div class="member-identity">
             {% if rec.ship_icon %}
@@ -93,16 +117,31 @@
               <div class="v">{{ rec.frags_delta }}</div>
             </div>
             <div class="mini-metric">
-              <div class="k">{{ t("cards.xp") }}</div>
-              <div class="v">{{ rec.xp_delta | intcomma }}</div>
+              {% if rec.base_xp is defined and rec.base_xp %}
+                <div class="k">{{ t("cards.base_xp") }}</div>
+                <div class="v">{{ rec.base_xp | intcomma }}</div>
+              {% else %}
+                <div class="k">{{ t("cards.xp_with_prem") }}</div>
+                <div class="v">{{ rec.xp_delta | intcomma }}</div>
+              {% endif %}
             </div>
             <div class="mini-metric">
               <div class="k">{{ t("cards.spotting") }}</div>
               <div class="v">{{ rec.spotting_delta | intcomma }}</div>
             </div>
-            <div class="mini-metric" style="border-left: 4px solid {{ rec.pr_color }};">
-              <div class="k">{{ t("cards.pr") }}</div>
-              <div class="v" style="color: {{ rec.pr_color }};">{{ rec.pr_int }}</div>
+            <div class="mini-metric">
+              <div class="k">{{ t("cards.potential") }}</div>
+              <div class="v">{{ rec.potential_delta | default(0) | intcomma }}</div>
+            </div>
+            <div class="mini-metric" style="border-left: 4px solid {{ rec_pcol }};">
+              <div class="k">{{ t("cards.impact_rating") }} · {{ t("cards.impact_pr") if rec_ipr else t("cards.pr") }}</div>
+              <div class="v" style="display:flex;align-items:baseline;gap:6px;">
+                <span class="rating-chip-sm" style="background:{{ rec_rcol }};font-size:12px;">{{ "%.1f" | format(rec_rat) }}</span>
+                <span style="color:{{ rec_pcol }};">{{ rec_ppr }}</span>
+              </div>
+              {% if rec_ipr and rec_cpr and rec_ipr != rec_cpr %}
+                <div style="font-size:10px;color:#64748b;font-weight:700;margin-top:1px;">WN {{ rec_cpr }}</div>
+              {% endif %}
             </div>
           </div>
         </div>
@@ -111,7 +150,7 @@
 
       <div class="footer">
         <span class="footer-brand">{{ t("cards.brand_name") }} · {{ t("cards.footer_generated") }}</span>
-        <span>Division Combined · {{ records | length }} Players · {{ group.realm | upper }}</span>
+        <span>{{ t("cards.baseline_exact") }} · Division Combined · {{ records | length }} Players · {{ group.realm | upper }}</span>
       </div>
     </div>
   </div>

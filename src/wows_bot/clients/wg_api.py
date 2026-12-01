@@ -24,7 +24,11 @@ from wows_bot.config import (
 from wows_bot.db.repository import ShipMeta
 
 SHIP_EXTRA_FIELDS = "pvp_solo,pvp_div2,pvp_div3,rank_solo"
-RADAR_SHIP_FIELDS = "ship_id,pvp.battles,pvp.wins,pvp.damage_dealt,pvp.frags,pvp.xp,pvp.survived_battles,pvp.damage_scouting,pvp.art_agro,pvp.torpedo_agro,pvp.planes_killed"
+RADAR_SHIP_FIELDS = (
+    "ship_id,pvp.battles,pvp.wins,pvp.damage_dealt,pvp.frags,pvp.xp,pvp.survived_battles,"
+    "pvp.damage_scouting,pvp.art_agro,pvp.torpedo_agro,pvp.planes_killed,"
+    "pvp.capture_points,pvp.dropped_capture_points"
+)
 
 PRIORITY_DISCORD = 0
 PRIORITY_RADAR = 1

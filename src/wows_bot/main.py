@@ -104,7 +104,7 @@ async def run_app(settings: Settings) -> None:
         settings.yuyuko_api_base,
         enabled=settings.enable_yuyuko_ship_rank,
     )
-    queries = QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank)
+    queries = QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank, accounts_repo=accounts_repo)
     events = EventBus()
     mailer = MailerService(settings)
     auth = AuthService(settings, accounts_repo, mailer)

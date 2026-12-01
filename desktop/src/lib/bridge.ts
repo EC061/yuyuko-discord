@@ -1,4 +1,4 @@
-import type { ParsedArenaInfo, WowsPathStatus } from "../types";
+import type { ParsedArenaInfo, ReplayMatchQuery, ReplayScanOutcome, WowsPathStatus } from "../types";
 
 export interface ApiEnvelope<T = unknown> {
   status: number;
@@ -199,6 +199,56 @@ export interface ReplayBattleResults {
 export async function readReplayBattleResults(filePath: string): Promise<ReplayBattleResults | null> {
   if (isTauriRuntime()) return tauriInvoke<ReplayBattleResults | null>("read_replay_battle_results", { filePath });
   return null;
+}
+
+/** Scan `<gameDir>/replays` (flat, versioned, nested) for a replay matching `query`. */
+export async function scanReplayForMatch(
+  gameDir: string,
+  query: ReplayMatchQuery
+): Promise<ReplayScanOutcome> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<ReplayScanOutcome>("scan_replay_for_match", { gameDir, query });
+  }
+  return {
+    status: "failed",
+    reason: "wows_path_missing",
+    terminal: true,
+    replay_path: null,
+    file_name: null,
+    diagnostics: {
+      replays_dir: null,
+      dirs_scanned: 0,
+      files_seen: 0,
+      files_in_window: 0,
+      near_misses: [],
+      elapsed_ms: 0,
+    },
+  };
+}
+
+/** Validate and extract an explicit `.wowsreplay` file against `query`. */
+export async function inspectReplayForMatch(
+  filePath: string,
+  query: ReplayMatchQuery
+): Promise<ReplayScanOutcome> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<ReplayScanOutcome>("inspect_replay_for_match", { filePath, query });
+  }
+  return {
+    status: "failed",
+    reason: "unsupported_path",
+    terminal: true,
+    replay_path: filePath,
+    file_name: null,
+    diagnostics: {
+      replays_dir: null,
+      dirs_scanned: 0,
+      files_seen: 0,
+      files_in_window: 0,
+      near_misses: [],
+      elapsed_ms: 0,
+    },
+  };
 }
 
 export async function pickDirectoryDialog(): Promise<string | null> {

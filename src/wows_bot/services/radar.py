@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from loguru import logger
@@ -25,21 +26,25 @@ from wows_bot.db.repository import Repository, ShipMeta
 from wows_bot.services.events import EventBus
 from wows_bot.services.pr import calculate_pr_aggregate, calculate_pr_single_ship, classify_pr
 from wows_bot.services.rating import (
-    RATING_MODEL_VERSION,
+    RATING_V2_MODEL_VERSION,
+    compute_match_xp_context,
     compute_weighted_wr,
+    is_afk_replay_row,
     predict_player_rating,
-    rate_actual_match,
+    rate_actual_match_v2,
     summarize_teams_and_briefing,
 )
 from wows_bot.services.replay_results import (
+    ReplayConflictError,
     ReplayConstantsStore,
     ReplayResultsError,
+    canonical_public_fingerprint,
     merge_results,
     normalize_results,
     parse_build,
     roster_key,
 )
-from wows_bot.services.stats_builder import extract_mode_bucket
+from wows_bot.services.stats_builder import extract_mode_bucket, summarize_ship_normalized_pr
 
 _BOT_NAME_RE = re.compile(r"^:[^:]+:$")
 
@@ -63,6 +68,7 @@ _STAGE2_PREMATCH_FIELDS: tuple[str, ...] = (
     "stats_status",
     "stats_retry_at",
     "account_pr",
+    "account_ship_norm_pr",
     "ship_battles",
     "ship_wr",
     "ship_avg_damage",
@@ -75,6 +81,22 @@ _STAGE2_PREMATCH_FIELDS: tuple[str, ...] = (
     "predicted_confidence",
     "predicted_breakdown",
 )
+
+_ACTUAL_RATING_FIELDS = {
+    "actual_pr": "actual_classic_pr",
+    "actual_classic_pr": "actual_classic_pr",
+    "actual_impact_pr": "actual_impact_pr",
+    "actual_rating": "actual_rating",
+    "actual_tier": "tier_key",
+    "actual_tier_key": "tier_key",
+    "actual_color": "color",
+    "rating_delta": "delta",
+    "performance_tag": "performance_tag",
+    "actual_confidence": "confidence",
+    "signal_tier": "signal_tier",
+    "expected_source": "expected_source",
+    "actual_breakdown": "breakdown",
+}
 
 _WG_POSTGAME_FIELDS: tuple[str, ...] = (
     "hidden_profile",
@@ -91,12 +113,10 @@ _WG_POSTGAME_FIELDS: tuple[str, ...] = (
     "actual_planes",
     "actual_survived",
     "actual_win",
-    "actual_pr",
-    "actual_rating",
-    "actual_tier",
-    "actual_color",
-    "rating_delta",
-    "performance_tag",
+    "post_source",
+    "actual_base_xp",
+    "actual_raw_xp",
+    *_ACTUAL_RATING_FIELDS,
 )
 
 
@@ -112,16 +132,27 @@ def _player_match_key(p: dict[str, Any]) -> tuple[str, str, int]:
     )
 
 
+_REPLAY_COVERAGE_KEYS: tuple[str, ...] = (
+    "battle_duration_sec",
+    "replay_arena_unique_id",
+    "replay_attached_at",
+    "replay_source",
+    "replay_fingerprint",
+    "replay_player_count",
+)
+
+
 def _preserve_replay_coverage(
     new_cov: dict[str, Any], old_cov: dict[str, Any] | None
 ) -> dict[str, Any]:
     if not old_cov or old_cov.get("result_source") != "replay":
         return new_cov
     merged = {**new_cov, "result_source": "replay"}
-    if "battle_duration_sec" in old_cov:
-        merged["battle_duration_sec"] = old_cov["battle_duration_sec"]
-    if "replay_arena_unique_id" in old_cov:
-        merged["replay_arena_unique_id"] = old_cov["replay_arena_unique_id"]
+    for key in _REPLAY_COVERAGE_KEYS:
+        if key in old_cov:
+            merged[key] = old_cov[key]
+    if "match_context" in old_cov:
+        merged["match_context"] = old_cov["match_context"]
     return merged
 
 
@@ -156,8 +187,13 @@ def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
 
 def serialize_match_for_client(match_doc: dict[str, Any]) -> dict[str, Any]:
     """Consistent public serializer used by REST endpoints and WebSocket events."""
+    cov = dict(match_doc.get("coverage") or {})
+    raw_arena = cov.get("replay_arena_unique_id")
+    if isinstance(raw_arena, int) and not isinstance(raw_arena, bool) and raw_arena > 0:
+        cov["replay_arena_unique_id"] = str(raw_arena)
     return {
         **match_doc,
+        "coverage": cov,
         "players": [serialize_player_for_client(p) for p in match_doc.get("players") or []],
     }
 
@@ -248,9 +284,17 @@ def _compute_coverage(players: list[dict[str, Any]], *, unsupported_mode: bool =
         }
     exact_cnt = sum(1 for p in humans if p.get("post_status") == "exact")
     diluted_cnt = sum(1 for p in humans if p.get("post_status") == "diluted")
-    hidden_cnt = sum(1 for p in humans if p.get("post_status") == "hidden" or p.get("hidden_profile"))
     pending_cnt = sum(1 for p in humans if p.get("post_status") == "pending")
     unresolved_cnt = sum(1 for p in humans if p.get("post_status") == "unresolved")
+    hidden_cnt = sum(
+        1
+        for p in humans
+        if p.get("post_status") == "hidden"
+        or (
+            p.get("hidden_profile")
+            and p.get("post_status") not in ("exact", "diluted", "pending", "unresolved")
+        )
+    )
     return {
         "total_humans": total_humans,
         "exact_count": exact_cnt,
@@ -445,6 +489,7 @@ class RadarService:
         self.wg = wg
         self.events = events
         self.default_guild_id = default_guild_id
+        self._replay_score_lock = Lock()
         self._active_user_ingests: set[str] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._retry_generations: dict[str, int] = {}
@@ -495,8 +540,14 @@ class RadarService:
         )
 
         existing = self.accounts.get_live_match_by_idempotency(owner_account_id, idem_key)
-        if not force_refresh and existing is not None:
-            return serialize_match_for_client(existing)
+        if existing is not None:
+            is_protected = (
+                not force_refresh
+                or existing.get("status") in ("completed", "partial")
+                or (existing.get("coverage") or {}).get("result_source") == "replay"
+            )
+            if is_protected:
+                return serialize_match_for_client(existing)
 
         if owner_account_id in self._active_user_ingests:
             raise RuntimeError("radar_ingest_already_in_progress")
@@ -698,14 +749,22 @@ class RadarService:
             "deadline_at": deadline_at,
             "status": "unsupported_mode" if unsupported_mode else "live",
             "outcome": "unknown",
-            "rating_model_version": RATING_MODEL_VERSION,
+            "rating_model_version": RATING_V2_MODEL_VERSION,
             "coverage": _compute_coverage(players, unsupported_mode=unsupported_mode),
             "summary": summarize_teams_and_briefing(players, lang=lang),
             "players": players,
             "created_at": now,
             "updated_at": now,
         }
-        self.accounts.save_live_match(match_doc)
+        with self.accounts.db.transaction() as tx:
+            if existing_match_id is not None:
+                latest = self.accounts.get_live_match_internal(existing_match_id, tx=tx)
+                if latest is not None and (
+                    latest.get("status") in ("completed", "partial")
+                    or (latest.get("coverage") or {}).get("result_source") == "replay"
+                ):
+                    return latest, False
+            self.accounts.save_live_match(match_doc, tx=tx)
         self.events.publish_to_account(
             owner_account_id, {"type": "radar.stage1", "match": serialize_match_for_client(match_doc)}
         )
@@ -812,6 +871,9 @@ class RadarService:
                 acct_pr = calculate_pr_aggregate(pr_rows, expected_map) if pr_rows else 0.0
                 acct_pr_info = classify_pr(acct_pr)
                 p["account_pr"] = acct_pr_info.value
+                if pr_rows:
+                    normalized = summarize_ship_normalized_pr(pr_rows, expected_map, ships_meta)
+                    p["account_ship_norm_pr"] = round(normalized.ship_norm_pr)
 
                 class_tier_stats = None
                 if ct_battles >= 10:
@@ -909,6 +971,8 @@ class RadarService:
                 p["predicted_color"] = pred["color"]
                 p["predicted_confidence"] = pred["confidence"]
                 p["predicted_breakdown"] = pred["breakdown"]
+                if not p.get("post_source"):
+                    p["expected_source"] = pred["breakdown"].get("expected_source")
                 p["stats_status"] = "ok"
                 p["stats_retry_at"] = None
 
@@ -1108,6 +1172,25 @@ class RadarService:
                 for field in _STAGE2_PREMATCH_FIELDS:
                     if field in src:
                         lp[field] = src[field]
+                if not lp.get("post_source") and "expected_source" in src:
+                    lp["expected_source"] = src["expected_source"]
+                if (
+                    lp.get("post_source") == "replay"
+                    and lp.get("post_status") == "exact"
+                    and lp.get("actual_rating") is not None
+                ):
+                    if lp.get("hidden_profile") or lp.get("predicted_rating") is None:
+                        lp["rating_delta"] = None
+                        lp["performance_tag"] = None
+                    else:
+                        delta = round(float(lp["actual_rating"]) - float(lp["predicted_rating"]), 2)
+                        lp["rating_delta"] = delta
+                        if delta >= 1.5:
+                            lp["performance_tag"] = "overperformer"
+                        elif delta <= -1.5:
+                            lp["performance_tag"] = "underperformer"
+                        else:
+                            lp["performance_tag"] = "as_expected"
 
             old_cov = latest.get("coverage") or {}
             has_replay = old_cov.get("result_source") == "replay" or any(
@@ -1134,8 +1217,36 @@ class RadarService:
         client_version: str,
         results: dict[str, Any],
         lang: str = "zh",
+        source: str | None = None,
+        replay_header: dict[str, Any] | None = None,
+        expected_arena_unique_id: int | None = None,
     ) -> dict[str, Any]:
         """Validate + store an uploaded replay results packet, then apply it to eligible copies."""
+        match_out, _attachment = await self.ingest_replay_results_detailed(
+            match_id=match_id,
+            owner_account_id=owner_account_id,
+            client_version=client_version,
+            results=results,
+            lang=lang,
+            source=source,
+            replay_header=replay_header,
+            expected_arena_unique_id=expected_arena_unique_id,
+        )
+        return match_out
+
+    async def ingest_replay_results_detailed(
+        self,
+        *,
+        match_id: str,
+        owner_account_id: str,
+        client_version: str,
+        results: dict[str, Any],
+        lang: str = "zh",
+        source: str | None = None,
+        replay_header: dict[str, Any] | None = None,
+        expected_arena_unique_id: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Validate + store an uploaded replay results packet, returning `(serialized_match, attachment_meta)`."""
         match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id)
         if match_doc is None:
             raise MatchNotFoundError("match_not_found")
@@ -1144,6 +1255,14 @@ class RadarService:
             raise ReplayResultsError("bad_client_version")
         constants, constants_build = await self.replay_constants.get(build)
         normalized = await asyncio.to_thread(normalize_results, results, constants)
+
+        arena_unique_id = int(normalized["arena_unique_id"])
+        if (
+            expected_arena_unique_id is not None
+            and expected_arena_unique_id > 0
+            and arena_unique_id != expected_arena_unique_id
+        ):
+            raise ReplayResultsError("arena_id_mismatch")
 
         realm = str(match_doc["realm"])
         key = roster_key(realm, [(p["name"], p["ship_id"]) for p in normalized["players"]])
@@ -1155,6 +1274,29 @@ class RadarService:
         self_p = next((p for p in match_doc["players"] if p.get("is_self")), None)
         if self_p is None or str(self_p.get("nickname") or "").lower() != uploader["name"].lower():
             raise ReplayResultsError("uploader_mismatch")
+        if int(self_p.get("ship_id") or 0) > 0 and int(self_p["ship_id"]) != int(uploader["ship_id"]):
+            raise ReplayResultsError("uploader_mismatch")
+        if self_p.get("account_id") and int(self_p["account_id"]) != int(uploader["account_db_id"]):
+            raise ReplayResultsError("uploader_mismatch")
+
+        header_started_at: int | None = None
+        if replay_header:
+            hdr_map = str(replay_header.get("map_name") or "").strip().lower()
+            doc_map = str(match_doc.get("map_name") or "").strip().lower()
+            if hdr_map and doc_map and hdr_map != doc_map:
+                raise ReplayResultsError("map_mismatch")
+            hdr_mode = str(replay_header.get("match_group") or "").strip().lower()
+            doc_mode = str(match_doc.get("match_group") or "").strip().lower()
+            if hdr_mode and doc_mode:
+                hb, _ = normalize_match_bucket(hdr_mode)
+                db, _ = normalize_match_bucket(doc_mode)
+                if (hb or hdr_mode) != (db or doc_mode):
+                    raise ReplayResultsError("mode_mismatch")
+            raw_hdr_ts = replay_header.get("started_at")
+            if isinstance(raw_hdr_ts, int) and not isinstance(raw_hdr_ts, bool) and raw_hdr_ts > 0:
+                header_started_at = raw_hdr_ts
+                if abs(header_started_at - int(match_doc["started_at"])) > 6 * 3600:
+                    raise ReplayResultsError("time_mismatch")
 
         account = self.accounts.get_account_by_id(owner_account_id)
         uploader_db_id = int(normalized["uploader_account_db_id"])
@@ -1164,13 +1306,17 @@ class RadarService:
             else set()
         )
         is_verified_uploader = uploader_db_id in owner_exclusive_ids
+        fingerprint = canonical_public_fingerprint(normalized)
+        effective_source = source if source in ("watcher", "auto_scan", "manual") else None
 
-        if not is_verified_uploader:
+        # Only verified uploads with a positive arena_unique_id may write to the shared replay cache
+        # (prevents missing/zero arena IDs from colliding across different matches).
+        if not is_verified_uploader or arena_unique_id <= 0:
             logger.info(
-                "Replay upload for match {} from unbound/unverified account {} (WG {}); applying to self only",
+                "Replay upload for match {} applied owner-only (verified={}, arena={})",
                 match_id[:8],
-                owner_account_id[:8],
-                uploader_db_id,
+                is_verified_uploader,
+                arena_unique_id,
             )
             updated_self = await asyncio.to_thread(
                 self._apply_replay_to_match_tx,
@@ -1180,6 +1326,11 @@ class RadarService:
                 shared_key=None,
                 preserve_existing_replay_rows=True,
                 is_uploader_doc=True,
+                replay_source=effective_source,
+                replay_fingerprint=fingerprint,
+                strict_arena_conflict=True,
+                header_started_at=header_started_at,
+                roster_hash=key,
             )
             if updated_self is None:
                 raise MatchNotFoundError("match_not_found")
@@ -1189,60 +1340,95 @@ class RadarService:
                     doc_out["owner_account_id"],
                     {"type": "postgame.updated", "match": serialize_match_for_client(doc_out)},
                 )
-            return serialize_match_for_client(doc_out)
+            attachment = {
+                "state": "applied" if changed else "already_applied",
+                "arena_unique_id": str(arena_unique_id) if arena_unique_id > 0 else None,
+                "replay_player_count": sum(
+                    1 for p in doc_out.get("players") or [] if p.get("post_source") == "replay"
+                ),
+            }
+            return serialize_match_for_client(doc_out), attachment
 
-        arena_unique_id = int(normalized["arena_unique_id"])
         uploader_started_at = int(match_doc["started_at"])
         uploader_team_ids = _allowed_uploader_team_ids(
             normalized, uploader_account_db_id=uploader_db_id
         )
-        merged = await asyncio.to_thread(
-            self.accounts.merge_and_save_replay_results,
-            key,
+
+        # Atomic commit: verify owner match + arena/ambiguity guards + shared-cache merge + owner projection in one tx.
+        merged, updated_self_doc, self_changed = await asyncio.to_thread(
+            self._commit_verified_replay_upload_tx,
+            match_id=match_doc["id"],
+            owner_account_id=owner_account_id,
+            roster_hash=key,
             realm=realm,
             arena_unique_id=arena_unique_id,
             match_started_at=uploader_started_at,
             game_build=build,
             constants_build=constants_build,
-            incoming=normalized,
-            merger=merge_results,
+            normalized=normalized,
+            lang=lang,
+            replay_source=effective_source,
+            replay_fingerprint=fingerprint,
+            header_started_at=header_started_at,
         )
         logger.info(
-            "Replay results stored for match {} (arena {}, build {}, constants {}, {} players)",
+            "Replay results stored for match {} (arena {}, build {}, constants {}, {} players, changed={})",
             match_id[:8],
             arena_unique_id,
             build,
             constants_build,
             len(normalized["players"]),
+            self_changed,
         )
+        if self_changed:
+            self.events.publish_to_account(
+                updated_self_doc["owner_account_id"],
+                {"type": "postgame.updated", "match": serialize_match_for_client(updated_self_doc)},
+            )
 
+        sibling_anchor = header_started_at if header_started_at is not None else uploader_started_at
         siblings = await asyncio.to_thread(
             self.accounts.list_recent_live_matches,
             realm,
-            since=uploader_started_at - REPLAY_MATCH_TIME_WINDOW_SECONDS,
-            until=uploader_started_at + REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            since=sibling_anchor - REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            until=sibling_anchor + REPLAY_MATCH_TIME_WINDOW_SECONDS,
         )
-        updated_self_doc = match_doc
-        seen: set[str] = set()
-        for doc in [match_doc, *siblings]:
-            if doc["id"] in seen or match_roster_key(doc) != key:
+        # Select at most one unambiguous closest match per other owner (never re-attach to another
+        # rematch belonging to the uploader or fan out to two rematches of the same sibling).
+        scoring_cache: dict[str, Any] = {}
+        by_owner: dict[str, list[dict[str, Any]]] = {}
+        for doc in siblings:
+            if doc["id"] == match_doc["id"]:
                 continue
-            is_self_doc = doc["id"] == match_doc["id"]
-            if (
-                not is_self_doc
-                and abs(int(doc["started_at"]) - uploader_started_at) > REPLAY_MATCH_TIME_WINDOW_SECONDS
-            ):
+            if doc["owner_account_id"] == owner_account_id:
                 continue
-            seen.add(doc["id"])
+            if match_roster_key(doc) != key:
+                continue
+            if abs(int(doc["started_at"]) - sibling_anchor) > REPLAY_MATCH_TIME_WINDOW_SECONDS:
+                continue
+            by_owner.setdefault(doc["owner_account_id"], []).append(doc)
+
+        for _sib_owner, owner_docs in by_owner.items():
+            owner_docs.sort(key=lambda d: abs(int(d["started_at"]) - sibling_anchor))
+            chosen_doc = owner_docs[0]
+            if len(owner_docs) > 1:
+                d0 = abs(int(owner_docs[0]["started_at"]) - sibling_anchor)
+                d1 = abs(int(owner_docs[1]["started_at"]) - sibling_anchor)
+                # If another match for this owner is equally close (within 60s), do not guess.
+                if d1 <= d0 + 60:
+                    continue
             res = await asyncio.to_thread(
                 self._apply_replay_to_match_tx,
-                doc["id"],
+                chosen_doc["id"],
                 merged,
                 lang=lang,
                 shared_key=(key, arena_unique_id),
                 preserve_existing_replay_rows=False,
-                is_uploader_doc=is_self_doc,
-                required_team_ids=None if is_self_doc else uploader_team_ids,
+                is_uploader_doc=False,
+                required_team_ids=uploader_team_ids,
+                scoring_cache=scoring_cache,
+                replay_source="squad_shared",
+                replay_fingerprint=fingerprint,
             )
             if res is None:
                 continue
@@ -1252,9 +1438,146 @@ class RadarService:
                     saved_doc["owner_account_id"],
                     {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
                 )
-            if is_self_doc:
-                updated_self_doc = saved_doc
-        return serialize_match_for_client(updated_self_doc)
+        attachment = {
+            "state": "applied" if self_changed else "already_applied",
+            "arena_unique_id": str(arena_unique_id) if arena_unique_id > 0 else None,
+            "replay_player_count": sum(
+                1 for p in updated_self_doc.get("players") or [] if p.get("post_source") == "replay"
+            ),
+        }
+        return serialize_match_for_client(updated_self_doc), attachment
+
+    def _check_owner_rematch_ambiguity(
+        self,
+        latest_doc: dict[str, Any],
+        *,
+        roster_hash: str,
+        header_started_at: int | None,
+        tx: Any,
+    ) -> None:
+        if header_started_at is None:
+            return
+        candidates = self.accounts.list_recent_live_matches_for_owner(
+            latest_doc["owner_account_id"],
+            str(latest_doc["realm"]),
+            since=header_started_at - REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            until=header_started_at + REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            tx=tx,
+        )
+        unattached = [
+            c
+            for c in candidates
+            if c["id"] != latest_doc["id"]
+            and match_roster_key(c) == roster_hash
+            and not (c.get("coverage") or {}).get("replay_arena_unique_id")
+        ]
+        if not unattached:
+            return
+        target_diff = abs(int(latest_doc["started_at"]) - header_started_at)
+        for other in unattached:
+            other_diff = abs(int(other["started_at"]) - header_started_at)
+            if other_diff <= target_diff + 60:
+                raise ReplayConflictError("replay_match_ambiguous")
+
+    def _commit_verified_replay_upload_tx(
+        self,
+        *,
+        match_id: str,
+        owner_account_id: str,
+        roster_hash: str,
+        realm: str,
+        arena_unique_id: int,
+        match_started_at: int,
+        game_build: int,
+        constants_build: int,
+        normalized: dict[str, Any],
+        lang: str,
+        replay_source: str | None,
+        replay_fingerprint: str,
+        header_started_at: int | None,
+    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        expected_map = self.repo.get_pr_expected_map()
+        ships_meta = self.repo.get_ships_map()
+        pop_baselines = self.accounts.get_ship_population_baselines()
+        score_rows: list[dict[str, Any]] = []
+        with self._replay_score_lock:
+            with self.accounts.db.transaction() as tx:
+                latest_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id, tx=tx)
+                if latest_doc is None:
+                    raise MatchNotFoundError("match_not_found")
+                if match_roster_key(latest_doc) != roster_hash:
+                    raise ReplayResultsError("roster_mismatch")
+                existing_arena = (latest_doc.get("coverage") or {}).get("replay_arena_unique_id")
+                if existing_arena and arena_unique_id > 0 and int(existing_arena) != arena_unique_id:
+                    raise ReplayConflictError("replay_arena_conflict")
+                if arena_unique_id > 0 and self.accounts.owner_has_attached_arena(
+                    owner_account_id, realm, arena_unique_id, exclude_match_id=match_id, tx=tx
+                ):
+                    raise ReplayConflictError("replay_arena_conflict")
+                if not existing_arena:
+                    self._check_owner_rematch_ambiguity(
+                        latest_doc, roster_hash=roster_hash, header_started_at=header_started_at, tx=tx
+                    )
+                owner_account = self.accounts.get_account_by_id(owner_account_id, tx=tx)
+                owner_exclusive_ids = (
+                    self.repo.list_exclusive_account_ids(owner_account.binding_owner_id, realm, tx=tx)
+                    if owner_account is not None
+                    else set()
+                )
+                if int(normalized["uploader_account_db_id"]) not in owner_exclusive_ids:
+                    raise ReplayResultsError("uploader_mismatch")
+                merged = self.accounts.merge_and_save_replay_results(
+                    roster_hash,
+                    realm=realm,
+                    arena_unique_id=arena_unique_id,
+                    match_started_at=match_started_at,
+                    game_build=game_build,
+                    constants_build=constants_build,
+                    incoming=normalized,
+                    merger=merge_results,
+                    tx=tx,
+                )
+                mode = normalize_match_bucket(latest_doc["match_group"])[0] or latest_doc["match_group"]
+                rating_baselines = self.repo.get_active_rating_baselines(
+                    model_version=RATING_V2_MODEL_VERSION, mode=mode
+                )
+                replay_players = merged.get("players") or []
+                duration_sec = int(merged.get("duration_sec") or 0)
+                xp_context = compute_match_xp_context(
+                    replay_players, ships_meta=ships_meta, duration_sec=duration_sec
+                )
+                stored_start = tx.query(
+                    "SELECT match_started_at FROM radar_replay_results "
+                    "WHERE roster_key = ? AND arena_unique_id = ?",
+                    [roster_hash, arena_unique_id],
+                )
+                score_played_at = (
+                    int(stored_start[0]["match_started_at"] or match_started_at)
+                    if stored_start
+                    else match_started_at
+                )
+                changed = apply_replay_results(
+                    latest_doc,
+                    merged,
+                    expected_map=expected_map,
+                    ships_meta=ships_meta,
+                    pop_baselines=pop_baselines,
+                    lang=lang,
+                    preserve_existing_replay_rows=False,
+                    owner_exclusive_account_ids=owner_exclusive_ids,
+                    match_xp_context=xp_context,
+                    rating_baselines=rating_baselines,
+                    score_rows=score_rows,
+                    score_played_at=score_played_at,
+                    replay_source=replay_source,
+                    replay_fingerprint=replay_fingerprint,
+                )
+                if changed:
+                    self.accounts.save_live_match(latest_doc, tx=tx)
+            upsert = getattr(self.accounts, "upsert_player_match_scores", None)
+            if score_rows and callable(upsert):
+                upsert(score_rows)
+            return merged, latest_doc, changed
 
     def _apply_replay_to_match_tx(
         self,
@@ -1266,58 +1589,112 @@ class RadarService:
         preserve_existing_replay_rows: bool,
         is_uploader_doc: bool,
         required_team_ids: set[int] | None = None,
+        scoring_cache: dict[str, Any] | None = None,
+        replay_source: str | None = None,
+        replay_fingerprint: str | None = None,
+        strict_arena_conflict: bool = False,
+        header_started_at: int | None = None,
+        roster_hash: str | None = None,
     ) -> tuple[dict[str, Any], bool] | None:
-        """Atomically re-read match + latest merged replay results, apply, and persist in one transaction."""
+        """Apply the latest merged replay to the match, then index its public scores."""
         expected_map = self.repo.get_pr_expected_map()
         ships_meta = self.repo.get_ships_map()
         pop_baselines = self.accounts.get_ship_population_baselines()
-        with self.accounts.db.transaction() as tx:
-            latest_doc = self.accounts.get_live_match_internal(match_id, tx=tx)
-            if latest_doc is None:
-                return None
-            effective_results = results
-            if shared_key is not None:
-                latest_stored = self.accounts.get_replay_results(shared_key[0], shared_key[1], tx=tx)
-                if latest_stored is not None:
-                    effective_results = latest_stored
-            owner_account = self.accounts.get_account_by_id(latest_doc["owner_account_id"], tx=tx)
-            owner_exclusive_ids = (
-                self.repo.list_exclusive_account_ids(
-                    owner_account.binding_owner_id, str(latest_doc["realm"]), tx=tx
+        cache = scoring_cache if scoring_cache is not None else {}
+        baseline_cache = cache.setdefault("baselines", {})
+        score_rows: list[dict[str, Any]] = []
+        # Score upserts own their transaction. Keep them ordered with replay application.
+        with self._replay_score_lock:
+            with self.accounts.db.transaction() as tx:
+                latest_doc = self.accounts.get_live_match_internal(match_id, tx=tx)
+                if latest_doc is None:
+                    return None
+                effective_results = results
+                score_played_at = int(latest_doc["started_at"])
+                if shared_key is not None:
+                    latest_stored = self.accounts.get_replay_results(shared_key[0], shared_key[1], tx=tx)
+                    if latest_stored is not None:
+                        effective_results = latest_stored
+                    if is_uploader_doc:
+                        stored_start = tx.query(
+                            "SELECT match_started_at FROM radar_replay_results "
+                            "WHERE roster_key = ? AND arena_unique_id = ?",
+                            list(shared_key),
+                        )
+                        if stored_start:
+                            score_played_at = int(stored_start[0]["match_started_at"] or score_played_at)
+                owner_account = self.accounts.get_account_by_id(latest_doc["owner_account_id"], tx=tx)
+                owner_exclusive_ids = (
+                    self.repo.list_exclusive_account_ids(
+                        owner_account.binding_owner_id, str(latest_doc["realm"]), tx=tx
+                    )
+                    if owner_account is not None
+                    else set()
                 )
-                if owner_account is not None
-                else set()
-            )
-            if not is_uploader_doc:
-                allowed_teams = (
-                    required_team_ids
-                    if required_team_ids is not None
-                    else _allowed_uploader_team_ids(effective_results)
+                if not is_uploader_doc:
+                    allowed_teams = (
+                        required_team_ids
+                        if required_team_ids is not None
+                        else _allowed_uploader_team_ids(effective_results)
+                    )
+                    owner_teams = _owner_replay_team_ids(effective_results, owner_exclusive_ids)
+                    if not (owner_teams & allowed_teams):
+                        return latest_doc, False
+                arena_uid = int(effective_results.get("arena_unique_id") or 0)
+                existing_arena = (latest_doc.get("coverage") or {}).get("replay_arena_unique_id")
+                if existing_arena and arena_uid > 0 and int(existing_arena) != arena_uid:
+                    if strict_arena_conflict:
+                        raise ReplayConflictError("replay_arena_conflict")
+                    if not is_uploader_doc:
+                        return latest_doc, False
+                if strict_arena_conflict and arena_uid > 0 and self.accounts.owner_has_attached_arena(
+                    latest_doc["owner_account_id"],
+                    str(latest_doc["realm"]),
+                    arena_uid,
+                    exclude_match_id=match_id,
+                    tx=tx,
+                ):
+                    raise ReplayConflictError("replay_arena_conflict")
+                if is_uploader_doc and not existing_arena and roster_hash is not None:
+                    self._check_owner_rematch_ambiguity(
+                        latest_doc, roster_hash=roster_hash, header_started_at=header_started_at, tx=tx
+                    )
+                mode = normalize_match_bucket(latest_doc["match_group"])[0] or latest_doc["match_group"]
+                if mode not in baseline_cache:
+                    baseline_cache[mode] = self.repo.get_active_rating_baselines(
+                        model_version=RATING_V2_MODEL_VERSION, mode=mode
+                    )
+                replay_players = effective_results.get("players") or []
+                duration_sec = int(effective_results.get("duration_sec") or 0)
+                if cache.get("players") != replay_players or cache.get("duration_sec") != duration_sec:
+                    cache.update(
+                        players=replay_players,
+                        duration_sec=duration_sec,
+                        xp_context=compute_match_xp_context(
+                            replay_players, ships_meta=ships_meta, duration_sec=duration_sec
+                        ),
+                    )
+                changed = apply_replay_results(
+                    latest_doc,
+                    effective_results,
+                    expected_map=expected_map,
+                    ships_meta=ships_meta,
+                    pop_baselines=pop_baselines,
+                    lang=lang,
+                    preserve_existing_replay_rows=preserve_existing_replay_rows,
+                    owner_exclusive_account_ids=owner_exclusive_ids,
+                    match_xp_context=cache["xp_context"],
+                    rating_baselines=baseline_cache[mode],
+                    score_rows=score_rows if shared_key is not None and is_uploader_doc else None,
+                    score_played_at=score_played_at,
+                    replay_source=replay_source,
+                    replay_fingerprint=replay_fingerprint,
                 )
-                owner_teams = _owner_replay_team_ids(effective_results, owner_exclusive_ids)
-                if not (owner_teams & allowed_teams):
-                    return latest_doc, False
-            arena_uid = int(effective_results.get("arena_unique_id") or 0)
-            existing_arena = (latest_doc.get("coverage") or {}).get("replay_arena_unique_id")
-            if (
-                not is_uploader_doc
-                and existing_arena
-                and arena_uid > 0
-                and int(existing_arena) != arena_uid
-            ):
-                return latest_doc, False
-            changed = apply_replay_results(
-                latest_doc,
-                effective_results,
-                expected_map=expected_map,
-                ships_meta=ships_meta,
-                pop_baselines=pop_baselines,
-                lang=lang,
-                preserve_existing_replay_rows=preserve_existing_replay_rows,
-                owner_exclusive_account_ids=owner_exclusive_ids,
-            )
-            if changed:
-                self.accounts.save_live_match(latest_doc, tx=tx)
+                if changed:
+                    self.accounts.save_live_match(latest_doc, tx=tx)
+            upsert = getattr(self.accounts, "upsert_player_match_scores", None)
+            if score_rows and callable(upsert):
+                upsert(score_rows)
             return latest_doc, changed
 
     def _apply_and_publish(
@@ -1355,28 +1732,36 @@ class RadarService:
         players with saved pre-match snapshots, scheduling a bounded recurring rescue chain so the
         match always closes back out cleanly at its deadline.
         """
-        match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id)
-        if match_doc is None or self.repo.dbm.postgame_queue is None:
+        if self.repo.dbm.postgame_queue is None:
             return False
-        status = match_doc.get("status")
         now = int(time.time())
-        if status == "partial":
-            created_at = int(match_doc.get("created_at") or now)
-            if now - created_at > 86400:
+        reopened_doc: dict[str, Any] | None = None
+        with self.accounts.db.transaction() as tx:
+            match_doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id, tx=tx)
+            if match_doc is None:
                 return False
-            reset_any = False
-            for p in match_doc.get("players") or []:
-                if p.get("post_status") == "unresolved" and p.get("pre_ship_snapshot") is not None:
-                    p["post_status"] = "pending"
-                    reset_any = True
-            if not reset_any:
+            if (match_doc.get("coverage") or {}).get("result_source") == "replay":
                 return False
-            match_doc["status"] = "post_pending"
-            # Preserve original ended_at; extend only the retry deadline for this bounded rescue window.
-            match_doc["deadline_at"] = now + 300
-            match_doc["coverage"] = _compute_coverage(match_doc["players"], unsupported_mode=False)
-            # Save reopened match and enqueue its recurring rescue job atomically in one transaction.
-            with self.accounts.db.transaction() as tx:
+            status = match_doc.get("status")
+            if status == "partial":
+                created_at = int(match_doc.get("created_at") or now)
+                if now - created_at > 86400:
+                    return False
+                reset_any = False
+                for p in match_doc.get("players") or []:
+                    if (
+                        p.get("post_status") == "unresolved"
+                        and p.get("post_source") != "replay"
+                        and p.get("pre_ship_snapshot") is not None
+                    ):
+                        p["post_status"] = "pending"
+                        reset_any = True
+                if not reset_any:
+                    return False
+                match_doc["status"] = "post_pending"
+                # Preserve original ended_at; extend only the retry deadline for this bounded rescue window.
+                match_doc["deadline_at"] = now + 300
+                match_doc["coverage"] = _compute_coverage(match_doc["players"], unsupported_mode=False)
                 self.accounts.save_live_match(match_doc, tx=tx)
                 self.repo.dbm.postgame_queue.enqueue(
                     {
@@ -1389,26 +1774,31 @@ class RadarService:
                     tx=tx,
                     delay=1.5,
                 )
+                reopened_doc = match_doc
+            elif status == "post_pending":
+                self.repo.dbm.postgame_queue.enqueue(
+                    {
+                        "type": "poll_postgame",
+                        "match_id": match_id,
+                        "attempt": 0,
+                        "lang": lang,
+                        "single_shot": True,
+                    },
+                    tx=tx,
+                    delay=1.5,
+                )
+                return True
+            else:
+                # Reject "live" (Stage 2 still hydrating snapshots), "completed", and "unsupported_mode".
+                return False
+
+        if reopened_doc is not None:
             self.events.publish_to_account(
-                match_doc["owner_account_id"],
-                {"type": "postgame.updated", "match": serialize_match_for_client(match_doc)},
+                reopened_doc["owner_account_id"],
+                {"type": "postgame.updated", "match": serialize_match_for_client(reopened_doc)},
             )
             return True
-        elif status != "post_pending":
-            # Reject "live" (Stage 2 still hydrating snapshots), "completed", and "unsupported_mode".
-            return False
-
-        self.repo.dbm.postgame_queue.enqueue(
-            {
-                "type": "poll_postgame",
-                "match_id": match_id,
-                "attempt": 0,
-                "lang": lang,
-                "single_shot": True,
-            },
-            delay=1.5,
-        )
-        return True
+        return False
 
     async def process_postgame_poll(
         self,
@@ -1513,6 +1903,9 @@ class RadarService:
                     p["predicted_rating"] = None
                     p["predicted_tier"] = "hidden"
                     p["predicted_confidence"] = "hidden"
+                    purge = getattr(self.accounts, "delete_player_match_scores", None)
+                    if callable(purge):
+                        purge(realm, aid)
                     updated_keys.add(_player_match_key(p))
                     continue
 
@@ -1573,7 +1966,14 @@ class RadarService:
 
                 status = "exact" if is_exact else "diluted"
 
-                rated = rate_actual_match(
+                wg_obj = {
+                    field: max(0, cur_bucket[field] - pre_bucket[field]) / b_delta
+                    for field in ("capture_points", "dropped_capture_points")
+                    if field in cur_bucket and field in pre_bucket
+                }
+                rated = rate_actual_match_v2(
+                    post_source="wg_api",
+                    survived=bool(surv_d) if b_delta == 1 else None,
                     ship_id=sid,
                     tier=int(p.get("ship_tier") or 0),
                     ship_type=str(p.get("ship_type") or ""),
@@ -1589,8 +1989,12 @@ class RadarService:
                     expected_map=expected_map,
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
+                    **wg_obj,
                 )
 
+                p["post_source"] = "wg_api"
+                p["actual_base_xp"] = None
+                p["actual_raw_xp"] = None
                 p["post_status"] = status
                 p["actual_battles_delta"] = b_delta
                 p["actual_damage"] = int(round(dmg_d / b_delta))
@@ -1601,12 +2005,11 @@ class RadarService:
                 p["actual_planes"] = round(planes_d / b_delta, 1) if b_delta > 1 else planes_d
                 p["actual_survived"] = bool(surv_d > 0) if b_delta == 1 else None
                 p["actual_win"] = bool(wins_d > 0) if b_delta == 1 else None
-                p["actual_pr"] = rated["actual_pr"]
-                p["actual_rating"] = rated["actual_rating"]
-                p["actual_tier"] = rated["tier_key"]
-                p["actual_color"] = rated["color"]
-                p["rating_delta"] = rated["delta"]
-                p["performance_tag"] = rated["performance_tag"]
+                if "capture_points" in wg_obj:
+                    p["actual_capture_points"] = int(round(wg_obj["capture_points"]))
+                if "dropped_capture_points" in wg_obj:
+                    p["actual_dropped_capture_points"] = int(round(wg_obj["dropped_capture_points"]))
+                p.update({field: rated[key] for field, key in _ACTUAL_RATING_FIELDS.items()})
                 updated_keys.add(_player_match_key(p))
 
         saved_doc, published, is_terminal = await asyncio.to_thread(
@@ -1619,6 +2022,43 @@ class RadarService:
             lang=lang,
         )
         if saved_doc is not None and published:
+            upsert = getattr(self.accounts, "upsert_player_match_scores", None)
+            if callable(upsert):
+                api_score_rows = [
+                    {
+                        "realm": realm,
+                        "roster_key": match_roster_key(saved_doc),
+                        "arena_unique_id": 0,
+                        "account_id": int(sp["account_id"]),
+                        "model_version": RATING_V2_MODEL_VERSION,
+                        "played_at": int(saved_doc["started_at"]),
+                        "ship_id": int(sp["ship_id"]),
+                        "ship_type": str(sp.get("ship_type") or ""),
+                        "tier": int(sp.get("ship_tier") or 0),
+                        "mode": stats_bucket,
+                        "signal_tier": "api_exact",
+                        "actual_raw_xp": None,
+                        "actual_base_xp": None,
+                        "actual_impact_pr": sp.get("actual_impact_pr"),
+                        "actual_classic_pr": sp.get("actual_classic_pr"),
+                        "actual_rating_v2": sp.get("actual_rating"),
+                        "lobby_median_raw_xp": None,
+                        "short_game": False,
+                        "is_afk": False,
+                        "snapshot_id": None,
+                    }
+                    for sp in saved_doc.get("players") or []
+                    if _player_match_key(sp) in updated_keys
+                    and sp.get("post_source") == "wg_api"
+                    and sp.get("post_status") == "exact"
+                    and sp.get("signal_tier") == "api_exact"
+                    and not sp.get("hidden_profile")
+                    and not sp.get("is_bot")
+                    and sp.get("account_id")
+                    and sp.get("actual_impact_pr") is not None
+                ]
+                if api_score_rows:
+                    await asyncio.to_thread(upsert, api_score_rows)
             self.events.publish_to_account(
                 saved_doc["owner_account_id"],
                 {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
@@ -1675,6 +2115,8 @@ class RadarService:
                 for field in _WG_POSTGAME_FIELDS:
                     if field in src:
                         lp[field] = src[field]
+                if src.get("post_source") == "wg_api":
+                    latest["rating_model_version"] = RATING_V2_MODEL_VERSION
                 merged_any = True
 
             if latest_has_replay and not merged_any and latest.get("status") in ("completed", "partial"):
@@ -1779,6 +2221,12 @@ def apply_replay_results(
     lang: str = "zh",
     preserve_existing_replay_rows: bool = False,
     owner_exclusive_account_ids: set[int] | None = None,
+    match_xp_context: dict[str, Any] | None = None,
+    rating_baselines: dict[str, Any] | None = None,
+    score_rows: list[dict[str, Any]] | None = None,
+    score_played_at: int | None = None,
+    replay_source: str | None = None,
+    replay_fingerprint: str | None = None,
 ) -> bool:
     """Overwrite matched players' post-game numbers with exact replay values (in place).
 
@@ -1786,17 +2234,56 @@ def apply_replay_results(
     rows or match-level replay results already populated by another upload.
     Private earnings are attached only for players on the replay `team_id` of a WG account
     exclusively bound to the match doc's owner.
-    Returns True if `match_doc` was modified.
+    Returns True if `match_doc` was modified (idempotent no-ops return False).
     """
-    if preserve_existing_replay_rows and (match_doc.get("coverage") or {}).get("result_source") == "replay":
+    old_cov = dict(match_doc.get("coverage") or {})
+    if preserve_existing_replay_rows and old_cov.get("result_source") == "replay":
         return False
 
-    rows = {(str(r["name"]).lower(), int(r["ship_id"])): r for r in results.get("players") or []}
+    before_snapshot = (
+        match_doc.get("status"),
+        match_doc.get("outcome"),
+        old_cov.get("result_source"),
+        old_cov.get("replay_arena_unique_id"),
+        [dict(p) for p in match_doc.get("players") or []],
+    )
+
+    replay_players = results.get("players") or []
+    rows = {(str(r["name"]).lower(), int(r["ship_id"])): r for r in replay_players}
+    duration_sec = int(results.get("duration_sec") or 0)
+    context = dict(
+        match_xp_context
+        if match_xp_context is not None
+        else compute_match_xp_context(replay_players, ships_meta=ships_meta, duration_sec=duration_sec)
+    )
+    if "xp_verified" in results:
+        context["xp_verified"] = bool(results["xp_verified"])
+    baselines = rating_baselines or {}
+    arena_uid = int(results.get("arena_unique_id") or 0)
+    score_identity = {}
+    if score_rows is not None:
+        match_group = match_doc["match_group"]
+        score_identity = {
+            "realm": match_doc["realm"],
+            "roster_key": match_roster_key(match_doc),
+            "arena_unique_id": arena_uid,
+            "model_version": RATING_V2_MODEL_VERSION,
+            "played_at": score_played_at if score_played_at is not None else match_doc["started_at"],
+            "mode": normalize_match_bucket(match_group)[0] or match_group,
+            "lobby_median_raw_xp": context["lobby_median_raw_xp"],
+            "short_game": context["short_game"],
+            "snapshot_id": baselines.get("snapshot_id"),
+        }
+    seen_accounts: set[int] = set()
     private = results.get("private") or {}
     winner = results.get("winner_team_id")
     players = match_doc.get("players") or []
 
     verified_owner_team_ids = _owner_replay_team_ids(results, owner_exclusive_account_ids)
+    # Require a single unambiguous team perspective before projecting private earnings.
+    single_verified_team_id = (
+        next(iter(verified_owner_team_ids)) if len(verified_owner_team_ids) == 1 else None
+    )
     self_row = next(
         (rows.get((str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0))) for p in players if p.get("is_self")),
         None,
@@ -1809,12 +2296,46 @@ def apply_replay_results(
         if row is None:
             continue
         won = winner is not None and winner >= 0 and int(row["team_id"]) == int(winner)
-        hidden = bool(p.get("hidden_profile"))
-        predicted = None if hidden else p.get("predicted_rating")
-        rated = rate_actual_match(
-            ship_id=int(p.get("ship_id") or 0),
-            tier=int(p.get("ship_tier") or 0),
-            ship_type=str(p.get("ship_type") or ""),
+        hidden = bool(p.get("hidden_profile") or p.get("is_hidden") or row.get("is_hidden"))
+        sid = int(row["ship_id"])
+        aid = int(row["account_db_id"])
+        tier = int(p.get("ship_tier") or 0)
+        ship_type = str(p.get("ship_type") or "")
+        capture = row.get("cp_capture_points")
+        if capture is None or capture <= 0:
+            capture = row.get("capture_points")
+        dropped = row.get("cp_dropped_points")
+        if dropped is None or dropped <= 0:
+            dropped = row.get("dropped_capture_points")
+        is_afk = is_afk_replay_row(row)
+        cohort = (
+            baselines.get("ship_raw_xp", {}).get(sid)
+            or baselines.get("class_tier_raw_xp", {}).get((ship_type, tier))
+            or {}
+        )
+        rated = rate_actual_match_v2(
+            ship_id=sid,
+            tier=tier,
+            ship_type=ship_type,
+            post_source="replay",
+            raw_xp=row.get("raw_xp"),
+            base_xp=row.get("xp"),
+            capture_points=capture,
+            dropped_capture_points=dropped,
+            life_time_sec=row.get("life_time_sec"),
+            duration_sec=duration_sec,
+            survived=row.get("survived"),
+            team_damage=int(row.get("team_damage") or 0),
+            match_xp_context=context,
+            empirical_xp_baselines={
+                "k_class": baselines.get("k_class", {}).get(ship_type),
+                "ship_expected_raw_xp": cohort.get("median"),
+                "cohort_samples": cohort.get("sample_battles"),
+            },
+            is_afk=is_afk,
+            base_xp_team_rank=context["team_rank_by_account"].get(aid),
+            base_xp_match_rank=context["match_rank_by_account"].get(aid),
+            team_median_raw_xp=context["team_medians_raw_xp"].get(str(row["team_id"])),
             battles_delta=1,
             wins_delta=1 if won else 0,
             damage_delta=int(row["damage"]),
@@ -1823,12 +2344,12 @@ def apply_replay_results(
             potential_delta=int(row["potential"]),
             planes_delta=int(row["planes"]),
             attribution_status="exact",
-            predicted_rating=predicted,
+            predicted_rating=None if hidden else p.get("predicted_rating"),
             expected_map=expected_map,
             ships_meta=ships_meta,
             population_baselines=pop_baselines,
         )
-        same_team = int(row["team_id"]) in verified_owner_team_ids
+        same_team = single_verified_team_id is not None and int(row["team_id"]) == single_verified_team_id
         earn = (private.get(str(row["account_db_id"])) or {}) if same_team else {}
         p.update(
             {
@@ -1843,12 +2364,9 @@ def apply_replay_results(
                 "actual_planes": int(row["planes"]),
                 "actual_survived": bool(row["survived"]),
                 "actual_win": won if winner is not None and winner >= 0 else None,
-                "actual_pr": rated["actual_pr"],
-                "actual_rating": rated["actual_rating"],
-                "actual_tier": rated["tier_key"],
-                "actual_color": rated["color"],
-                "rating_delta": rated["delta"] if not hidden else None,
-                "performance_tag": rated["performance_tag"] if not hidden else None,
+                **{field: rated[key] for field, key in _ACTUAL_RATING_FIELDS.items()},
+                "actual_base_xp": row.get("xp"),
+                "actual_raw_xp": row.get("raw_xp"),
                 "actual_damage_received": int(row.get("damage_received") or 0),
                 "actual_life_time_sec": int(row.get("life_time_sec") or 0),
                 "actual_max_health": row.get("max_health"),
@@ -1857,16 +2375,38 @@ def apply_replay_results(
                 "actual_hits_main": int(row.get("hits_main") or 0),
                 "actual_shots_torpedo": int(row.get("shots_torpedo") or 0),
                 "actual_hits_torpedo": int(row.get("hits_torpedo") or 0),
-                "actual_capture_points": int(row.get("capture_points") or 0),
+                "actual_capture_points": round(capture or 0),
+                "actual_dropped_capture_points": round(dropped or 0),
                 "actual_ribbons": dict(row.get("ribbons") or {}),
             }
         )
         if same_team:
-            p["earned_xp"] = earn.get("xp")
-            p["earned_credits"] = earn.get("credits")
+            if earn.get("xp") is not None or "earned_xp" not in p:
+                p["earned_xp"] = earn.get("xp")
+            if earn.get("credits") is not None or "earned_credits" not in p:
+                p["earned_credits"] = earn.get("credits")
         else:
             p.pop("earned_xp", None)
             p.pop("earned_credits", None)
+        if (
+            score_rows is not None and not hidden and not p.get("is_bot")
+            and aid > 0 and aid not in seen_accounts and p.get("account_id") in (None, aid)
+        ):
+            seen_accounts.add(aid)
+            score_rows.append({
+                **score_identity,
+                "account_id": aid,
+                "ship_id": sid,
+                "ship_type": ship_type,
+                "tier": tier,
+                "signal_tier": p["signal_tier"],
+                "actual_base_xp": p["actual_base_xp"],
+                "actual_raw_xp": p["actual_raw_xp"],
+                "actual_classic_pr": p["actual_classic_pr"],
+                "actual_impact_pr": p["actual_impact_pr"],
+                "actual_rating_v2": p["actual_rating"],
+                "is_afk": is_afk,
+            })
         updated_any = True
 
     if preserve_existing_replay_rows and not updated_any:
@@ -1885,14 +2425,46 @@ def apply_replay_results(
     match_doc["ended_at"] = match_doc.get("ended_at") or int(time.time())
     self_clan = next((p.get("clan_tag") for p in players if p.get("is_self")), None)
     _apply_highlights(players, self_clan)
+
+    arena_uid = int(results.get("arena_unique_id") or 0)
+    after_snapshot = (
+        match_doc.get("status"),
+        match_doc.get("outcome"),
+        "replay",
+        arena_uid if arena_uid > 0 else old_cov.get("replay_arena_unique_id"),
+        players,
+    )
+    meaningful_change = before_snapshot != after_snapshot
+
+    replay_player_count = sum(1 for p in players if p.get("post_source") == "replay")
+    fp = replay_fingerprint or canonical_public_fingerprint(results)
     cov: dict[str, Any] = {
         **_compute_coverage(players, unsupported_mode=False),
         "result_source": "replay",
-        "battle_duration_sec": int(results.get("duration_sec") or 0),
+        "battle_duration_sec": duration_sec,
+        "match_context": {
+            **{key: context[key] for key in (
+                "min_tier", "max_tier", "match_top_tier", "lobby_median_raw_xp", "short_game"
+            )},
+            "rating_model_version": RATING_V2_MODEL_VERSION,
+            "baseline_snapshot_id": baselines.get("snapshot_id"),
+        },
+        "replay_attached_at": (
+            old_cov.get("replay_attached_at")
+            if not meaningful_change and old_cov.get("replay_attached_at")
+            else int(time.time())
+        ),
+        "replay_fingerprint": fp,
+        "replay_player_count": replay_player_count,
     }
-    arena_uid = int(results.get("arena_unique_id") or 0)
+    if updated_any:
+        match_doc["rating_model_version"] = RATING_V2_MODEL_VERSION
+    if replay_source and (meaningful_change or not old_cov.get("replay_source")):
+        cov["replay_source"] = replay_source
+    elif old_cov.get("replay_source"):
+        cov["replay_source"] = old_cov["replay_source"]
     if arena_uid > 0:
         cov["replay_arena_unique_id"] = arena_uid
     match_doc["coverage"] = cov
     match_doc["summary"] = summarize_teams_and_briefing(players, lang=lang)
-    return True
+    return meaningful_change

@@ -233,6 +233,7 @@ async def remove_follow(
     return {"ok": True}
 
 
+@router.get("/stats/feed")
 @router.get("/feed")
 async def get_battle_feed(
     before_group_id: int | None = Query(default=None),
@@ -248,6 +249,7 @@ async def get_battle_feed(
         before_group_id=before_group_id,
         limit=limit,
     )
+    container.queries.enrich_battle_groups(groups)
     all_sids = list({r["ship_id"] for g in groups for r in g["records"]})
     ships_meta = container.repo.get_ships_map(all_sids)
     for g in groups:
@@ -381,6 +383,7 @@ async def stats_last(
     return group
 
 
+@router.get("/stats/rank")
 @router.get("/stats/ship-rank")
 async def stats_ship_rank(
     realm: str = Query(min_length=2, max_length=16),
@@ -420,6 +423,7 @@ async def stats_ship_rank(
             "icon": ship.icon_medium,
         },
         "is_global": is_global,
+        "pr_source_label": "yuyuko" if is_global else "wows_numbers",
         "entries": entries,
     }
 

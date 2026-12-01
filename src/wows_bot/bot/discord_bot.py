@@ -125,7 +125,9 @@ class WoWSDiscordBot(discord.Client):
         self.yuyuko_rank = yuyuko_rank
         self.renderer = renderer
         self.i18n = i18n
-        self.queries = queries or QueryService(repo=repo, wg=wg, yuyuko_rank=yuyuko_rank)
+        self.queries = queries or QueryService(
+            repo=repo, wg=wg, yuyuko_rank=yuyuko_rank, accounts_repo=accounts_repo
+        )
         self.accounts_repo = accounts_repo
         self.wg_auth = wg_auth
         self.festive = festive

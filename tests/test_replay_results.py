@@ -42,8 +42,12 @@ from wows_bot.services.replay_results import (
     BUNDLED_DIR,
     MAX_CONSTANTS_BYTES,
     MAX_FAILED_CACHE_ENTRIES,
+    NORMALIZATION_VERSION,
+    V2_PLAYER_BACKFILL_FIELDS,
+    ReplayConflictError,
     ReplayConstantsStore,
     ReplayResultsError,
+    merge_results,
     normalize_results,
     parse_build,
 )
@@ -1378,3 +1382,480 @@ async def test_constants_store_rejects_invalid_oversized_redirect_and_caps_faile
     assert len(cap_store._failed_at) == MAX_FAILED_CACHE_ENTRIES
     assert f"data/versions/{BUILD}.json" not in cap_store._failed_at
     assert f"data/versions/{BUILD + MAX_FAILED_CACHE_ENTRIES + 19}.json" in cap_store._failed_at
+
+
+# --- Normalization v2: Domination objectives, richer public signals, battle context -------------
+
+
+def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    return next(k for k, v in raw["playersPublicInfo"].items() if v[idx["account_db_id"]] == account_db_id)
+
+
+def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
+    out = normalize_results(_raw(), _constants())
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 2
+    by_id = {p["account_db_id"]: p for p in out["players"]}
+
+    me = by_id[out["uploader_account_db_id"]]
+    # Legacy capture fields stay 0 in Domination; the cp_* fields carry the real numbers.
+    assert me["capture_points"] == 0 and me["dropped_capture_points"] == 0
+    assert me["cp_capture_points"] == 60.0 and me["cp_dropped_points"] == 0.0
+    assert me["raw_xp"] == 1226 and me["xp"] == 1839
+    assert (me["tpds_spotted"], me["first_ships_spotted_by_ship"], me["first_ships_spotted_by_plane"]) == (18, 4, 0)
+    assert me["remained_hp"] == 0 and me["max_health"] == 23650
+    assert me["prebattle_id"] == 1 and me["killer_db_id"] == 1003 and me["team_damage"] == 0
+    assert by_id[1008]["remained_hp"] == 42700 and by_id[1008]["survived"] is True
+    assert by_id[1021]["cp_capture_points"] == 117.0
+    assert by_id[1020]["cp_dropped_points"] == 43.0
+
+    # Per-player cp points add up to the per-team totals (which are deduplicated, not summed).
+    team_obj = out["battle_context"]["team_objectives"]
+    assert team_obj == {"0": {"captured": 120.0, "dropped": 75.0}, "1": {"captured": 240.0, "dropped": 0.0}}
+    for team, obj in team_obj.items():
+        rows = [p for p in out["players"] if str(p["team_id"]) == team]
+        assert sum(p["cp_capture_points"] for p in rows) == obj["captured"]
+        assert sum(p["cp_dropped_points"] for p in rows) == obj["dropped"]
+
+    # Potential includes air-strike / depth-charge aggro on top of artillery + torpedo aggro.
+    assert by_id[1000]["potential"] == int(round(1033100.0 + 45600.0 + 654500.0))
+    assert by_id[1002]["potential"] == int(round(1556100.0 + 1301287.2360000003))
+
+    assert out["battle_context"] == {
+        "scenario_name": "domination_4point",
+        "game_mode": 7,
+        "team_build_type_id": 0,
+        "map_type_id": 20,
+        "pve_operation_id": 0,
+        "event_operation_id": 0,
+        "win_type_id": 13,
+        "team_objectives": team_obj,
+    }
+
+
+def test_raw_xp_is_pre_win_multiplier_scoreboard_xp() -> None:
+    out = normalize_results(_raw(), _constants())
+    for p in out["players"]:
+        assert p["raw_xp"] is not None and p["raw_xp"] > 0
+        if p["team_id"] == out["winner_team_id"]:
+            assert abs(p["xp"] - p["raw_xp"] * 1.5) <= 2, p  # win bonus x1.5
+        else:
+            assert p["xp"] == p["raw_xp"], p  # loss x1.0
+
+
+def test_v2_fields_absent_from_constants_are_none_not_zero() -> None:
+    const = _constants()
+    idx = const["CLIENT_PUBLIC_RESULTS_INDICES"]
+    for k in (
+        "cp_capture_points",
+        "cp_dropped_points",
+        "tpds_spotted",
+        "remained_hp",
+        "first_ships_spotted_by_ship",
+        "killer_db_id",
+        "team_damage",
+        "dropped_capture_points",
+        "agro_air",
+        "agro_dbomb",
+        "team_captured_points",
+        "team_dropped_points",
+    ):
+        idx.pop(k)
+    out = normalize_results(_raw(), const)
+    p = next(p for p in out["players"] if p["account_db_id"] == 1000)
+    assert p["cp_capture_points"] is None and p["cp_dropped_points"] is None
+    assert p["tpds_spotted"] is None and p["remained_hp"] is None
+    assert p["first_ships_spotted_by_ship"] is None and p["killer_db_id"] is None
+    assert p["team_damage"] == 0 and p["dropped_capture_points"] == 0
+    assert p["potential"] == int(round(1033100.0 + 45600.0))
+    assert out["battle_context"]["team_objectives"] == {}
+
+
+def test_scenario_name_is_capped() -> None:
+    raw = _raw()
+    names = _constants()["COMMON_RESULTS"]
+    raw["commonList"][names.index("scenario_name")] = "x" * 1000
+    out = normalize_results(raw, _constants())
+    assert out["battle_context"]["scenario_name"] == "x" * 128
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("raw_exp", 5000, "value_out_of_bounds:raw_exp"),  # forged raw_xp far above scoreboard xp
+        ("remained_hp", 999_999, "value_out_of_bounds"),
+        ("tpds_spotted", 1025, "value_out_of_bounds:tpds_spotted"),
+        ("first_ships_spotted_by_ship", 65, "value_out_of_bounds:first_ships_spotted_by_ship"),
+        ("first_ships_spotted_by_plane", -1, "value_out_of_bounds:first_ships_spotted_by_plane"),
+        ("cp_capture_points", 10_001.0, "value_out_of_bounds:cp_capture_points"),
+        ("cp_dropped_points", -5.0, "negative_value:cp_dropped_points"),
+        ("cp_capture_points", float("nan"), "non_finite_number:cp_capture_points"),
+        ("team_damage", 2_000_001, "value_out_of_bounds:team_damage"),
+        ("team_damage", -1, "value_out_of_bounds:team_damage"),
+    ],
+)
+def test_v2_bounds_reject_forged_values(field: str, value: Any, error: str) -> None:
+    raw = _raw()
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    raw["playersPublicInfo"][_row_key(raw, 1015)][idx[field]] = value
+    with pytest.raises(ReplayResultsError, match=error):
+        normalize_results(raw, _constants())
+
+
+def test_remained_hp_above_max_health_is_rejected() -> None:
+    raw = _raw()
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    row = raw["playersPublicInfo"][_row_key(raw, 1008)]
+    row[idx["remained_hp"]] = row[idx["max_health"]] + 1
+    with pytest.raises(ReplayResultsError, match="value_out_of_bounds:remained_hp"):
+        normalize_results(raw, _constants())
+    # Within rounding slack raw_xp may sit marginally above xp; exactly equal is always fine.
+    ok = _raw()
+    ok_row = ok["playersPublicInfo"][_row_key(ok, 1000)]
+    ok_row[idx["raw_exp"]] = ok_row[idx["exp"]] + 2
+    normalize_results(ok, _constants())
+
+
+def _as_v1(results: dict[str, Any]) -> dict[str, Any]:
+    """What the v1 normalizer stored for the same battle."""
+    v1 = copy.deepcopy(results)
+    v1.pop("normalization_version")
+    v1.pop("battle_context")
+    raw = _raw()
+    idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
+    for p in v1["players"]:
+        for f in V2_PLAYER_BACKFILL_FIELDS:
+            p.pop(f)
+        row = raw["playersPublicInfo"][_row_key(raw, p["account_db_id"])]
+        p["potential"] = int(round(row[idx["agro_art"]] + row[idx["agro_tpd"]]))
+    return v1
+
+
+def test_merge_backfills_v2_fields_into_v1_store() -> None:
+    v2 = normalize_results(_raw(), _constants())
+    existing = merge_results(None, _as_v1(v2))
+    existing["players"][0]["earned_marker"] = "keep-me"
+
+    raw_b = _raw()
+    raw_b["accountDBID"] = 1021
+    incoming = normalize_results(raw_b, _constants())
+    merged = merge_results(existing, incoming)
+
+    assert merged["normalization_version"] == 2
+    assert merged["battle_context"] == v2["battle_context"]
+    assert merged["uploader_account_db_ids"] == [1015, 1021]
+    assert set(merged["private"]) == {"1015", "1021"}
+    assert merged["uploader_account_db_id"] == 1015  # original uploader kept
+    by_id = {p["account_db_id"]: p for p in merged["players"]}
+    want = {p["account_db_id"]: p for p in v2["players"]}
+    for acc, p in by_id.items():
+        for f in V2_PLAYER_BACKFILL_FIELDS:
+            assert p[f] == want[acc][f]
+        assert p["potential"] == want[acc]["potential"]
+        assert p["damage"] == want[acc]["damage"] and p["raw_xp"] == want[acc]["raw_xp"]
+    assert merged["players"][0]["earned_marker"] == "keep-me"
+    assert existing["players"][0].get("cp_capture_points", "absent") == "absent"  # input not mutated
+
+
+def test_merge_rejects_conflicting_public_facts() -> None:
+    v2 = normalize_results(_raw(), _constants())
+    v1 = merge_results(None, _as_v1(v2))
+
+    forged = copy.deepcopy(v2)
+    forged["uploader_account_db_id"] = 1021
+    forged["players"][3]["damage"] += 1000
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(v1, forged)
+
+    other_winner = copy.deepcopy(v2)
+    other_winner["winner_team_id"] = 0
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(v1, other_winner)
+
+    # Same-version re-upload with tampered potential also raises conflict.
+    stored = merge_results(None, v2)
+    again = copy.deepcopy(v2)
+    again["players"][0]["potential"] = 1
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(stored, again)
+
+
+def test_late_replay_attachment_upgrades_completed_wg_summary_and_is_idempotent(tmp_path: Path) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 9_007_199_254_740_993  # > Number.MAX_SAFE_INTEGER (2^53)
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        hidden_name = next(r["name"] for r in rows if r["team_id"] != uploader["team_id"])
+
+        acc = container.accounts.create_email_account(
+            email="late@example.com",
+            password_hash="h",
+            display_name="Late",
+            is_approved=True,
+            email_verified=True,
+        )
+        container.repo.bind_account(
+            discord_user_id=acc.binding_owner_id,
+            realm="na",
+            account_id=uploader["account_db_id"],
+            nickname=uploader["name"],
+        )
+        token = container.auth.issue_access_token(acc)
+
+        # Build an already-completed WG-only match with diluted, hidden, and unresolved players
+        doc = _match_doc(acc.id, "m_late", uploader, rows, hidden_name, status="completed")
+        doc["ended_at"] = doc["started_at"] + 900
+        doc["outcome"] = "win"
+        for idx, p in enumerate(doc["players"]):
+            if p["nickname"] == hidden_name:
+                p["post_status"] = "hidden"
+            elif idx == 1:
+                p["post_status"] = "diluted"
+                p["actual_battles_delta"] = 3
+            elif idx == 2:
+                p["post_status"] = "unresolved"
+            else:
+                p["post_status"] = "exact"
+                p["actual_damage"] = 12345
+                p["actual_rating"] = 5.2
+        container.accounts.save_live_match(doc)
+
+        headers = {"Authorization": f"Bearer {token}"}
+        payload = {
+            "client_version": CLIENT_VERSION,
+            "results_json": json.dumps(raw),
+            "arena_unique_id": str(raw["arenaUniqueID"]),
+            "source": "auto_scan",
+            "replay_header": {
+                "map_name": doc["map_name"],
+                "match_group": doc["match_group"],
+                "started_at": doc["started_at"] + 12,
+            },
+        }
+        r1 = client.post("/api/v1/radar/matches/m_late/replay-results", json=payload, headers=headers)
+        assert r1.status_code == 200, r1.text
+        body1 = r1.json()
+        assert body1["attachment"]["state"] == "applied"
+        assert body1["attachment"]["arena_unique_id"] == "9007199254740993"
+        assert body1["attachment"]["replay_player_count"] == 24
+        cov1 = body1["match"]["coverage"]
+        assert cov1["result_source"] == "replay"
+        assert cov1["replay_source"] == "auto_scan"
+        assert cov1["exact_count"] == 24
+        assert cov1["hidden_count"] == 0  # Disjoint: hidden player resolved by replay is NOT double-counted
+        assert cov1["diluted_count"] == 0
+        assert cov1["unresolved_count"] == 0
+        assert body1["match"]["ended_at"] == doc["ended_at"]  # Original ended_at preserved
+
+        # Second identical upload is an idempotent no-op ("already_applied")
+        r2 = client.post("/api/v1/radar/matches/m_late/replay-results", json=payload, headers=headers)
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["attachment"]["state"] == "already_applied"
+
+        # Different arenaUniqueID on the same already-attached match -> 409 Conflict
+        raw_conflict = copy.deepcopy(raw)
+        raw_conflict["arenaUniqueID"] = 9_007_199_254_740_999
+        r_conflict = client.post(
+            "/api/v1/radar/matches/m_late/replay-results",
+            json={
+                "client_version": CLIENT_VERSION,
+                "results_json": json.dumps(raw_conflict),
+                "arena_unique_id": str(raw_conflict["arenaUniqueID"]),
+                "source": "manual",
+            },
+            headers=headers,
+        )
+        assert r_conflict.status_code == 409
+        assert r_conflict.json()["detail"] == "replay_arena_conflict"
+
+        # Map mismatch in replay_header -> 422
+        r_map = client.post(
+            "/api/v1/radar/matches/m_late/replay-results",
+            json={
+                **payload,
+                "replay_header": {
+                    "map_name": "spaces/99_wrong_map",
+                    "match_group": doc["match_group"],
+                    "started_at": doc["started_at"],
+                },
+            },
+            headers=headers,
+        )
+        assert r_map.status_code == 422
+        assert r_map.json()["detail"] == "replay_results_rejected:map_mismatch"
+    finally:
+        dbm.close()
+
+
+def test_late_replay_rejects_public_conflict_and_ambiguous_rematch(tmp_path: Path) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 555001
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        mate = next(r for r in rows if r["team_id"] == uploader["team_id"] and r is not uploader)
+
+        acc_a = container.accounts.create_email_account(
+            email="pa@example.com", password_hash="h", display_name="PA", is_approved=True, email_verified=True
+        )
+        acc_b = container.accounts.create_email_account(
+            email="pb@example.com", password_hash="h", display_name="PB", is_approved=True, email_verified=True
+        )
+        container.repo.bind_account(
+            discord_user_id=acc_a.binding_owner_id, realm="na", account_id=uploader["account_db_id"], nickname=uploader["name"]
+        )
+        container.repo.bind_account(
+            discord_user_id=acc_b.binding_owner_id, realm="na", account_id=mate["account_db_id"], nickname=mate["name"]
+        )
+        tok_a = container.auth.issue_access_token(acc_a)
+        tok_b = container.auth.issue_access_token(acc_b)
+
+        now = int(time.time())
+        doc_a = _match_doc(acc_a.id, "m_pa", uploader, rows, "", started_at=now - 600, status="completed")
+        doc_b = _match_doc(acc_b.id, "m_pb", mate, rows, "", started_at=now - 600, status="completed")
+        container.accounts.save_live_match(doc_a)
+        container.accounts.save_live_match(doc_b)
+
+        r1 = client.post(
+            "/api/v1/radar/matches/m_pa/replay-results",
+            json={"client_version": CLIENT_VERSION, "results": raw, "source": "watcher"},
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        assert r1.status_code == 200
+
+        # Squadmate uploads tampered public damage under the same arena_unique_id -> 409 conflict
+        raw_tampered = copy.deepcopy(raw)
+        raw_tampered["accountDBID"] = mate["account_db_id"]
+        dmg_idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]["damage"]
+        he_idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]["damage_main_he"]
+        first_key = next(iter(raw_tampered["playersPublicInfo"]))
+        raw_tampered["playersPublicInfo"][first_key][dmg_idx] += 500
+        raw_tampered["playersPublicInfo"][first_key][he_idx] += 500
+        r2 = client.post(
+            "/api/v1/radar/matches/m_pb/replay-results",
+            json={"client_version": CLIENT_VERSION, "results": raw_tampered, "source": "manual"},
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        assert r2.status_code == 409
+        assert r2.json()["detail"] == "replay_public_results_conflict"
+
+        # Two unattached same-roster rematches for the same owner with ambiguous header timestamp -> 409
+        acc_c = container.accounts.create_email_account(
+            email="pc@example.com", password_hash="h", display_name="PC", is_approved=True, email_verified=True
+        )
+        # Unverified owner uploading to two identical-roster matches 30s apart
+        m_r1 = _match_doc(acc_c.id, "m_r1", uploader, rows, "", started_at=now - 500, status="completed")
+        m_r2 = _match_doc(acc_c.id, "m_r2", uploader, rows, "", started_at=now - 470, status="completed")
+        container.accounts.save_live_match(m_r1)
+        container.accounts.save_live_match(m_r2)
+        tok_c = container.auth.issue_access_token(acc_c)
+        r_amb = client.post(
+            "/api/v1/radar/matches/m_r1/replay-results",
+            json={
+                "client_version": CLIENT_VERSION,
+                "results": raw,
+                "source": "auto_scan",
+                "replay_header": {
+                    "map_name": m_r1["map_name"],
+                    "match_group": m_r1["match_group"],
+                    "started_at": now - 485,
+                },
+            },
+            headers={"Authorization": f"Bearer {tok_c}"},
+        )
+        assert r_amb.status_code == 409
+        assert r_amb.json()["detail"] == "replay_match_ambiguous"
+    finally:
+        dbm.close()
+
+
+def test_trigger_postgame_check_skips_replay_backed_match(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "rescue.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    radar = RadarService(
+        repo, accounts, WGApiClient("k", rate_per_sec=500.0), EventBus(), constants_cache_dir=tmp_path / "c"
+    )
+    try:
+        raw = _raw()
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        acc = accounts.create_email_account(
+            email="r@example.com", password_hash="h", display_name="R", is_approved=True, email_verified=True
+        )
+        doc = _match_doc(acc.id, "m_res", uploader, rows, "", status="partial")
+        doc["coverage"] = {"result_source": "replay"}
+        doc["players"][0]["post_status"] = "unresolved"
+        doc["players"][0]["pre_ship_snapshot"] = {"battles": 1}
+        accounts.save_live_match(doc)
+
+        assert radar.trigger_postgame_check("m_res", acc.id) is False
+    finally:
+        dbm.close()
+
+
+
+def test_arena_id_serialized_as_string_and_enforces_single_owner_match_and_dual_team_privacy(
+    tmp_path: Path,
+) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 9_007_199_254_740_995  # > 2^53
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        enemy = next(r for r in rows if r["team_id"] != uploader["team_id"])
+
+        acc = container.accounts.create_email_account(
+            email="single@example.com", password_hash="h", display_name="Single", is_approved=True, email_verified=True
+        )
+        container.repo.bind_account(
+            discord_user_id=acc.binding_owner_id, realm="na", account_id=uploader["account_db_id"], nickname=uploader["name"]
+        )
+        tok = container.auth.issue_access_token(acc)
+        now = int(time.time())
+        m1 = _match_doc(acc.id, "m_one_1", uploader, rows, "", started_at=now - 800, status="completed")
+        m2 = _match_doc(acc.id, "m_one_2", uploader, rows, "", started_at=now - 400, status="completed")
+        container.accounts.save_live_match(m1)
+        container.accounts.save_live_match(m2)
+
+        r1 = client.post(
+            "/api/v1/radar/matches/m_one_1/replay-results",
+            json={"client_version": CLIENT_VERSION, "results_json": json.dumps(raw), "source": "auto_scan"},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r1.status_code == 200
+        # Client payload exposes 64-bit arena ID as decimal string (no JS Number rounding)
+        assert r1.json()["match"]["coverage"]["replay_arena_unique_id"] == "9007199254740995"
+        # m_one_2 belonging to the same owner must NOT have been auto-attached by sibling fan-out
+        m2_after = container.accounts.get_live_match_for_owner("m_one_2", acc.id)
+        assert m2_after is not None and (m2_after.get("coverage") or {}).get("result_source") != "replay"
+
+        # Attempting to directly attach the same arena_unique_id to m_one_2 returns 409 conflict
+        r2 = client.post(
+            "/api/v1/radar/matches/m_one_2/replay-results",
+            json={"client_version": CLIENT_VERSION, "results_json": json.dumps(raw), "source": "manual"},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r2.status_code == 409
+        assert r2.json()["detail"] == "replay_arena_conflict"
+
+        # Dual-team exclusive bindings suppress private earnings rather than leaking opponent side
+        norm = normalize_results(raw, _constants())
+        dual_doc = _match_doc("owner_dual", "m_dual", uploader, rows, "")
+        apply_replay_results(
+            dual_doc,
+            norm,
+            expected_map={},
+            ships_meta={},
+            pop_baselines=None,
+            owner_exclusive_account_ids={uploader["account_db_id"], enemy["account_db_id"]},
+        )
+        for p in dual_doc["players"]:
+            assert "earned_xp" not in p
+            assert "earned_credits" not in p
+    finally:
+        dbm.close()

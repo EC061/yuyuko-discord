@@ -7,13 +7,14 @@ import {
   Settings,
   ShieldAlert,
   Trophy,
-  X,
   Radar as RadarIcon,
   ScrollText,
   Users,
   Loader2,
 } from "lucide-react";
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
+import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
+import { describeExpectedSource, isExpectedFallback, usePrFocus } from "./SignalQualityBadge";
 import {
   CartesianGrid,
   Line,
@@ -193,6 +194,9 @@ function RatingBadgeCell({
     );
   }
   const lowWarning = p.predicted_rating <= 3.5;
+  const fallback = isExpectedFallback(p);
+  const expectedSrc = p.expected_source ?? (p.predicted_breakdown?.expected_source as string | undefined);
+  const baselineLabel = describeExpectedSource(expectedSrc, fallback, zh ? "zh" : "en");
   return (
     <div
       className={`${base} text-white font-bold`}
@@ -202,9 +206,12 @@ function RatingBadgeCell({
         boxShadow: "inset 0 -2px 0 rgba(0,0,0,0.14), 0 1px 2px rgba(0,0,0,0.12)",
         textShadow: "0 1px 1px rgba(0,0,0,0.25)",
       }}
-      title={`${zh ? "历史预测评分" : "Predicted Rating"}: ${p.predicted_rating.toFixed(1)}/10 (${p.predicted_confidence})`}
+      title={`${zh ? "历史预测评分" : "Predicted Rating"}: ${fallback ? "~" : ""}${p.predicted_rating.toFixed(1)}/10 (${p.predicted_confidence}) · ${baselineLabel}`}
     >
-      <span className="leading-none" style={{ fontSize: scoreFs }}>{p.predicted_rating.toFixed(1)}</span>
+      <span className="leading-none" style={{ fontSize: scoreFs }}>
+        {fallback ? "~" : ""}
+        {p.predicted_rating.toFixed(1)}
+      </span>
       <span className="opacity-90 mt-0.5 flex items-center gap-0.5 font-semibold leading-none" style={{ fontSize: subFs }}>
         {lowWarning ? <ShieldAlert style={{ width: subFs, height: subFs }} /> : null}
         /10
@@ -264,6 +271,7 @@ export const LiveRadarView: React.FC<Props> = ({
   const captureRef = useRef<HTMLDivElement>(null);
   const rosterBodyRef = useRef<HTMLDivElement>(null);
   const { tokens } = useTheme();
+  const [prFocus] = usePrFocus();
 
   const [displayStyle, setDisplayStyle] = useState<"mirror" | "standard">("mirror");
   const [sortMode, setSortMode] = useState<RadarSortMode>("class_tier_wr");
@@ -562,19 +570,32 @@ export const LiveRadarView: React.FC<Props> = ({
             );
           };
 
+          const primaryAcctPr =
+            prFocus === "impact" && p.account_ship_norm_pr != null ? p.account_ship_norm_pr : p.account_pr;
+          const acctPrTooltip =
+            p.account_ship_norm_pr != null
+              ? `${zh ? "均权PR" : "Ship-Norm PR"} ${Math.round(p.account_ship_norm_pr)} · ${zh ? "经典PR" : "Classic PR"} ${p.account_pr ?? "-"}`
+              : `PR ${p.account_pr ?? "-"}`;
+          const shipBaselineNote = describeExpectedSource(
+            p.expected_source ?? (p.predicted_breakdown?.expected_source as string | undefined),
+            isExpectedFallback(p),
+            lang,
+            true
+          );
+
           const acctCell = statCell(
             "acct",
             p.account_wr,
             p.account_battles,
-            p.account_pr,
-            `${zh ? "账号" : "Account"} · ${zh ? "场次" : "Battles"} ${p.account_battles ?? "-"} · PR ${p.account_pr ?? "-"}`
+            primaryAcctPr != null ? Math.round(primaryAcctPr) : null,
+            `${zh ? "账号" : "Account"} · ${zh ? "场次" : "Battles"} ${p.account_battles ?? "-"} · ${acctPrTooltip}`
           );
           const shipCell = statCell(
             "ship",
             p.ship_wr,
             p.ship_battles,
             p.ship_pr,
-            `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"}`
+            `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"} (${shipBaselineNote})`
           );
 
           const dmgCell = (
@@ -1133,112 +1154,12 @@ export const LiveRadarView: React.FC<Props> = ({
       </div>
 
       {/* Player Rating Breakdown Drawer */}
-      {selectedPlayer && (
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-[1px] flex justify-end z-50" onClick={() => setSelectedPlayerKey(null)}>
-          <div
-            className="drawer-in w-96 max-w-full bg-[var(--bg-card)] border-l border-[var(--border-color)] h-full overflow-y-auto shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="h-1" style={{ background: `var(--${selectedPlayer.team})` }} />
-            <div className="p-5 space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-[10.5px] font-bold uppercase tracking-wider" style={{ color: `var(--${selectedPlayer.team})` }}>
-                    {selectedPlayer.team === "friendly" ? (zh ? "友方" : "Ally") : zh ? "敌方" : "Enemy"}
-                  </div>
-                  <div className="text-base font-bold truncate">
-                    {selectedPlayer.clan_tag ? `[${selectedPlayer.clan_tag}] ` : ""}
-                    {selectedPlayer.nickname}
-                  </div>
-                  <div className="text-xs text-[var(--text-muted)]">
-                    {formatTier(selectedPlayer.ship_tier)} {shipDisplayName(selectedPlayer, lang)} · {selectedPlayer.ship_type}
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    <PlayerChips p={selectedPlayer} zh={zh} />
-                  </div>
-                </div>
-                <div className="flex items-start gap-2">
-                  <RatingBadgeCell p={selectedPlayer} zh={zh} />
-                  <button
-                    onClick={() => setSelectedPlayerKey(null)}
-                    className="p-1 rounded-md hover:bg-[var(--bg-subtle)] cursor-pointer text-[var(--text-muted)]"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-              <div className="card p-3 space-y-2 text-xs tnum">
-                {(() => {
-                  const selState = shipStatState(selectedPlayer);
-                  const statusNote =
-                    selState === "retrying"
-                      ? zh
-                        ? "重试中…"
-                        : "Retrying…"
-                      : selState === "unavailable"
-                        ? zh
-                          ? "WG API 暂时不可用"
-                          : "WG API temporarily unavailable"
-                        : null;
-                  const shipRowValue =
-                    statusNote ??
-                    (selState === "loading"
-                      ? "…"
-                      : selState === "first_battle"
-                        ? zh
-                          ? "首次"
-                          : "New"
-                        : `${selectedPlayer.ship_battles ?? "-"} / ${selectedPlayer.ship_wr ?? "-"}% / ${selectedPlayer.ship_avg_damage?.toLocaleString() ?? "-"}`);
-                  const acctPrValue =
-                    selectedPlayer.account_pr ??
-                    (selState === "retrying"
-                      ? zh
-                        ? "重试中…"
-                        : "Retrying…"
-                      : selState === "unavailable"
-                        ? zh
-                          ? "暂不可用"
-                          : "Unavailable"
-                        : selState === "loading"
-                          ? "…"
-                          : "-");
-                  return [
-                    [
-                      zh ? "预测表现评分 (0-10)" : "Predicted Rating (0-10)",
-                      <span key="r" className="font-bold" style={{ color: selectedPlayer.predicted_color }}>
-                        {selectedPlayer.predicted_rating?.toFixed(2) ?? (statusNote ?? "N/A")}{" "}
-                        <span className="text-[var(--text-muted)] font-normal">({selectedPlayer.predicted_confidence})</span>
-                      </span>,
-                    ],
-                    [
-                      zh ? "总场次 / 胜率 / PR" : "Account Battles / WR / PR",
-                      `${selectedPlayer.account_battles ?? "-"} / ${selectedPlayer.account_wr ?? "-"}% / ${acctPrValue}`,
-                    ],
-                    [zh ? "加权胜率" : "Weighted WR", `${selectedPlayer.weighted_wr ?? "-"}%`],
-                    [zh ? "单船场次 / 胜率 / 场均" : "Ship Battles / WR / Avg DMG", shipRowValue],
-                  ];
-                })().map(([k, v], i) => (
-                  <div key={i} className="flex justify-between gap-3">
-                    <span className="text-[var(--text-muted)]">{k}</span>
-                    <span className="font-semibold text-right">{v}</span>
-                  </div>
-                ))}
-              </div>
-              {selectedPlayer.predicted_breakdown && Object.keys(selectedPlayer.predicted_breakdown).length > 0 && (
-                <div className="card p-3 space-y-1.5 text-xs">
-                  <div className="section-label">{zh ? "预测模型因子分解" : "Prediction Model Breakdown"}</div>
-                  {Object.entries(selectedPlayer.predicted_breakdown).map(([k, v]) => (
-                    <div key={k} className="flex justify-between font-mono text-[11px]">
-                      <span className="text-[var(--text-muted)]">{k}</span>
-                      <span>{String(v)}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <PlayerBreakdownDrawer
+        player={selectedPlayer}
+        mode="pregame"
+        lang={lang}
+        onClose={() => setSelectedPlayerKey(null)}
+      />
     </div>
   );
 };

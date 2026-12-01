@@ -47,6 +47,10 @@ export const TAG_META: Record<TagId, TagMeta> = {
   iron_wall: { zh: "铁壁", en: "Iron Wall", descZh: "全场承受伤害最多且存活", descEn: "Took the most damage and survived", color: "#475569", emoji: "🧱" },
   speedrun: { zh: "秒沉", en: "Speedrun", descZh: "开局 3 分钟内被击沉", descEn: "Sunk within the first 3 minutes", color: "#be123c", emoji: "🧨" },
   pacifist: { zh: "零输出", en: "Pacifist", descZh: "整局没有造成任何伤害", descEn: "Dealt no damage all battle", color: "#57534e", emoji: "🕊️" },
+  xp_ace: { zh: "经验榜首", en: "XP Ace", descZh: "全场裸经验排名第一", descEn: "Highest raw Base XP in the match", color: "#d97706", emoji: "🏅" },
+  unsung_carry: { zh: "隐形大腿", en: "Unsung Carry", descZh: "纸面总伤不高，但靠视野、占防或关键裸经验Carry全队", descEn: "Modest raw damage, massive team impact via XP, spotting or caps", color: "#0d9488", emoji: "🥷" },
+  zone_warden: { zh: "控场核心", en: "Zone Warden", descZh: "占点推进与基地防御综合贡献领跑全场", descEn: "Dominated capture zones and base defense", color: "#059669", emoji: "🧭" },
+  high_value_hunter: { zh: "猎杀精锐", en: "VIP Hunter", descZh: "专啃高价值关键目标，单局裸经验与贡献PR大幅高于纸面总伤", descEn: "High-value target elimination driving elite Base XP & Impact PR", color: "#e11d48", emoji: "🦅" },
 };
 
 const PLANE_THRESHOLD = 12;
@@ -56,6 +60,31 @@ const SPEEDRUN_SECONDS = 180;
 const ribbon = (p: RadarPlayer, ...names: string[]) =>
   names.reduce((sum, n) => sum + (p.actual_ribbons?.[n] ?? 0), 0);
 const dmgOf = (p: RadarPlayer, cat: string) => p.actual_damage_breakdown?.[cat] ?? 0;
+
+function playerBaseXp(p: RadarPlayer): number | null {
+  if (typeof p.actual_base_xp === "number" && Number.isFinite(p.actual_base_xp) && p.actual_base_xp > 0) {
+    return p.actual_base_xp;
+  }
+  const bdBxp = p.actual_breakdown?.base_xp;
+  if (typeof bdBxp === "number" && Number.isFinite(bdBxp) && bdBxp > 0) {
+    return bdBxp;
+  }
+  if (p.post_source === "replay" && typeof p.actual_xp === "number" && Number.isFinite(p.actual_xp) && p.actual_xp > 0) {
+    return p.actual_xp;
+  }
+  return null;
+}
+
+function objectiveScore(p: RadarPlayer): number {
+  const capPts = p.actual_capture_points ?? 0;
+  const defPts = p.actual_dropped_capture_points ?? 0;
+  if (capPts > 0 || defPts > 0) {
+    return capPts / 60 + defPts / 40;
+  }
+  const capRibs = ribbon(p, "base_capture") + ribbon(p, "base_capture_assist") * 0.6;
+  const defRibs = ribbon(p, "base_defense") * 0.35;
+  return capRibs + defRibs;
+}
 
 function isExact(p: RadarPlayer): boolean {
   return p.post_status === "exact" && p.actual_rating !== null && !p.is_bot;
@@ -143,6 +172,7 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
       61
     );
     add(leader(replay, (p) => ribbon(p, "base_capture", "base_capture_assist"), 2), "cap_king", 63);
+    add(leader(replay, (p) => objectiveScore(p), 1.35), "zone_warden", 71);
     add(leader(replay.filter((p) => p.actual_survived), (p) => p.actual_damage_received ?? 0, 30000), "iron_wall", 57);
     const duration = Math.max(...replay.map((p) => p.actual_life_time_sec ?? 0));
     for (const p of replay) {
@@ -154,29 +184,103 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
     }
   }
 
+  // XP Ace across players with verified win-normalized raw XP (fallback Base XP on legacy replays)
+  const rawOrBxp = (p: RadarPlayer): number | null => {
+    if (typeof p.actual_raw_xp === "number" && p.actual_raw_xp > 0) return p.actual_raw_xp;
+    return playerBaseXp(p);
+  };
+  const bxpRows = exact.filter((p) => rawOrBxp(p) !== null);
+  if (bxpRows.length > 0) {
+    add(leader(bxpRows, rawOrBxp, 400), "xp_ace", 84);
+  }
+  // Also allow Zone Warden if non-replay v2 rows carry explicit capture/defense points
+  if (replay.length === 0) {
+    add(leader(exact, (p) => objectiveScore(p), 1.35), "zone_warden", 71);
+  }
+
   for (const team of [friendlyRows, enemyRows]) {
     if (team.length === 0) continue;
     const dmgMedian = median(team.map((p) => p.actual_damage ?? 0));
+    const teamBxpValues = team.map(playerBaseXp).filter((v): v is number => v !== null);
+    const teamBxpMedian = teamBxpValues.length > 0 ? median(teamBxpValues) : 0;
+
     const top3 = (metric: (p: RadarPlayer) => number) =>
       new Set([...team].sort((a, b) => metric(b) - metric(a)).slice(0, 3).map(keyOf));
     const topDmg = top3((p) => p.actual_damage ?? 0);
     const topSpot = top3((p) => p.actual_spotting ?? 0);
+    const topBxp =
+      teamBxpValues.length >= 3
+        ? new Set(
+            [...team]
+              .filter((p) => playerBaseXp(p) !== null)
+              .sort((a, b) => (playerBaseXp(b) ?? 0) - (playerBaseXp(a) ?? 0))
+              .slice(0, 3)
+              .map(keyOf)
+          )
+        : new Set<string>();
 
     for (const p of team) {
-      const rating = p.actual_rating ?? 0;
+      const rating = p.actual_rating;
+      const ratingVal = rating ?? 0;
       const pred = p.predicted_rating;
       const dmg = p.actual_damage ?? 0;
       const frags = p.actual_frags ?? 0;
+      const spot = p.actual_spotting ?? 0;
+      const bxp = playerBaseXp(p);
+      const explicitTeamRank = p.actual_breakdown?.base_xp_team_rank;
+      const isTop3TeamBxp =
+        (typeof explicitTeamRank === "number" && explicitTeamRank >= 1 && explicitTeamRank <= 3) ||
+        topBxp.has(keyOf(p));
+      const isTopHalfTeamBxp =
+        (typeof explicitTeamRank === "number" && explicitTeamRank >= 1 && explicitTeamRank <= Math.ceil(team.length / 2)) ||
+        (bxp !== null && teamBxpMedian > 0 && bxp >= teamBxpMedian);
+      const hasCapOrDef =
+        ribbon(p, "base_capture", "base_capture_assist", "base_defense") > 0 ||
+        (p.actual_capture_points ?? 0) > 0 ||
+        (p.actual_dropped_capture_points ?? 0) > 0;
+      const lowUtility = spot < 25000 && !hasCapOrDef && !isTopHalfTeamBxp;
 
-      if (topDmg.has(keyOf(p)) && topSpot.has(keyOf(p)) && frags >= 1 && (p.actual_spotting ?? 0) > 0) add(p, "all_rounder", 70);
-      if (pred !== null && pred <= 4.5 && rating >= 7) add(p, "dark_horse", 72);
+      if (topDmg.has(keyOf(p)) && topSpot.has(keyOf(p)) && frags >= 1 && spot > 0) add(p, "all_rounder", 70);
+      if (pred !== null && pred <= 4.5 && ratingVal >= 7) add(p, "dark_horse", 72);
       else if (p.performance_tag === "overperformer") add(p, "overperformer", 50 + Math.min(20, (p.rating_delta ?? 0) * 4));
-      if (p.actual_survived && rating >= 5.5) add(p, "survivor", 35);
+      if (p.actual_survived && ratingVal >= 5.5) add(p, "survivor", 35);
 
-      if (pred !== null && pred >= 6.5 && rating <= 3.5) add(p, "upset", 68);
+      // Unsung Carry: high impact rating (>= 7.2) or top-3 team Base XP despite modest raw damage (< 75% team median)
+      if ((ratingVal >= 7.2 || isTop3TeamBxp) && dmgMedian > 0 && dmg < dmgMedian * 0.75) {
+        add(p, "unsung_carry", 76);
+      }
+
+      // VIP Hunter (`high_value_hunter`): replay-verified Base XP / Impact PR efficiency on priority targets
+      const isReplayVerified = p.post_source === "replay" || p.signal_tier === "replay_verified";
+      const impactPr = p.actual_impact_pr ?? p.actual_breakdown?.impact_pr ?? null;
+      const classicPr = p.actual_classic_pr ?? p.actual_breakdown?.classic_pr ?? p.actual_pr ?? null;
+      const prJump =
+        typeof impactPr === "number" && typeof classicPr === "number" && classicPr >= 0 ? impactPr - classicPr : 0;
+      if (
+        isReplayVerified &&
+        ((prJump >= 300 && (frags >= 1 || isTop3TeamBxp)) ||
+          (isTop3TeamBxp && frags >= 2 && dmgMedian > 0 && dmg <= dmgMedian * 1.05 && ratingVal >= 6.8))
+      ) {
+        add(p, "high_value_hunter", 73);
+      }
+
+      if (pred !== null && pred >= 6.5 && ratingVal <= 3.5) add(p, "upset", 68);
       else if (p.performance_tag === "underperformer") add(p, "underperformer", 45 + Math.min(20, Math.abs(p.rating_delta ?? 0) * 4));
-      if (frags === 0 && dmg > 0 && dmgMedian > 0 && dmg < dmgMedian * 0.35) add(p, "passenger", 58);
-      else if (p.actual_survived === false && frags === 0 && dmgMedian > 0 && dmg < dmgMedian * 0.6 && rating < 4) add(p, "sacrifice", 52);
+
+      // Strictly gate `passenger` and `sacrifice` on low rating (< 4.5) AND low utility so scouting/capping DDs are never penalized
+      const eligibleNegativeImpact = (rating === null || rating < 4.5) && lowUtility;
+      if (eligibleNegativeImpact && frags === 0 && dmg > 0 && dmgMedian > 0 && dmg < dmgMedian * 0.35) {
+        add(p, "passenger", 58);
+      } else if (
+        eligibleNegativeImpact &&
+        p.actual_survived === false &&
+        frags === 0 &&
+        dmgMedian > 0 &&
+        dmg < dmgMedian * 0.6 &&
+        ratingVal < 4
+      ) {
+        add(p, "sacrifice", 52);
+      }
     }
   }
 

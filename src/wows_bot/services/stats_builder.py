@@ -8,10 +8,18 @@ from typing import Any
 from wows_bot.db.repository import BattleRecordInput, ShipMeta
 from wows_bot.services.pr import (
     ExpectedShipValues,
+    ShipNormalizedPRResult,
     calculate_pr_aggregate,
+    calculate_pr_ship_normalized,
     calculate_pr_single_ship,
     classify_pr,
     win_rate_color,
+)
+from wows_bot.services.rating import (
+    classify_rating,
+    pr_to_rating,
+    rate_actual_match_v2,
+    resolve_expected_values,
 )
 
 TRACKED_MODES: tuple[str, ...] = ("pvp_solo", "pvp_div2", "pvp_div3", "rank_solo")
@@ -35,6 +43,11 @@ def extract_mode_bucket(ship_entry: dict[str, Any], mode: str) -> dict[str, int]
         "main_shots": int(main_bat.get("shots") or 0),
         "max_damage_dealt": int(b.get("max_damage_dealt") or 0),
         "max_frags_battle": int(b.get("max_frags_battle") or 0),
+        **{
+            field: int(b[field] or 0)
+            for field in ("capture_points", "dropped_capture_points")
+            if b.get(field) is not None
+        },
     }
 
 
@@ -171,6 +184,170 @@ def summarize_mode_across_ships(
     }
 
 
+def summarize_ship_normalized_pr(
+    rows: list[tuple[int, int, float, float, float]],
+    expected_map: dict[int, ExpectedShipValues],
+    ships_meta: dict[int, ShipMeta],
+) -> ShipNormalizedPRResult:
+    def fallback(ship_id: int) -> ExpectedShipValues | None:
+        meta = ships_meta.get(ship_id)
+        if meta is None:
+            return None
+        expected, _ = resolve_expected_values(
+            ship_id, tier=meta.tier, ship_type=meta.ship_type,
+            expected_map=expected_map, ships_meta=ships_meta,
+        )
+        return expected
+
+    return calculate_pr_ship_normalized(
+        rows, expected_map,
+        ship_classes={sid: ships_meta[sid].ship_type for sid, *_ in rows if sid in ships_meta},
+        fallback_resolver=fallback,
+    )
+
+
+def _pr_provenance(
+    result: ShipNormalizedPRResult, baseline_meta: dict[str, Any] | None
+) -> dict[str, Any]:
+    meta = baseline_meta or {}
+    return {
+        "source": meta.get("source"),
+        "fetched_at": meta.get("fetched_at"),
+        "is_fallback": bool(meta.get("is_fallback")),
+        "total_ships": result.total_ships,
+        "exact_ships": result.exact_ships,
+        "fallback_ships": result.fallback_ships,
+        "unrated_ships": result.unrated_ships,
+        "covered_battles": result.covered_battles,
+        "total_battles": result.total_battles,
+    }
+
+
+def _ship_norm_fields(result: ShipNormalizedPRResult) -> dict[str, Any]:
+    normalized = classify_pr(result.ship_norm_pr)
+    score = pr_to_rating(normalized.value)
+    tier_key, color = classify_rating(score)
+    return {
+        "ship_norm_pr": normalized.value,
+        "ship_norm_pr_color": normalized.color,
+        "ship_norm_pr_tier_key": normalized.tier_key,
+        "impact_rating": score,
+        "impact_rating_color": color,
+        "impact_rating_tier_key": tier_key,
+    }
+
+
+def enrich_battle_record_rating(
+    record: dict[str, Any],
+    *,
+    expected_map: dict[int, ExpectedShipValues],
+    ships_meta: dict[int, ShipMeta],
+    population_baselines: dict[int, dict[str, float]] | None = None,
+) -> dict[str, Any]:
+    sid = int(record["ship_id"])
+    meta = ships_meta.get(sid)
+    battles = int(record["battles_delta"])
+    survived = record.get("survived_delta")
+    rated = rate_actual_match_v2(
+        ship_id=sid,
+        tier=meta.tier if meta else int(record.get("ship_tier") or 0),
+        ship_type=meta.ship_type if meta else "",
+        battles_delta=battles,
+        wins_delta=int(record["wins_delta"]),
+        damage_delta=int(record["damage_delta"]),
+        frags_delta=int(record["frags_delta"]),
+        spotting_delta=int(record.get("spotting_delta") or 0),
+        potential_delta=int(record.get("potential_delta") or 0),
+        planes_delta=int(record.get("planes_delta") or 0),
+        attribution_status="exact" if battles == 1 else "diluted",
+        predicted_rating=None,
+        expected_map=expected_map,
+        ships_meta=ships_meta,
+        population_baselines=population_baselines,
+        post_source="wg_api",
+        survived=bool(survived) if battles == 1 and survived is not None else None,
+        capture_points=record.get("capture_points"),
+        dropped_capture_points=record.get("dropped_capture_points"),
+    )
+    impact_pr = rated["actual_impact_pr"]
+    record.update(
+        classic_pr=rated["actual_classic_pr"],
+        impact_pr=impact_pr,
+        impact_pr_color=classify_pr(impact_pr).color if impact_pr is not None else None,
+        impact_rating=rated["actual_rating"],
+        impact_rating_color=rated["color"],
+        signal_tier=rated["signal_tier"],
+        expected_source=rated["expected_source"],
+        potential_delta=int(record.get("potential_delta") or 0),
+    )
+    return record
+
+
+def build_ship_stats(
+    *,
+    entry: dict[str, Any],
+    ship: ShipMeta,
+    expected_map: dict[int, ExpectedShipValues],
+    ships_meta: dict[int, ShipMeta],
+    baseline_meta: dict[str, Any] | None = None,
+    population_baselines: dict[int, dict[str, float]] | None = None,
+) -> dict[str, Any]:
+    pvp = summarize_mode_across_ships([entry], "pvp", expected_map)
+    bucket = extract_mode_bucket(entry, "pvp")
+    battles = bucket["battles"]
+    result = summarize_ship_normalized_pr(
+        [(ship.ship_id, battles, bucket["damage_dealt"], bucket["frags"], bucket["wins"])],
+        expected_map, ships_meta,
+    )
+    utility = {
+        field: bucket[field] / battles
+        for field in ("capture_points", "dropped_capture_points")
+        if battles > 0 and field in bucket
+    }
+    rated = enrich_battle_record_rating(
+        {
+            "ship_id": ship.ship_id,
+            "battles_delta": battles,
+            "wins_delta": bucket["wins"],
+            "damage_delta": bucket["damage_dealt"],
+            "frags_delta": bucket["frags"],
+            "spotting_delta": bucket["damage_scouting"],
+            "potential_delta": bucket["art_agro"] + bucket["torpedo_agro"],
+            "planes_delta": bucket["planes_killed"],
+            "survived_delta": bucket["survived_battles"],
+            **utility,
+        },
+        expected_map=expected_map,
+        ships_meta=ships_meta,
+        population_baselines=population_baselines,
+    )
+    has_impact = rated["impact_pr"] is not None
+    impact = classify_pr(rated["impact_pr"]) if has_impact else None
+    rating = rated["impact_rating"] if rated.get("impact_rating") is not None else (
+        pr_to_rating(impact.value) if impact is not None and impact.value > 0 else None
+    )
+    pvp.update(
+        pr_int=pvp["pr"],
+        ship_norm_pr=round(result.ship_norm_pr),
+        impact_pr=impact.value if impact is not None else None,
+        impact_pr_color=impact.color if impact is not None else "#64748b",
+        impact_pr_tier_key=impact.tier_key if impact is not None else pvp["pr_tier_key"],
+        impact_rating=rating,
+        impact_rating_color=classify_rating(rating)[1],
+        expected_source=rated["expected_source"],
+    )
+    return {
+        "pvp": pvp,
+        "modes": {
+            mode: summarize_mode_across_ships([entry], mode, expected_map) for mode in TRACKED_MODES
+        },
+        "max_damage": bucket["max_damage_dealt"],
+        "max_frags": bucket["max_frags_battle"],
+        "expected_source": rated["expected_source"],
+        "pr_provenance": _pr_provenance(result, baseline_meta),
+    }
+
+
 def build_player_overview(
     *,
     realm: str,
@@ -180,6 +357,7 @@ def build_player_overview(
     ships_meta: dict[int, ShipMeta],
     expected_map: dict[int, ExpectedShipValues],
     lang: str = "zh",
+    baseline_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     pvp = summarize_mode_across_ships(ships_stats, "pvp", expected_map)
     modes = {
@@ -234,6 +412,11 @@ def build_player_overview(
             }
         )
 
+    normalized = summarize_ship_normalized_pr(
+        [row for group in by_type.values() for row in group["pr_rows"]], expected_map, ships_meta
+    )
+    pvp.update(pr_int=pvp["pr"], **_ship_norm_fields(normalized))
+
     class_summary = []
     for stype in ("Battleship", "Cruiser", "Destroyer", "AirCarrier", "Submarine"):
         if stype not in by_type:
@@ -242,6 +425,7 @@ def build_player_overview(
         b_cnt = acc["battles"]
         wr = acc["wins"] / b_cnt * 100.0
         pr_info = classify_pr(calculate_pr_aggregate(acc["pr_rows"], expected_map))
+        class_normalized = summarize_ship_normalized_pr(acc["pr_rows"], expected_map, ships_meta)
         class_summary.append(
             {
                 "ship_type": stype,
@@ -252,6 +436,7 @@ def build_player_overview(
                 "avg_frags": round(acc["frags"] / b_cnt, 2),
                 "pr": pr_info.value,
                 "pr_color": pr_info.color,
+                **_ship_norm_fields(class_normalized),
             }
         )
 
@@ -279,6 +464,7 @@ def build_player_overview(
         "pvp": pvp,
         "modes": modes,
         "class_summary": class_summary,
+        "pr_provenance": _pr_provenance(normalized, baseline_meta),
         "tier_bars": tier_bars,
         "top_ships": top_ships[:8],
     }
@@ -297,6 +483,7 @@ def build_recent_stats_view(
     ships_meta: dict[int, ShipMeta],
     expected_map: dict[int, ExpectedShipValues],
     lang: str = "zh",
+    baseline_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Compute recent delta across ships between baseline snapshot and current cumulative stats."""
     total_battles = total_wins = total_surv = total_dmg = total_frags = total_xp = 0
@@ -348,6 +535,7 @@ def build_recent_stats_view(
 
     ship_rows.sort(key=lambda r: (r["battles"], r["avg_damage"]), reverse=True)
     pr_info = classify_pr(calculate_pr_aggregate(pr_rows, expected_map))
+    normalized = summarize_ship_normalized_pr(pr_rows, expected_map, ships_meta)
     wr = total_wins / total_battles * 100.0
     deaths = max(1, total_battles - total_surv)
     return {
@@ -357,6 +545,7 @@ def build_recent_stats_view(
         "clan_tag": clan_tag,
         "days": days,
         "since_date": since_date,
+        "pr_provenance": _pr_provenance(normalized, baseline_meta),
         "summary": {
             "battles": total_battles,
             "wins": total_wins,
@@ -371,6 +560,8 @@ def build_recent_stats_view(
             "pr_tier_key": pr_info.tier_key,
             "pr_color": pr_info.color,
             "pr_next": pr_info.next_value,
+            "pr_int": pr_info.value,
+            **_ship_norm_fields(normalized),
         },
         "ships": ship_rows[:12],
     }

@@ -557,6 +557,20 @@ html[data-chrome="frameless"] .chrome-safe-t {
   animation: wsp-indeterminate 1.2s ease-in-out infinite;
 }
 
+@keyframes wsp-replay-unlock {
+  from {
+    opacity: 0.25;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.replay-unlock {
+  animation: wsp-replay-unlock 0.24s ease-out both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-in,
   .drawer-in,
@@ -564,7 +578,8 @@ html[data-chrome="frameless"] .chrome-safe-t {
   .radar-sweep,
   .update-overlay,
   .update-overlay-card,
-  .update-overlay-indeterminate {
+  .update-overlay-indeterminate,
+  .replay-unlock {
     animation: none;
   }
 }
