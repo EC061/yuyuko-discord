@@ -818,11 +818,20 @@ async def test_wg_login_nofollow_security_and_ticket_resilience(tmp_path: Path) 
 
     wg = WGApiClient("secret_app_id_xyz", rate_per_sec=200.0)
     try:
-        # Valid regional + apex URLs accepted
+        # Valid regional + apex URLs accepted (including Wargaming's openid.return_to containing application_id)
         with respx.mock(assert_all_called=True) as mock:
             mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
                 return_value=httpx.Response(
-                    200, json={"status": "ok", "data": {"location": "https://wargaming.net/id/openid/?a=1"}}
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "location": (
+                                "https://wargaming.net/id/openid/?"
+                                "openid.return_to=https%3A%2F%2Fapi.worldoftanks.com%2Fwot%2Fauth%2Flogin%2F%3Fapplication_id%3Dsecret_app_id_xyz"
+                            )
+                        },
+                    },
                 )
             )
             mock.post("https://api.worldoftanks.asia/wot/auth/login/").mock(
@@ -853,7 +862,6 @@ async def test_wg_login_nofollow_security_and_ticket_resilience(tmp_path: Path) 
             {"status": "ok", "data": {"location": "https://na.wargaming.net/id/..\\shop/"}},
             {"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/?a=1\r\nSet-Cookie:x=1"}},
             {"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/#frag"}},
-            {"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/?k=secret_app_id_xyz"}},
         ]
         for body in bad_payloads:
             with respx.mock(assert_all_called=True) as mock:
