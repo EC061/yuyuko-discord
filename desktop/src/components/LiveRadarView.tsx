@@ -35,6 +35,7 @@ import {
   formatTier,
   prColor,
   shipDisplayName,
+  shipStatState,
   sortTeamPlayers,
   winRateColor,
   type RadarSortMode,
@@ -146,7 +147,43 @@ function RatingBadgeCell({
       </div>
     );
   }
+  if (p.is_bot) {
+    return (
+      <div
+        className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
+        style={badgeStyle}
+        title="BOT"
+      >
+        <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>–</span>
+        <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>BOT</span>
+      </div>
+    );
+  }
   if (p.predicted_rating === null) {
+    if (p.stats_status === "unavailable") {
+      return (
+        <div
+          className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
+          style={badgeStyle}
+          title={zh ? "WG API 暂时不可用" : "WG API temporarily unavailable"}
+        >
+          <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>–</span>
+          <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "暂缺" : "N/A"}</span>
+        </div>
+      );
+    }
+    if (p.stats_status === "retrying") {
+      return (
+        <div
+          className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)] animate-pulse`}
+          style={badgeStyle}
+          title={zh ? "重试中…" : "Retrying…"}
+        >
+          <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>…</span>
+          <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "重试" : "Retry"}</span>
+        </div>
+      );
+    }
     return (
       <div
         className={`${base} bg-[var(--bg-subtle)] animate-pulse`}
@@ -235,6 +272,19 @@ export const LiveRadarView: React.FC<Props> = ({
   const [selectedPlayerKey, setSelectedPlayerKey] = useState<{ team: string; nickname: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [rosterBox, setRosterBox] = useState<{ width: number; height: number }>({ width: 420, height: 600 });
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasRetryingPlayers = useMemo(
+    () => (match?.players || []).some((p) => p.stats_status === "retrying" && p.stats_retry_at != null),
+    [match]
+  );
+
+  useEffect(() => {
+    if (!hasRetryingPlayers) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasRetryingPlayers]);
 
   useEffect(() => {
     const el = rosterBodyRef.current;
@@ -379,42 +429,135 @@ export const LiveRadarView: React.FC<Props> = ({
           );
 
           const dash = <span className="text-[var(--text-muted)]">–</span>;
+          const st = shipStatState(p);
+          const retrySec =
+            st === "retrying" && p.stats_retry_at != null
+              ? Math.max(0, Math.ceil((p.stats_retry_at - nowMs) / 1000))
+              : null;
+          const retryingLabel = zh ? "重试中…" : "Retrying…";
+          const unavailableLabel = zh ? "暂不可用" : "Unavailable";
+          const unavailableTooltip = zh ? "WG API 暂时不可用" : "WG API temporarily unavailable";
+          const retryingTooltip =
+            retrySec && retrySec > 0
+              ? zh
+                ? `WG API 暂时不可用，${retrySec}s 后重试`
+                : `WG API temporarily unavailable, retrying in ${retrySec}s`
+              : retryingLabel;
+          const loadingTooltip = zh ? "加载中…" : "Loading…";
 
           const statCell = (
             key: "acct" | "ship",
             wr: number | null,
             battles: number | null,
             pr: number | null,
-            title: string | undefined
+            defaultTitle: string | undefined
           ) => {
-            const noData = key === "ship" && !p.hidden_profile && !battles;
-            return (
-              <div
-                key={key}
-                className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
-                style={{ width: `${key === "acct" ? m.acctW : m.shipW}px`, fontSize: `${m.statFs}px` }}
-                title={title}
-              >
-                {p.hidden_profile ? (
-                  dash
-                ) : noData ? (
-                  <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
-                    {zh ? "首次" : "New"}
-                  </span>
-                ) : (
+            const width = key === "acct" ? m.acctW : m.shipW;
+            let cellTitle = defaultTitle;
+            let content: React.ReactNode;
+
+            if (st === "hidden" || st === "bot") {
+              cellTitle = undefined;
+              content = dash;
+            } else if (st === "retrying") {
+              cellTitle = retryingTooltip;
+              if (key === "acct" && wr !== null) {
+                content = (
                   <>
                     <div className="font-bold" style={{ color: winRateColor(wr) }}>
-                      {wr !== null ? `${wr.toFixed(key === "acct" ? 2 : 1)}%` : "-"}
+                      {wr.toFixed(2)}%
+                    </div>
+                    <div className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                      {retryingLabel}
+                    </div>
+                  </>
+                );
+              } else {
+                content = (
+                  <div className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                    <div>{retryingLabel}</div>
+                    {retrySec !== null && retrySec > 0 && (
+                      <div className="opacity-75" style={{ fontSize: `${Math.max(8, m.subStatFs - 1)}px` }}>
+                        {retrySec}s
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+            } else if (st === "unavailable") {
+              cellTitle = unavailableTooltip;
+              if (key === "acct" && wr !== null) {
+                content = (
+                  <>
+                    <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                      {wr.toFixed(2)}%
+                    </div>
+                    <div className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                      {unavailableLabel}
+                    </div>
+                  </>
+                );
+              } else {
+                content = (
+                  <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                    {unavailableLabel}
+                  </span>
+                );
+              }
+            } else if (st === "loading") {
+              cellTitle = loadingTooltip;
+              if (key === "acct" && wr !== null) {
+                content = (
+                  <>
+                    <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                      {wr.toFixed(2)}%
                     </div>
                     <div className="whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
                       <span className="text-[var(--text-muted)]">{formatCompactBattles(battles)}</span>
                       <span className="text-[var(--text-muted)] opacity-60"> · </span>
-                      <span className="font-semibold" style={{ color: prColor(pr) }}>
-                        {pr ? pr : "-"}
-                      </span>
+                      <span className="text-[var(--text-muted)]">…</span>
                     </div>
                   </>
-                )}
+                );
+              } else {
+                content = (
+                  <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                    …
+                  </span>
+                );
+              }
+            } else if (key === "ship" && st === "first_battle") {
+              cellTitle = `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} 0`;
+              content = (
+                <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                  {zh ? "首次" : "New"}
+                </span>
+              );
+            } else {
+              content = (
+                <>
+                  <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                    {wr !== null ? `${wr.toFixed(key === "acct" ? 2 : 1)}%` : "-"}
+                  </div>
+                  <div className="whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
+                    <span className="text-[var(--text-muted)]">{formatCompactBattles(battles)}</span>
+                    <span className="text-[var(--text-muted)] opacity-60"> · </span>
+                    <span className="font-semibold" style={{ color: prColor(pr) }}>
+                      {pr ? pr : "-"}
+                    </span>
+                  </div>
+                </>
+              );
+            }
+
+            return (
+              <div
+                key={key}
+                className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
+                style={{ width: `${width}px`, fontSize: `${m.statFs}px` }}
+                title={cellTitle}
+              >
+                {content}
               </div>
             );
           };
@@ -424,14 +567,14 @@ export const LiveRadarView: React.FC<Props> = ({
             p.account_wr,
             p.account_battles,
             p.account_pr,
-            p.hidden_profile ? undefined : `${zh ? "账号" : "Account"} · ${zh ? "场次" : "Battles"} ${p.account_battles ?? "-"} · PR ${p.account_pr ?? "-"}`
+            `${zh ? "账号" : "Account"} · ${zh ? "场次" : "Battles"} ${p.account_battles ?? "-"} · PR ${p.account_pr ?? "-"}`
           );
           const shipCell = statCell(
             "ship",
             p.ship_wr,
             p.ship_battles,
             p.ship_pr,
-            p.hidden_profile ? undefined : `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"}`
+            `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"}`
           );
 
           const dmgCell = (
@@ -439,12 +582,24 @@ export const LiveRadarView: React.FC<Props> = ({
               className="text-center font-bold shrink-0 tnum whitespace-nowrap"
               style={{ width: `${m.dmgW}px`, fontSize: `${m.statFs}px` }}
               title={
-                p.hidden_profile || !p.ship_battles
-                  ? undefined
-                  : `${zh ? "单船场均伤害" : "Ship avg damage"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
+                st === "ready"
+                  ? `${zh ? "单船场均伤害" : "Ship avg damage"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
+                  : st === "unavailable"
+                    ? unavailableTooltip
+                    : st === "retrying"
+                      ? retryingTooltip
+                      : st === "loading"
+                        ? loadingTooltip
+                        : undefined
               }
             >
-              {p.hidden_profile || !p.ship_battles ? dash : formatCompactNumber(p.ship_avg_damage)}
+              {st === "ready" ? (
+                formatCompactNumber(p.ship_avg_damage)
+              ) : st === "retrying" || st === "loading" ? (
+                <span className="text-[var(--text-muted)] font-normal">…</span>
+              ) : (
+                dash
+              )}
             </div>
           );
 
@@ -1013,24 +1168,56 @@ export const LiveRadarView: React.FC<Props> = ({
                 </div>
               </div>
               <div className="card p-3 space-y-2 text-xs tnum">
-                {[
-                  [
-                    zh ? "预测表现评分 (0-10)" : "Predicted Rating (0-10)",
-                    <span key="r" className="font-bold" style={{ color: selectedPlayer.predicted_color }}>
-                      {selectedPlayer.predicted_rating?.toFixed(2) ?? "N/A"}{" "}
-                      <span className="text-[var(--text-muted)] font-normal">({selectedPlayer.predicted_confidence})</span>
-                    </span>,
-                  ],
-                  [
-                    zh ? "总场次 / 胜率 / PR" : "Account Battles / WR / PR",
-                    `${selectedPlayer.account_battles ?? "-"} / ${selectedPlayer.account_wr ?? "-"}% / ${selectedPlayer.account_pr ?? "-"}`,
-                  ],
-                  [zh ? "加权胜率" : "Weighted WR", `${selectedPlayer.weighted_wr ?? "-"}%`],
-                  [
-                    zh ? "单船场次 / 胜率 / 场均" : "Ship Battles / WR / Avg DMG",
-                    `${selectedPlayer.ship_battles ?? "-"} / ${selectedPlayer.ship_wr ?? "-"}% / ${selectedPlayer.ship_avg_damage?.toLocaleString() ?? "-"}`,
-                  ],
-                ].map(([k, v], i) => (
+                {(() => {
+                  const selState = shipStatState(selectedPlayer);
+                  const statusNote =
+                    selState === "retrying"
+                      ? zh
+                        ? "重试中…"
+                        : "Retrying…"
+                      : selState === "unavailable"
+                        ? zh
+                          ? "WG API 暂时不可用"
+                          : "WG API temporarily unavailable"
+                        : null;
+                  const shipRowValue =
+                    statusNote ??
+                    (selState === "loading"
+                      ? "…"
+                      : selState === "first_battle"
+                        ? zh
+                          ? "首次"
+                          : "New"
+                        : `${selectedPlayer.ship_battles ?? "-"} / ${selectedPlayer.ship_wr ?? "-"}% / ${selectedPlayer.ship_avg_damage?.toLocaleString() ?? "-"}`);
+                  const acctPrValue =
+                    selectedPlayer.account_pr ??
+                    (selState === "retrying"
+                      ? zh
+                        ? "重试中…"
+                        : "Retrying…"
+                      : selState === "unavailable"
+                        ? zh
+                          ? "暂不可用"
+                          : "Unavailable"
+                        : selState === "loading"
+                          ? "…"
+                          : "-");
+                  return [
+                    [
+                      zh ? "预测表现评分 (0-10)" : "Predicted Rating (0-10)",
+                      <span key="r" className="font-bold" style={{ color: selectedPlayer.predicted_color }}>
+                        {selectedPlayer.predicted_rating?.toFixed(2) ?? (statusNote ?? "N/A")}{" "}
+                        <span className="text-[var(--text-muted)] font-normal">({selectedPlayer.predicted_confidence})</span>
+                      </span>,
+                    ],
+                    [
+                      zh ? "总场次 / 胜率 / PR" : "Account Battles / WR / PR",
+                      `${selectedPlayer.account_battles ?? "-"} / ${selectedPlayer.account_wr ?? "-"}% / ${acctPrValue}`,
+                    ],
+                    [zh ? "加权胜率" : "Weighted WR", `${selectedPlayer.weighted_wr ?? "-"}%`],
+                    [zh ? "单船场次 / 胜率 / 场均" : "Ship Battles / WR / Avg DMG", shipRowValue],
+                  ];
+                })().map(([k, v], i) => (
                   <div key={i} className="flex justify-between gap-3">
                     <span className="text-[var(--text-muted)]">{k}</span>
                     <span className="font-semibold text-right">{v}</span>

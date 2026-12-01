@@ -223,6 +223,7 @@ class WGApiClient:
         params: dict[str, Any] | None = None,
         *,
         max_retries: int = 3,
+        api_max_retries: int = 4,
         priority: int = PRIORITY_DISCORD,
     ) -> dict[str, Any]:
         """Issue a priority-rate-limited WG API GET with retries; never leaks application_id."""
@@ -233,7 +234,8 @@ class WGApiClient:
         url = f"{WG_API_BASES[realm]}{path}"
 
         last_err: WGApiError | None = None
-        for attempt in range(max_retries):
+        total_attempts = max(max_retries, api_max_retries)
+        for attempt in range(total_attempts):
             await self._limiter.acquire(priority=priority)
             try:
                 resp = await self._client.get(url, params=query)
@@ -266,11 +268,13 @@ class WGApiClient:
                 err = payload.get("error") or {}
                 code = err.get("code")
                 msg = str(err.get("message") or "unknown")
+                last_err = WGApiError(f"WG API error ({code}) on {realm}:{path}: {msg}")
                 # 407 = rate limit; 504 SOURCE_NOT_AVAILABLE = WG backend briefly unreachable.
-                if code in (407, 504) and attempt + 1 < max_retries:
+                # 4 attempts total with 1s, 2s, 4s backoff.
+                if code in (407, 504) and attempt + 1 < api_max_retries:
                     await asyncio.sleep(1.0 * (2**attempt))
                     continue
-                raise WGApiError(f"WG API error ({code}) on {realm}:{path}: {msg}")
+                raise last_err
 
             return payload
 

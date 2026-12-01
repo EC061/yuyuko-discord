@@ -145,6 +145,8 @@ export interface RadarPlayer {
   account_wr: number | null;
   account_pr: number | null;
   weighted_wr: number | null;
+  stats_status?: "ok" | "unavailable" | "retrying" | null;
+  stats_retry_at?: number | null;
   ship_battles: number | null;
   ship_wr: number | null;
   ship_avg_damage: number | null;

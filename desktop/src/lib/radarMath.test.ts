@@ -7,6 +7,7 @@ import {
   formatCompactBattles,
   formatTier,
   prColor,
+  shipStatState,
   showsPrediction,
   sortTeamPlayers,
 } from "./radarMath";
@@ -157,5 +158,23 @@ describe("prColor / showsPrediction", () => {
     expect(showsPrediction({ hidden_profile: false, post_status: "hidden", predicted_rating: 6 })).toBe(false);
     expect(showsPrediction({ hidden_profile: false, post_status: "unresolved", predicted_rating: 6 })).toBe(false);
     expect(showsPrediction({ hidden_profile: false, post_status: "pending", predicted_rating: null })).toBe(false);
+  });
+});
+
+describe("shipStatState", () => {
+  it("distinguishes hidden, bot, retrying, unavailable, loading, first_battle, and ready", () => {
+    expect(shipStatState({ hidden_profile: true, is_bot: false, ship_battles: null, stats_status: "retrying" })).toBe("hidden");
+    expect(shipStatState({ hidden_profile: false, is_bot: true, ship_battles: null, stats_status: null })).toBe("bot");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: null, stats_status: "retrying" })).toBe("retrying");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 0, stats_status: "retrying" })).toBe("retrying");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: null, stats_status: "unavailable" })).toBe("unavailable");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 0, stats_status: "unavailable" })).toBe("unavailable");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: null, stats_status: null })).toBe("loading");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: null })).toBe("loading");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 0, stats_status: "ok" })).toBe("first_battle");
+    // Older servers that do not send stats_status still show first_battle when ship_battles === 0
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 0 })).toBe("first_battle");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 12, stats_status: "ok" })).toBe("ready");
+    expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 12 })).toBe("ready");
   });
 });
