@@ -176,14 +176,19 @@ impl AuthVault {
             .await
             .map_err(|e| format!("Refresh network error: {e}"))?;
 
+        let resp_status = resp.status().as_u16();
         if !resp.status().is_success() {
-            let mut g = self.state.lock().await;
-            if g.generation == snap_gen {
-                g.access_token = None;
-                g.refresh_token = None;
-                let _ = delete_keyring(KEYRING_REFRESH_USER);
+            // Only clear stored session tokens when the server explicitly rejects auth (401/403).
+            // Transient proxy/server errors (5xx/429) must never wipe the user's refresh token.
+            if resp_status == 401 || resp_status == 403 {
+                let mut g = self.state.lock().await;
+                if g.generation == snap_gen {
+                    g.access_token = None;
+                    g.refresh_token = None;
+                    let _ = delete_keyring(KEYRING_REFRESH_USER);
+                }
             }
-            return Err(format!("Session expired ({})", resp.status().as_u16()));
+            return Err(format!("Session refresh failed ({resp_status})"));
         }
 
         let payload: Value = resp

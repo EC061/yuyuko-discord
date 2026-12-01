@@ -5,7 +5,6 @@ import {
   Camera,
   CheckCircle2,
   Compass,
-  Gift,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -19,13 +18,12 @@ import type {
   PersistedFestiveState,
   WgAuthorizationItem,
 } from "../../types/festive";
-import { BoxSimulatorTab } from "./BoxSimulatorTab";
+import { PlanAndSimulateTab, type PlanSimMode } from "./PlanAndSimulateTab";
 import { SantaPoolTab } from "./SantaPoolTab";
-import { SmartPlannerTab } from "./SmartPlannerTab";
 import { SnowflakesTab } from "./SnowflakesTab";
 import { WgAuthModal } from "./WgAuthModal";
 
-type FestiveSubTab = "snowflakes" | "pool" | "simulator" | "planner";
+type FestiveSubTab = "snowflakes" | "pool" | "planner";
 
 interface Props {
   lang: Lang;
@@ -75,6 +73,7 @@ const DEFAULT_PERSISTED_STATE: PersistedFestiveState = {
     allowSteelScrub: false,
     allowSteelToCoal: false,
     steelReserveGoal: 0,
+    includeTechTreeRebuy: false,
     includeRbReset: false,
     rbDoubleBonus: true,
     researchedUnboughtT10: 0,
@@ -116,6 +115,7 @@ export const FestiveView: React.FC<Props> = ({
 }) => {
   const zh = lang === "zh";
   const [subTab, setSubTab] = useState<FestiveSubTab>("snowflakes");
+  const [planSimMode, setPlanSimMode] = useState<PlanSimMode>("plan");
   const [snapshot, setSnapshot] = useState<FestiveSnapshotResponse | null>(null);
   const [authorizations, setAuthorizations] = useState<WgAuthorizationItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -274,6 +274,7 @@ export const FestiveView: React.FC<Props> = ({
           <div className="flex flex-wrap items-center gap-2">
             {bindings.length > 1 && snapshot && (
               <select
+                aria-label={zh ? "切换游戏账号" : "Switch WoWS account"}
                 value={`${snapshot.target.realm}:${snapshot.target.account_id}`}
                 onChange={(e) => {
                   const [r, aid] = e.target.value.split(":");
@@ -295,7 +296,7 @@ export const FestiveView: React.FC<Props> = ({
               className={`btn text-xs flex items-center gap-1.5 ${
                 snapshot?.target.mode === "authorized" && !snapshot.target.stale
                   ? "text-[var(--friendly)]"
-                  : "text-amber-500"
+                  : "text-[var(--warning)]"
               }`}
             >
               {snapshot?.target.mode === "authorized" ? (
@@ -341,8 +342,8 @@ export const FestiveView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* 4-Tab Switcher */}
-        <div className="segmented w-full grid grid-cols-4 text-xs">
+        {/* 3-Tab Switcher */}
+        <div className="segmented w-full grid grid-cols-3 text-xs">
           <button type="button" aria-pressed={subTab === "snowflakes"} onClick={() => setSubTab("snowflakes")} className={subTab === "snowflakes" ? "active" : ""}>
             <Snowflake className="w-3.5 h-3.5 inline mr-1" />
             {zh ? "圣诞扫雪" : "Snowflakes"}
@@ -356,22 +357,18 @@ export const FestiveView: React.FC<Props> = ({
               </span>
             )}
           </button>
-          <button type="button" aria-pressed={subTab === "simulator"} onClick={() => setSubTab("simulator")} className={subTab === "simulator" ? "active" : ""}>
-            <Gift className="w-3.5 h-3.5 inline mr-1" />
-            {zh ? "开箱模拟" : "Box Simulator"}
-          </button>
           <button type="button" aria-pressed={subTab === "planner"} onClick={() => setSubTab("planner")} className={subTab === "planner" ? "active" : ""}>
             <Compass className="w-3.5 h-3.5 inline mr-1" />
-            {zh ? "最优买船方案" : "Smart Planner"}
+            {zh ? "规划与模拟" : "Plan & Simulate"}
           </button>
         </div>
       </div>
 
       {/* Edge-State Banners */}
       {snapshot?.target.mode === "approximate" && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+        <div className="alert alert-warning text-xs flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+            <AlertTriangle className="w-4 h-4 text-[var(--warning)] shrink-0" />
             <span>
               {snapshot.target.hidden_profile
                 ? zh
@@ -452,7 +449,8 @@ export const FestiveView: React.FC<Props> = ({
                         santas_gift: gifts,
                       },
                     });
-                    setSubTab("simulator");
+                    setPlanSimMode("sim");
+                    setSubTab("planner");
                   }}
                 />
               )}
@@ -482,24 +480,16 @@ export const FestiveView: React.FC<Props> = ({
                   onClearWishlist={() => updateState({ wishlistIds: [] })}
                 />
               )}
-              {subTab === "simulator" && (
-                <BoxSimulatorTab
-                  lang={lang}
-                  currency={currency}
-                  onChangeCurrency={onChangeCurrency}
-                  snapshot={snapshot}
-                  state={state}
-                  onUpdateState={updateState}
-                />
-              )}
               {subTab === "planner" && (
-                <SmartPlannerTab
+                <PlanAndSimulateTab
                   lang={lang}
                   currency={currency}
                   onChangeCurrency={onChangeCurrency}
                   snapshot={snapshot}
                   state={state}
                   onUpdateState={updateState}
+                  mode={planSimMode}
+                  onChangeMode={setPlanSimMode}
                   onApplyScrubbedToWhatIf={(ids) => {
                     const merged = Array.from(new Set([...state.whatIfOwnedIds, ...ids]));
                     updateState({ whatIfOwnedIds: merged });

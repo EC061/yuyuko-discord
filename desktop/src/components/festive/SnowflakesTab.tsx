@@ -58,8 +58,8 @@ export const SnowflakesTab: React.FC<Props> = ({
         </div>
         <p className="text-xs text-[var(--text-muted)]">
           {zh
-            ? "您仍可在「圣诞船池」「开箱模拟」「最优买船方案」中模拟全船池开箱与买船规划。"
-            : "You can still use the Ship Pool, Box Simulator, and Smart Planner tabs with full catalog modeling."}
+            ? "您仍可在「圣诞船池」「规划与模拟」中模拟全船池开箱与买船规划。"
+            : "You can still use the Ship Pool and Plan & Simulate tabs with full catalog modeling."}
         </p>
       </div>
     );
@@ -123,9 +123,9 @@ export const SnowflakesTab: React.FC<Props> = ({
         </div>
         <div className="card p-4 space-y-1">
           <div className="text-[11px] font-semibold text-[var(--text-muted)]">{zh ? "圣诞礼券 (X 级)" : "Festive Tokens (T10)"}</div>
-          <div className="kpi-value tnum text-2xl font-bold text-amber-500">{festiveTokens}</div>
+          <div className="kpi-value tnum text-2xl font-bold text-[var(--warning)]">{festiveTokens}</div>
           <div className="text-[11px] text-[var(--text-muted)] tnum">
-            {zh ? `可换 ${megaFromTokens} 超大 + ${giftFromTokens} 小号` : `${megaFromTokens} Mega + ${giftFromTokens} Gift`}
+            {zh ? `可换 ${megaFromTokens} 超级礼物 + ${giftFromTokens} 普通礼物` : `${megaFromTokens} Mega + ${giftFromTokens} Gift`}
           </div>
         </div>
       </div>
@@ -194,7 +194,7 @@ export const SnowflakesTab: React.FC<Props> = ({
             </div>
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-xl border border-[var(--border-color)] p-2.5 bg-[var(--bg-subtle)]">
-                <div className="font-semibold">{zh ? "全部换小号礼物" : "All Basic Gifts"}</div>
+                <div className="font-semibold">{zh ? "全部换普通礼物" : "All Basic Gifts"}</div>
                 <div className="text-[11px] text-[var(--text-muted)] tnum">
                   {festiveTokens} × 1 · ~{sf.token_redemptions.all_gift.expected_ships_open_pool} {zh ? "船" : "ships"}
                 </div>
