@@ -52,12 +52,14 @@ function SpotlightCard({
   outcome,
   matchId,
   lang,
+  justUpgraded,
 }: {
   p: RadarPlayer;
   tags: PlayerTag[];
   outcome: string;
   matchId: string;
   lang: Lang;
+  justUpgraded?: boolean;
 }) {
   const zh = lang === "zh";
   const exact = p.post_status === "exact" && p.actual_rating !== null;
@@ -114,6 +116,17 @@ function SpotlightCard({
               <div className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--text-muted)]">
                 <Ban className="w-3.5 h-3.5" /> {zh ? "隐藏" : "Hidden"}
               </div>
+            ) : p.post_status === "diluted" ? (
+              <div
+                className="inline-flex items-center gap-1 text-[12px] font-semibold"
+                style={{ color: "var(--warning)" }}
+              >
+                {zh ? "多局稀释" : "Diluted"}
+              </div>
+            ) : p.post_status === "unresolved" || p.post_status === "unsupported_mode" ? (
+              <div className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--text-muted)]">
+                {zh ? "需回放补全" : "Needs Replay"}
+              </div>
             ) : (
               <div className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--accent-text)]">
                 <Clock className="w-3.5 h-3.5 animate-pulse" /> {zh ? "结算中" : "Syncing"}
@@ -169,7 +182,7 @@ function SpotlightCard({
 
         {/* Damage by type (replay only) */}
         {replay && segments.length > 0 && (
-          <div className="space-y-1.5">
+          <div className={`space-y-1.5 ${justUpgraded ? "replay-unlock" : ""}`}>
             <div className="flex h-2 rounded-full overflow-hidden bg-[var(--bg-subtle)]">
               {segments.map((seg) => (
                 <div
@@ -192,7 +205,7 @@ function SpotlightCard({
 
         {/* Ribbons + earnings (replay only) */}
         {replay && (ribbons.length > 0 || p.earned_credits != null) && (
-          <div className="flex flex-wrap gap-1">
+          <div className={`flex flex-wrap gap-1 ${justUpgraded ? "replay-unlock" : ""}`}>
             {ribbons.map((r) => (
               <span
                 key={r.id}
@@ -253,6 +266,8 @@ export function SquadSpotlight({
   matchId,
   lang,
   title,
+  hasReplay,
+  justUpgraded,
 }: {
   players: RadarPlayer[];
   tagMap: Map<string, PlayerTag[]>;
@@ -260,8 +275,11 @@ export function SquadSpotlight({
   matchId: string;
   lang: Lang;
   title: string;
+  hasReplay?: boolean;
+  justUpgraded?: boolean;
 }) {
   if (players.length === 0) return null;
+  const zh = lang === "zh";
   const cols =
     players.length >= 3
       ? "@[660px]:grid-cols-2 @[960px]:grid-cols-3"
@@ -270,19 +288,27 @@ export function SquadSpotlight({
         : "";
   return (
     <section className="@container space-y-2 min-w-0">
-      <div className="flex items-center gap-1.5 px-0.5 text-xs font-extrabold tracking-wide text-[var(--accent-text)] min-w-0">
-        <Sparkles className="w-3.5 h-3.5 shrink-0" />
-        <span className="truncate">{title}</span>
+      <div className="flex items-center justify-between gap-2 px-0.5 min-w-0">
+        <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-[var(--accent-text)] min-w-0">
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{title}</span>
+        </div>
+        {hasReplay === false && (
+          <span className="text-[10.5px] text-[var(--text-muted)] truncate hidden @[480px]:inline">
+            {zh ? "补全回放可解锁承伤、命中率、伤害构成与勋章" : "Attach replay to unlock taken DMG, accuracy, DMG split & ribbons"}
+          </span>
+        )}
       </div>
       <div className={`grid grid-cols-1 ${cols} gap-3 items-stretch min-w-0`}>
         {players.map((p) => (
           <SpotlightCard
-            key={`${p.team}-${p.nickname}`}
+            key={`${p.team}-${p.nickname}-${p.ship_id}`}
             p={p}
             tags={tagsFor(tagMap, p)}
             outcome={outcome}
             matchId={matchId}
             lang={lang}
+            justUpgraded={justUpgraded}
           />
         ))}
       </div>

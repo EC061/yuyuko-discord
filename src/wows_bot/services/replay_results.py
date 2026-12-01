@@ -113,6 +113,10 @@ class ReplayResultsError(ValueError):
     """Upload can't be trusted (bad shape, unknown layout, failed sanity checks)."""
 
 
+class ReplayConflictError(Exception):
+    """Replay conflicts with already-accepted authoritative battle data (maps to HTTP 409)."""
+
+
 def roster_key(realm: str, roster: list[tuple[str, int]]) -> str:
     """Stable cross-owner key for one battle: realm + sorted (lower(name), ship_id)."""
     sig = "|".join(sorted(f"{name.strip().lower()}:{int(sid)}" for name, sid in roster))
@@ -529,9 +533,14 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         if "winner_team_id" in common and winner_raw is not None
         else None
     )
+    start_dt_raw = common.get("start_dt")
+    start_dt: int | None = None
+    if isinstance(start_dt_raw, int) and not isinstance(start_dt_raw, bool) and 0 < start_dt_raw <= MAX_SQLITE_INT:
+        start_dt = start_dt_raw
 
     return {
         "arena_unique_id": arena_unique_id,
+        "start_dt": start_dt,
         "duration_sec": duration_sec,
         "winner_team_id": winner_team_id,
         "uploader_account_db_id": uploader,
@@ -539,6 +548,22 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         "private": {str(uploader): _private_earnings(raw, constants)},
         "damage_mismatches": mismatched,
     }
+
+
+def canonical_public_fingerprint(normalized: dict[str, Any]) -> str:
+    """Deterministic hash of normalized public battle results (ignores uploader identity & private earnings)."""
+    sorted_players = sorted(
+        normalized.get("players") or [],
+        key=lambda p: (int(p.get("account_db_id") or 0), str(p.get("name") or "").lower(), int(p.get("ship_id") or 0)),
+    )
+    canonical = {
+        "arena_unique_id": int(normalized.get("arena_unique_id") or 0),
+        "duration_sec": int(normalized.get("duration_sec") or 0),
+        "winner_team_id": normalized.get("winner_team_id"),
+        "players": sorted_players,
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:32]
 
 
 def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[str, Any]:
@@ -567,14 +592,35 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
 
 
 def merge_results(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
-    """Squadmates upload the same battle: keep the public rows, union everyone's private earnings."""
+    """Squadmates upload the same battle: keep the public rows, union everyone's private earnings.
+
+    Raises ReplayConflictError if a second upload for the same (roster_key, arena_unique_id)
+    carries conflicting public battle statistics.
+    """
     inc_id = int(incoming["uploader_account_db_id"])
     if existing is None:
         out = dict(incoming)
         out["uploader_account_db_ids"] = [inc_id]
         return out
+    if canonical_public_fingerprint(existing) != canonical_public_fingerprint(incoming):
+        raise ReplayConflictError("replay_public_results_conflict")
     merged = dict(existing)
-    merged["private"] = {**(existing.get("private") or {}), **(incoming.get("private") or {})}
+    merged_private: dict[str, dict[str, Any]] = {
+        k: dict(v) for k, v in (existing.get("private") or {}).items() if isinstance(v, dict)
+    }
+    for k, inc_earn in (incoming.get("private") or {}).items():
+        if not isinstance(inc_earn, dict):
+            continue
+        cur_earn = merged_private.get(k)
+        if cur_earn is None:
+            merged_private[k] = dict(inc_earn)
+        else:
+            # Never erase an already-known credits/xp value with None from a sparse upload.
+            merged_private[k] = {
+                "credits": inc_earn.get("credits") if inc_earn.get("credits") is not None else cur_earn.get("credits"),
+                "xp": inc_earn.get("xp") if inc_earn.get("xp") is not None else cur_earn.get("xp"),
+            }
+    merged["private"] = merged_private
     prev_ids = existing.get("uploader_account_db_ids")
     if isinstance(prev_ids, list) and prev_ids:
         ids = {int(x) for x in prev_ids}

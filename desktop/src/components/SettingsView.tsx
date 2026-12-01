@@ -42,6 +42,8 @@ interface Props {
   onSelectWowsPath: (dir: string) => Promise<void>;
   onRefreshAccount: () => Promise<void>;
   onLogout: () => Promise<void>;
+  autoScanReplay?: boolean;
+  onChangeAutoScanReplay?: (enabled: boolean) => void;
 }
 
 export const SettingsView: React.FC<Props> = ({
@@ -59,6 +61,8 @@ export const SettingsView: React.FC<Props> = ({
   onSelectWowsPath,
   onRefreshAccount,
   onLogout,
+  autoScanReplay = true,
+  onChangeAutoScanReplay,
 }) => {
   const zh = lang === "zh";
   const [bindRealm, setBindRealm] = useState<Realm>("na");
@@ -415,6 +419,39 @@ export const SettingsView: React.FC<Props> = ({
               {zh ? "选择目录" : "Browse"}
             </button>
           </div>
+
+          {onChangeAutoScanReplay && (
+            <div className="flex items-center justify-between gap-4 pt-3 border-t border-[var(--border-color)]">
+              <div className="min-w-0">
+                <div className="font-semibold">
+                  {zh ? "战后自动扫描补全回放" : "Auto-Scan Replay After Battle"}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                  {zh
+                    ? "当战后总结未包含录像数据时，自动在游戏 replays 目录（含或不含版本子目录）检索匹配的 .wowsreplay 并补全隐藏玩家、勋章与伤害构成。"
+                    : "Automatically scan your WoWS replays folder (flat or versioned subfolders) when a post-game summary is missing replay data."}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoScanReplay}
+                aria-label={zh ? "战后自动扫描补全回放" : "Auto-Scan Replay After Battle"}
+                onClick={() => onChangeAutoScanReplay(!autoScanReplay)}
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                  autoScanReplay
+                    ? "bg-[var(--accent)] border-transparent"
+                    : "bg-[var(--bg-subtle)] border-[var(--border-color)]"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                    autoScanReplay ? "translate-x-4" : "translate-x-0.5"
+                  }`}
+                />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center gap-2 pt-3 border-t border-[var(--border-color)]">
             <span className="font-semibold shrink-0">{zh ? "后端地址" : "Server URL"}</span>
