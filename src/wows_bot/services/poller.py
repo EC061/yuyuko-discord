@@ -60,6 +60,9 @@ class PollerService:
             if ships:
                 preserve_zh = not getattr(self.wg, "last_encyclopedia_had_vortex", True)
                 await asyncio.to_thread(self.repo.upsert_ships, ships, preserve_existing_zh=preserve_zh)
+                ship_tags = getattr(self.wg, "last_encyclopedia_ship_tags", None)
+                if ship_tags:
+                    await asyncio.to_thread(self.repo.upsert_encyclopedia_ship_tags, ship_tags)
         except Exception as exc:
             logger.warning("Failed to sync WG encyclopedia: {}", exc)
 

@@ -77,6 +77,11 @@
     "max_frags": "Max Frags",
     "overall_title": "Player Inspection Dossier",
     "brand_name": "水表警察",
+    "festive_snowflake_title": "Holiday Snowflakes Dossier",
+    "festive_santa_title": "Santa's Gift Ship Pool",
+    "festive_auth_verified": "✅ WG Port Verified",
+    "festive_auth_stale": "⚠️ Cached Port Snapshot (Re-auth Needed)",
+    "festive_auth_estimate": "⚠️ Public Stats Estimate",
     "brand_tagline": "WOWS STATS POLICE",
     "pr_next_gap": "+{gap} PR to next tier",
     "pr_max_tier": "Top Super Unicum Tier",
@@ -139,6 +144,16 @@
     "roll_result": "🎲 水表警察 rolled: **T{tier} {ship_name}** ({ship_type} · {nation})",
     "roll_empty": "No ships matched those filters.",
     "error_generic": "Request failed (ref `{error_id}`). Please try again shortly.",
-    "help_text": "🛡️ **水表警察 · WoWS Stats Police Commands (NA / EU / ASIA)**\n• `{prefix} bind <na|eu|asia> <nickname>` — Bind account & enable tracking\n• `{prefix} me` / `{prefix} <realm> <nickname>` — Player inspection dossier\n• `{prefix} last` / `{prefix} me last` — Latest match / division report\n• `{prefix} recent [days]` / `{prefix} me recent [days]` — Recent inspection (default 7d)\n• `{prefix} ship <ship_name>` / `{prefix} me ship <ship_name>` — Single-ship dossier\n• `{prefix} track on|off` — Toggle auto battle posting in this channel\n• `{prefix} ship.rank <realm> <ship>` — Ship leaderboard\n• `{prefix} clan <realm> <TAG>` — Clan dossier\n• `{prefix} roll [tier] [type]` — Random ship picker\n• `{prefix} lang <zh|en>` — Switch language (default Chinese)"
+    "wgauth_disabled": "Wargaming OpenID port authorization is not enabled on this server.",
+    "wgauth_dm_sent": "🔒 Sent your private read-only Wargaming port authorization link via DM (valid 10m; after signing in, confirm the code shown on screen in Discord).",
+    "wgauth_dm_failed": "⚠️ Could not DM you! Enable \"Allow direct messages from server members\" in Discord privacy settings, then run `{prefix} wgauth` again.",
+    "wgauth_dm_body": "🔒 **WoWS Read-Only Port Authorization ({realm})**\nOpen the official link below to sign in:\n<{url}>\n\n• After signing in, send `{prefix} wgauth confirm <CODE>` here with the one-time code displayed on the web page.\n• Read-only port & balance access; auto-renewed every 6h server-side. Revoke anytime via `{prefix} wgauth revoke`.",
+    "wgauth_confirmed": "✅ Confirmed Wargaming port authorization for **{realm}** `{nickname}` (auto-renewed every 6h). You can now run `{prefix} snow` or `{prefix} santa`!",
+    "wgauth_confirm_failed": "⚠️ Confirmation code invalid or expired (`{code}`). Please run `{prefix} wgauth` again.",
+    "wgauth_usage": "Usage: `{prefix} wgauth [na|eu|asia | confirm <CODE> | status | revoke [realm|all]]`",
+    "wgauth_revoke_ambiguous": "You have multiple authorized port accounts; specify a realm or `all`: `{prefix} wgauth revoke <na|eu|asia|all>`",
+    "wgauth_revoked": "✅ Revoked Wargaming port authorization for **{realm}** `{nickname}` and deleted its encrypted snapshot.",
+    "wgauth_none": "You have no authorized Wargaming port accounts yet. Run `{prefix} wgauth [na|eu|asia]` to authorize.",
+    "help_text": "🛡️ **水表警察 · WoWS Stats Police Commands (NA / EU / ASIA)**\n• `{prefix} bind <na|eu|asia> <nickname>` — Bind account & enable tracking\n• `{prefix} me` / `{prefix} <realm> <nickname>` — Player inspection dossier\n• `{prefix} last` / `{prefix} me last` — Latest match / division report\n• `{prefix} recent [days]` / `{prefix} me recent [days]` — Recent inspection (default 7d)\n• `{prefix} ship <ship_name>` / `{prefix} me ship <ship_name>` — Single-ship dossier\n• `{prefix} snow` / `{prefix} santa` — Holiday Snowflakes & Santa Ship Pool cards\n• `{prefix} wgauth [na|eu|asia|status|revoke]` — Authorize, inspect, or revoke WG port access\n• `{prefix} track on|off` — Toggle auto battle posting in this channel\n• `{prefix} ship.rank <realm> <ship>` — Ship leaderboard\n• `{prefix} clan <realm> <TAG>` — Clan dossier\n• `{prefix} roll [tier] [type]` — Random ship picker\n• `{prefix} lang <zh|en>` — Switch language (default Chinese)"
   }
 }

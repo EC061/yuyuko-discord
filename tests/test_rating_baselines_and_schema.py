@@ -52,7 +52,7 @@ def test_v6_migration_preserves_and_backfills_legacy_pr(tmp_path: Path) -> None:
     manager = DatabaseManager(path).open()
     try:
         repo = Repository(manager)
-        assert manager.db.query("PRAGMA user_version")[0]["user_version"] == 7
+        assert manager.db.query("PRAGMA user_version")[0]["user_version"] >= 7
         assert repo.get_pr_baseline_meta() == {
             "snapshot_id": 1, "source": "wows_numbers", "realm_scope": "global", "mode": "pvp",
             "fetched_at": 200, "content_hash": "legacy_migrated", "is_fallback": False, "ship_count": 2,

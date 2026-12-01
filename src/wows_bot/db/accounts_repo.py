@@ -552,6 +552,52 @@ class AccountsRepository:
                 )
             tx.execute("DELETE FROM user_preferences WHERE discord_user_id = ?", [synthetic_owner])
 
+            # Reconcile canonical owner_key on festive preferences & WG authorizations (v7)
+            discord_fpref = tx.query(
+                "SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?",
+                [did],
+            )
+            app_fpref = tx.query(
+                "SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?",
+                [synthetic_owner],
+            )
+            if not discord_fpref and app_fpref:
+                tx.execute(
+                    """
+                    INSERT INTO user_festive_preferences (owner_key, preferred_currency, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(owner_key) DO NOTHING
+                    """,
+                    [did, str(app_fpref[0]["preferred_currency"]), now],
+                )
+            tx.execute("DELETE FROM user_festive_preferences WHERE owner_key = ?", [synthetic_owner])
+            if merged_from_id:
+                tx.execute(
+                    "DELETE FROM user_festive_preferences WHERE owner_key = ?",
+                    [f"app:{merged_from_id}"],
+                )
+
+            rekey_sources = [synthetic_owner]
+            if merged_from_id:
+                rekey_sources.append(f"app:{merged_from_id}")
+            for src_key in rekey_sources:
+                rekeyed = tx.query(
+                    "SELECT id FROM wg_authorizations WHERE owner_key = ?",
+                    [src_key],
+                )
+                if rekeyed:
+                    tx.execute(
+                        "UPDATE wg_authorizations SET owner_key = ?, updated_at = ? WHERE owner_key = ?",
+                        [did, now, src_key],
+                    )
+                    self._write_audit_tx(
+                        tx,
+                        app_account_id,
+                        "wg_auth_rekeyed",
+                        {"from_owner_key": src_key, "to_owner_key": did, "count": len(rekeyed)},
+                        now,
+                    )
+
             # Migrate app:<id> WoWS bindings -> discord_user_id with strictly ONE is_default=1
             discord_existing_default = tx.query(
                 "SELECT id FROM user_bindings WHERE discord_user_id = ? AND is_default = 1 ORDER BY updated_at DESC LIMIT 1",
@@ -659,6 +705,20 @@ class AccountsRepository:
                     """,
                     [synthetic_owner, pref[0]["lang"], now],
                 )
+            fpref = tx.query(
+                "SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?",
+                [old_did],
+            )
+            if fpref:
+                tx.execute(
+                    """
+                    INSERT OR REPLACE INTO user_festive_preferences (owner_key, preferred_currency, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    [synthetic_owner, fpref[0]["preferred_currency"], now],
+                )
+            # Note: wg_authorizations remain on old_did (same contract as user_bindings);
+            # desktop loses access immediately and shows "re-authorize". Never duplicate token rows.
 
             tx.execute(
                 """
@@ -821,9 +881,18 @@ class AccountsRepository:
             tx.execute("DELETE FROM email_action_tokens WHERE account_id = ?", [app_account_id])
             tx.execute("DELETE FROM app_follows WHERE app_account_id = ?", [app_account_id])
             tx.execute("DELETE FROM live_matches WHERE owner_account_id = ?", [app_account_id])
-            # Delete ONLY synthetic desktop-only bindings/prefs; strictly preserve real Discord user rows!
+            # Delete ONLY synthetic desktop-only bindings/prefs/WG auths; strictly preserve real Discord user rows!
             tx.execute("DELETE FROM user_bindings WHERE discord_user_id = ?", [synthetic_owner])
             tx.execute("DELETE FROM user_preferences WHERE discord_user_id = ?", [synthetic_owner])
+            tx.execute("DELETE FROM user_festive_preferences WHERE owner_key = ?", [synthetic_owner])
+            tx.execute(
+                """
+                DELETE FROM wg_private_snapshots
+                WHERE authorization_id IN (SELECT id FROM wg_authorizations WHERE owner_key = ?)
+                """,
+                [synthetic_owner],
+            )
+            tx.execute("DELETE FROM wg_authorizations WHERE owner_key = ?", [synthetic_owner])
             tx.execute("DELETE FROM app_accounts WHERE id = ?", [app_account_id])
             self._write_audit_tx(tx, app_account_id, "admin_delete_account", snapshot, now)
             return snapshot

@@ -50,6 +50,11 @@ async fn auth_discord_oauth(purpose: String, vault: State<'_, AuthVault>) -> Res
 }
 
 #[tauri::command]
+async fn auth_wg_openid(realm: String, vault: State<'_, AuthVault>) -> Result<Value, String> {
+    vault.run_wg_openid(&realm).await
+}
+
+#[tauri::command]
 async fn api_request(
     method: String,
     path: String,
@@ -212,6 +217,7 @@ pub fn run() {
             auth_restore_session,
             auth_logout,
             auth_discord_oauth,
+            auth_wg_openid,
             api_request,
             detect_wows_path,
             validate_wows_path,

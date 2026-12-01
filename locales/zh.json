@@ -77,6 +77,11 @@
     "max_frags": "最高击杀",
     "overall_title": "玩家总览核查档案",
     "brand_name": "水表警察",
+    "festive_snowflake_title": "圣诞扫雪核查档案",
+    "festive_santa_title": "圣诞礼物船池核查",
+    "festive_auth_verified": "✅ WG 港口精确授权",
+    "festive_auth_stale": "⚠️ 港口缓存快照（需重新授权）",
+    "festive_auth_estimate": "⚠️ 公开战绩估算",
     "brand_tagline": "WOWS STATS POLICE",
     "pr_next_gap": "距下一段位还差 +{gap} PR",
     "pr_max_tier": "已达最高神佬段位",
@@ -139,6 +144,16 @@
     "roll_result": "🎲 水表警察随机点名：**T{tier} {ship_name}**（{ship_type} · {nation}）",
     "roll_empty": "没有符合条件的战舰。",
     "error_generic": "查询暂时失败（错误编号 `{error_id}`），请稍后重试。",
-    "help_text": "🛡️ **水表警察 · 战舰世界执勤指令（支持 NA / EU / ASIA）**\n• `{prefix} bind <na|eu|asia> <昵称>` — 绑定账号并开启自动战报\n• `{prefix} me` / `{prefix} <区服> <昵称>` — 核查玩家总览水表\n• `{prefix} last` / `{prefix} me last` — 核查最近单局 / 车队战绩\n• `{prefix} recent [天数]` / `{prefix} me recent [天数]` — 核查近期战绩（默认 7 天）\n• `{prefix} ship <船名>` / `{prefix} me ship <船名>` — 核查单船水表\n• `{prefix} track on|off` — 开启/关闭本频道自动战报推送\n• `{prefix} ship.rank <区服> <船名>` — 单船排行榜\n• `{prefix} clan <区服> <TAG>` — 核查军团档案\n• `{prefix} roll [等级] [舰种]` — 随机抽船\n• `{prefix} lang <zh|en>` — 切换中/英文（默认中文）"
+    "wgauth_disabled": "服务端尚未启用 Wargaming OpenID 港口授权功能。",
+    "wgauth_dm_sent": "🔒 港口只读授权链接已发送至您的私信（10 分钟有效；登录完成后请在 Discord 发送网页显示的确认码）。",
+    "wgauth_dm_failed": "⚠️ 无法向您发送私信！请在 Discord「服务器设置 → 隐私设置」中开启「允许来自服务器成员的私信」，然后重新执行 `{prefix} wgauth`。",
+    "wgauth_dm_body": "🔒 **战舰世界港口只读授权（{realm}）**\n请点击下方官方链接完成登录：\n<{url}>\n\n• 登录完成后，网页会显示一次性确认码，请在此发送 `{prefix} wgauth confirm <确认码>` 完成绑定。\n• 仅读取港口船只与余额，无任何修改权限；服务端每 6 小时自动续期，随时可发送 `{prefix} wgauth revoke` 撤销。",
+    "wgauth_confirmed": "✅ 已完成 **{realm}** `{nickname}` 的 Wargaming 港口精确授权（服务端每 6 小时自动续期）。现在可以运行 `{prefix} snow` 或 `{prefix} santa`！",
+    "wgauth_confirm_failed": "⚠️ 确认码无效或已过期（`{code}`）。请重新运行 `{prefix} wgauth`。",
+    "wgauth_usage": "用法：`{prefix} wgauth [na|eu|asia | confirm <确认码> | status | revoke [区服|all]]`",
+    "wgauth_revoke_ambiguous": "您有多个已授权港口账号，请指定区服或 `all`：`{prefix} wgauth revoke <na|eu|asia|all>`",
+    "wgauth_revoked": "✅ 已撤销 **{realm}** `{nickname}` 的 Wargaming 港口授权并删除加密快照。",
+    "wgauth_none": "您尚未授权任何 Wargaming 港口账号。发送 `{prefix} wgauth [na|eu|asia]` 开始授权。",
+    "help_text": "🛡️ **水表警察 · 战舰世界执勤指令（支持 NA / EU / ASIA）**\n• `{prefix} bind <na|eu|asia> <昵称>` — 绑定账号并开启自动战报\n• `{prefix} me` / `{prefix} <区服> <昵称>` — 核查玩家总览水表\n• `{prefix} last` / `{prefix} me last` — 核查最近单局 / 车队战绩\n• `{prefix} recent [天数]` / `{prefix} me recent [天数]` — 核查近期战绩（默认 7 天）\n• `{prefix} ship <船名>` / `{prefix} me ship <船名>` — 核查单船水表\n• `{prefix} snow` / `{prefix} santa` — 圣诞扫雪汇总与圣诞船池掉率核查\n• `{prefix} wgauth [na|eu|asia|status|revoke]` — 授权/查看/撤销 WG 精确港口只读访问\n• `{prefix} track on|off` — 开启/关闭本频道自动战报推送\n• `{prefix} ship.rank <区服> <船名>` — 单船排行榜\n• `{prefix} clan <区服> <TAG>` — 核查军团档案\n• `{prefix} roll [等级] [舰种]` — 随机抽船\n• `{prefix} lang <zh|en>` — 切换中/英文（默认中文）"
   }
 }

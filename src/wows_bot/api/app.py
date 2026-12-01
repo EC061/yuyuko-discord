@@ -27,9 +27,11 @@ from wows_bot.db.accounts_repo import AccountAuthError, AccountsRepository, AppA
 from wows_bot.db.repository import Repository
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
+from wows_bot.services.festive.service import FestiveService
 from wows_bot.services.queries import QueryService
 from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
+from wows_bot.services.wg_auth import WgAuthService
 from wows_bot.version import get_backend_version
 
 
@@ -44,6 +46,8 @@ class ApiContainer:
     events: EventBus
     renderer: CardRenderer | None = None
     health_provider: Any = None
+    wg_auth: WgAuthService | None = None
+    festive: FestiveService | None = None
 
 
 def get_container(request: Request) -> ApiContainer:
@@ -206,12 +210,16 @@ def create_api_app(container: ApiContainer) -> FastAPI:
     )
 
     from wows_bot.api.routes_auth import router as auth_router
+    from wows_bot.api.routes_festive import router as festive_router
     from wows_bot.api.routes_parity import router as parity_router
     from wows_bot.api.routes_radar import router as radar_router
+    from wows_bot.api.routes_wg_auth import router as wg_auth_router
 
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(parity_router, prefix="/api/v1")
     app.include_router(radar_router, prefix="/api/v1")
+    app.include_router(wg_auth_router, prefix="/api/v1")
+    app.include_router(festive_router, prefix="/api/v1")
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:

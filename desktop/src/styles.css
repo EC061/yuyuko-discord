@@ -435,7 +435,8 @@ html[data-chrome="frameless"] .chrome-safe-t {
   .segmented > button:hover {
     color: var(--text-primary);
   }
-  .segmented > button[aria-pressed="true"] {
+  .segmented > button[aria-pressed="true"],
+  .segmented > button.active {
     background: var(--bg-surface);
     color: var(--accent-text);
     box-shadow: var(--shadow-card);

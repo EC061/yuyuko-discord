@@ -78,6 +78,13 @@ export async function startDiscordOAuth(purpose: "login" | "link"): Promise<{ ac
   throw new Error("Discord loopback OAuth requires the Windows desktop app runtime.");
 }
 
+export async function startWgOpenId(realm: "na" | "eu" | "asia"): Promise<any> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<any>("auth_wg_openid", { realm });
+  }
+  throw new Error("Wargaming loopback OpenID requires the Windows desktop app runtime.");
+}
+
 export async function apiRequest<T = any>(
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,

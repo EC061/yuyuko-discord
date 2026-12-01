@@ -1,0 +1,3491 @@
+{
+  "schema_version": 2,
+  "season_id": "15.11",
+  "patch": "15.11",
+  "title_zh": "15.11 圣诞扫雪与礼物船池",
+  "title_en": "Update 15.11 Snowflakes & Santa's Gifts",
+  "starts_at": "2026-12-01T00:00:00Z",
+  "ends_at": "2027-01-15T00:00:00Z",
+  "rollover_rule": "proportional",
+  "sources": {
+    "vortex_santas_gift": 4016231344,
+    "vortex_santas_mega_gift": 4015182768,
+    "vortex_santas_ultra_gift": 4014134192,
+    "vortex_golden_gift": 4275229616,
+    "vortex_veteran_recruiting": 4100117424
+  },
+  "currencies": {
+    "USD": {
+      "symbol": "$",
+      "minor_unit_exponent": 2,
+      "reference_doubloon_pack": {
+        "doubloons": 25000,
+        "price_minor": 9999
+      }
+    },
+    "EUR": {
+      "symbol": "€",
+      "minor_unit_exponent": 2,
+      "reference_doubloon_pack": {
+        "doubloons": 25000,
+        "price_minor": 8999
+      }
+    },
+    "CNY": {
+      "symbol": "¥",
+      "minor_unit_exponent": 2,
+      "reference_doubloon_pack": {
+        "doubloons": 25000,
+        "price_minor": 69800
+      }
+    },
+    "JPY": {
+      "symbol": "¥",
+      "minor_unit_exponent": 0,
+      "reference_doubloon_pack": {
+        "doubloons": 25000,
+        "price_minor": 14800
+      }
+    }
+  },
+  "birthday_coupon": {
+    "max_bonus_doubloons": 75000,
+    "bonus_multiplier": 1.0,
+    "validity_days": 14,
+    "doubloon_topup_enabled": true
+  },
+  "coupons": {
+    "resource_ship_discount_pct": 25,
+    "doubloon_ship_discount_pct": 25,
+    "steel_to_coal_ratio": 10
+  },
+  "tech_tree_estimates": {
+    "tier_credit_costs": {
+      "5": 1700000,
+      "6": 3300000,
+      "7": 6200000,
+      "8": 9500000,
+      "9": 14500000,
+      "10": 19500000
+    },
+    "rb_reset_presets": {
+      "harugumo_line": {
+        "name_en": "IJN Harugumo Line (Lowest FXP)",
+        "name_zh": "日驱春云线（研发局最低全局）",
+        "fxp_cost": 676390,
+        "credit_cost_repurchase": 45000000,
+        "base_rp": 10200,
+        "double_bonus_rp": 20400,
+        "affected_tiers": [
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ]
+      }
+    }
+  },
+  "snowflakes": {
+    "tier_rewards": {
+      "5": {
+        "resource": "coal",
+        "amount": 700
+      },
+      "6": {
+        "resource": "coal",
+        "amount": 750
+      },
+      "7": {
+        "resource": "coal",
+        "amount": 800
+      },
+      "8": {
+        "resource": "steel",
+        "amount": 70
+      },
+      "9": {
+        "resource": "steel",
+        "amount": 80
+      },
+      "10": {
+        "resource": "festive_tokens",
+        "amount": 1
+      },
+      "11": {
+        "resource": "steel",
+        "amount": 200
+      }
+    },
+    "clan_bonuses": {
+      "coal_pct_options": [
+        0,
+        5,
+        7,
+        10
+      ],
+      "steel_pct_options": [
+        0,
+        5,
+        7,
+        10
+      ],
+      "rp_pct_options": [
+        0,
+        1,
+        3,
+        5
+      ]
+    },
+    "fast_clear": {
+      "base_xp_per_trigger": 1000,
+      "port_size_brackets": [
+        {
+          "min_ships": 0,
+          "extra_clears": 1
+        },
+        {
+          "min_ships": 25,
+          "extra_clears": 2
+        },
+        {
+          "min_ships": 50,
+          "extra_clears": 3
+        },
+        {
+          "min_ships": 100,
+          "extra_clears": 4
+        },
+        {
+          "min_ships": 200,
+          "extra_clears": 5
+        },
+        {
+          "min_ships": 400,
+          "extra_clears": 6
+        },
+        {
+          "min_ships": 600,
+          "extra_clears": 7
+        }
+      ]
+    },
+    "token_exchanges": [
+      {
+        "id": "santas_mega_gift",
+        "cost_tokens": 5,
+        "reward_type": "container",
+        "container_id": "santas_mega_gift",
+        "amount": 1,
+        "limit": null
+      },
+      {
+        "id": "santas_gift",
+        "cost_tokens": 1,
+        "reward_type": "container",
+        "container_id": "santas_gift",
+        "amount": 1,
+        "limit": null
+      },
+      {
+        "id": "credits_375k",
+        "cost_tokens": 1,
+        "reward_type": "credits",
+        "container_id": null,
+        "amount": 375000,
+        "limit": null
+      }
+    ]
+  },
+  "containers": {
+    "santas_gift": {
+      "vortex_id": 4016231344,
+      "name_zh": "圣诞老人的礼物补给箱",
+      "name_en": "Santa's Gift",
+      "guaranteed_ship_at": 100,
+      "duplicate_compensation": {
+        "resource": "steel",
+        "amount": 250
+      },
+      "doubloon_bundles": [
+        {
+          "id": "gift_1",
+          "count": 1,
+          "doubloons": 250,
+          "discount_pct": 0
+        },
+        {
+          "id": "gift_5",
+          "count": 5,
+          "doubloons": 1125,
+          "discount_pct": 10
+        },
+        {
+          "id": "gift_20",
+          "count": 20,
+          "doubloons": 4500,
+          "discount_pct": 10
+        }
+      ],
+      "cash_bundles": [
+        {
+          "id": "gift_cash_1",
+          "count": 1,
+          "doubloon_equivalent": 250,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 100,
+            "EUR": 90,
+            "CNY": 700,
+            "JPY": 150
+          }
+        },
+        {
+          "id": "gift_cash_20",
+          "count": 20,
+          "doubloon_equivalent": 4500,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 1800,
+            "EUR": 1620,
+            "CNY": 12600,
+            "JPY": 2700
+          }
+        }
+      ],
+      "slots": [
+        {
+          "slot_index": 0,
+          "is_primary": true,
+          "outcomes": [
+            {
+              "type": "ship_pool",
+              "pool": "common",
+              "weight_bp": 200
+            },
+            {
+              "type": "ship_pool",
+              "pool": "uncommon",
+              "weight_bp": 40
+            },
+            {
+              "type": "ship_pool",
+              "pool": "rare",
+              "weight_bp": 10
+            },
+            {
+              "type": "container",
+              "container_id": "golden_gift",
+              "amount": 1,
+              "weight_bp": 100
+            },
+            {
+              "type": "resource",
+              "resource": "doubloons",
+              "amount": 500,
+              "weight_bp": 500
+            },
+            {
+              "type": "resource",
+              "resource": "coal",
+              "amount": 2500,
+              "weight_bp": 700
+            },
+            {
+              "type": "resource",
+              "resource": "credits",
+              "amount": 400000,
+              "weight_bp": 1000
+            },
+            {
+              "type": "resource",
+              "resource": "premium_days",
+              "amount": 30,
+              "weight_bp": 100
+            },
+            {
+              "type": "resource",
+              "resource": "other",
+              "amount": 1,
+              "weight_bp": 7350
+            }
+          ]
+        }
+      ]
+    },
+    "santas_mega_gift": {
+      "vortex_id": 4015182768,
+      "name_zh": "圣诞老人的超级礼物补给箱",
+      "name_en": "Santa's Mega Gift",
+      "guaranteed_ship_at": 15,
+      "duplicate_compensation": {
+        "resource": "steel",
+        "amount": 1250
+      },
+      "doubloon_bundles": [
+        {
+          "id": "mega_1",
+          "count": 1,
+          "doubloons": 1250,
+          "discount_pct": 0
+        },
+        {
+          "id": "mega_5",
+          "count": 5,
+          "doubloons": 5625,
+          "discount_pct": 10
+        },
+        {
+          "id": "mega_20",
+          "count": 20,
+          "doubloons": 18750,
+          "discount_pct": 25
+        }
+      ],
+      "cash_bundles": [
+        {
+          "id": "mega_cash_1",
+          "count": 1,
+          "doubloon_equivalent": 1250,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 500,
+            "EUR": 450,
+            "CNY": 3500,
+            "JPY": 750
+          }
+        },
+        {
+          "id": "mega_cash_5",
+          "count": 5,
+          "doubloon_equivalent": 5625,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 2250,
+            "EUR": 2025,
+            "CNY": 15750,
+            "JPY": 3350
+          }
+        },
+        {
+          "id": "mega_cash_20",
+          "count": 20,
+          "doubloon_equivalent": 18750,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 7500,
+            "EUR": 6750,
+            "CNY": 52500,
+            "JPY": 11200
+          }
+        }
+      ],
+      "slots": [
+        {
+          "slot_index": 0,
+          "is_primary": true,
+          "outcomes": [
+            {
+              "type": "ship_pool",
+              "pool": "common",
+              "weight_bp": 1200
+            },
+            {
+              "type": "ship_pool",
+              "pool": "uncommon",
+              "weight_bp": 300
+            },
+            {
+              "type": "ship_pool",
+              "pool": "rare",
+              "weight_bp": 100
+            },
+            {
+              "type": "container",
+              "container_id": "golden_gift",
+              "amount": 1,
+              "weight_bp": 1000
+            },
+            {
+              "type": "resource",
+              "resource": "doubloons",
+              "amount": 2500,
+              "weight_bp": 500
+            },
+            {
+              "type": "resource",
+              "resource": "coal",
+              "amount": 12500,
+              "weight_bp": 800
+            },
+            {
+              "type": "resource",
+              "resource": "credits",
+              "amount": 2250000,
+              "weight_bp": 1000
+            },
+            {
+              "type": "resource",
+              "resource": "premium_days",
+              "amount": 180,
+              "weight_bp": 100
+            },
+            {
+              "type": "resource",
+              "resource": "other",
+              "amount": 1,
+              "weight_bp": 5000
+            }
+          ]
+        }
+      ]
+    },
+    "santas_ultra_gift": {
+      "vortex_id": 4014134192,
+      "name_zh": "圣诞老人的终极礼物补给箱",
+      "name_en": "Santa's Ultra Gift",
+      "guaranteed_ship_at": 7,
+      "duplicate_compensation": {
+        "resource": "steel",
+        "amount": 1250
+      },
+      "doubloon_bundles": [],
+      "cash_bundles": [
+        {
+          "id": "ultra_cash_1",
+          "count": 1,
+          "doubloon_equivalent": 2500,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 1000,
+            "EUR": 900,
+            "CNY": 7000,
+            "JPY": 1500
+          }
+        },
+        {
+          "id": "ultra_cash_5",
+          "count": 5,
+          "doubloon_equivalent": 11250,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 4500,
+            "EUR": 4050,
+            "CNY": 31500,
+            "JPY": 6700
+          }
+        },
+        {
+          "id": "ultra_cash_20",
+          "count": 20,
+          "doubloon_equivalent": 37500,
+          "birthday_eligible_currencies": [],
+          "prices_minor": {
+            "USD": 15000,
+            "EUR": 13500,
+            "CNY": 105000,
+            "JPY": 22400
+          }
+        }
+      ],
+      "slots": [
+        {
+          "slot_index": 0,
+          "is_primary": true,
+          "outcomes": [
+            {
+              "type": "ship_pool",
+              "pool": "common",
+              "weight_bp": 2000
+            },
+            {
+              "type": "ship_pool",
+              "pool": "uncommon",
+              "weight_bp": 900
+            },
+            {
+              "type": "ship_pool",
+              "pool": "rare",
+              "weight_bp": 300
+            },
+            {
+              "type": "container",
+              "container_id": "golden_gift",
+              "amount": 1,
+              "weight_bp": 2000
+            },
+            {
+              "type": "resource",
+              "resource": "coal",
+              "amount": 6000,
+              "weight_bp": 4000
+            },
+            {
+              "type": "resource",
+              "resource": "doubloons",
+              "amount": 2500,
+              "weight_bp": 500
+            },
+            {
+              "type": "resource",
+              "resource": "premium_days",
+              "amount": 180,
+              "weight_bp": 300
+            }
+          ]
+        },
+        {
+          "slot_index": 1,
+          "is_primary": false,
+          "outcomes": [
+            {
+              "type": "resource",
+              "resource": "other",
+              "amount": 6,
+              "weight_bp": 10000
+            }
+          ]
+        },
+        {
+          "slot_index": 2,
+          "is_primary": false,
+          "outcomes": [
+            {
+              "type": "resource",
+              "resource": "doubloons",
+              "amount": 2500,
+              "weight_bp": 500
+            },
+            {
+              "type": "resource",
+              "resource": "coal",
+              "amount": 6000,
+              "weight_bp": 1400
+            },
+            {
+              "type": "resource",
+              "resource": "other",
+              "amount": 37500,
+              "weight_bp": 8100
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "nested_containers": {
+    "golden_gift": {
+      "vortex_id": 4275229616,
+      "name_zh": "金色礼物补给箱",
+      "name_en": "Golden Gift",
+      "guaranteed_ship_at": 10,
+      "duplicate_compensation": {
+        "resource": "steel",
+        "amount": 1250
+      },
+      "exhaustion_branch": {
+        "name_en": "Battle Forged",
+        "name_zh": "战火锻造补给箱",
+        "ship_name_en": "New Jersey BF",
+        "ship_id": 3539941073,
+        "pity_threshold": 3,
+        "ship_drop_bp": 5000,
+        "compensation_steel": 2500,
+        "slots": [
+          {
+            "slot_index": 0,
+            "is_primary": true,
+            "outcomes": [
+              {
+                "type": "bf_ship",
+                "weight_bp": 5000
+              },
+              {
+                "type": "resource",
+                "resource": "research_points",
+                "amount": 10000,
+                "weight_bp": 2500
+              },
+              {
+                "type": "resource",
+                "resource": "steel",
+                "amount": 5000,
+                "weight_bp": 2500
+              }
+            ]
+          }
+        ]
+      },
+      "ship_groups": {
+        "standard": {
+          "weight_bp": 9999,
+          "ship_ids": [
+            3539908400,
+            3539908592,
+            3539941072
+          ]
+        },
+        "golden": {
+          "weight_bp": 1,
+          "ship_ids": [
+            3330193200,
+            3330193392,
+            3330225872,
+            3342808816
+          ]
+        }
+      },
+      "slots": [
+        {
+          "slot_index": 0,
+          "is_primary": true,
+          "outcomes": [
+            {
+              "type": "nested_ship_group",
+              "group": "standard",
+              "weight_bp": 1000
+            },
+            {
+              "type": "resource",
+              "resource": "steel",
+              "amount": 3000,
+              "weight_bp": 1000
+            },
+            {
+              "type": "resource",
+              "resource": "research_points",
+              "amount": 3750,
+              "weight_bp": 2000
+            },
+            {
+              "type": "resource",
+              "resource": "other",
+              "amount": 7,
+              "weight_bp": 6000
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "stochastic_containers": {
+    "veteran_recruiting": {
+      "vortex_id": 4100117424,
+      "name_zh": "老兵招募站补给箱",
+      "name_en": "Veteran Recruiting Station",
+      "cost_community_tokens": 3000,
+      "ship_drop_bp": 400,
+      "ship_ids": [
+        3762173936,
+        3762206512,
+        3763287888,
+        3742316496,
+        4076745936
+      ],
+      "duplicate_compensation": {
+        "resource": "doubloons",
+        "amount": 1000
+      }
+    }
+  },
+  "santa_pools": {
+    "rare": [
+      {
+        "ship_id": 3550360912,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3550393552,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 4273911760,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3550426576,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3550394160,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3551474896,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3539941360,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3445536720,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3760142288,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3655251408,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3760076208,
+        "armory_coal": 238000,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": false,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3751753168,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3751720944,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3762239280,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3750704848,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3765384944,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3763255248,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3761125360,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 4268635856,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 4267587280,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 4277024464,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 4293801424,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3751786480,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3761190896,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3761157584,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3761190608,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3655218480,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3540924400,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3530504176,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3764303664,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3751753712,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3751753552,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3764270896,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3751687888,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3762173744,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3763221872,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3764369200,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3762206160,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3741300688,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3760109552,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3760076080,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3752802256,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      }
+    ],
+    "uncommon": [
+      {
+        "ship_id": 3540956624,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3519985360,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3540957168,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3531519792,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3719247568,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3540989360,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3762206672,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3741234992,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3656333264,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3762206032,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3540956912,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3541972944,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3541972432,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3540924112,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 4292818736,
+        "armory_coal": null,
+        "armory_doubloons": 12800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3761190352,
+        "armory_coal": null,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3762173936,
+        "armory_coal": null,
+        "armory_doubloons": 9400,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3540956368,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3730814960,
+        "armory_coal": null,
+        "armory_doubloons": 14300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3762272208,
+        "armory_coal": null,
+        "armory_doubloons": 14300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3750638896,
+        "armory_coal": 228000,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3762271696,
+        "armory_coal": null,
+        "armory_doubloons": 14300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3751196368,
+        "armory_coal": null,
+        "armory_doubloons": 10300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3762206704,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3750639408,
+        "armory_coal": 228000,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3762173232,
+        "armory_coal": null,
+        "armory_doubloons": 9400,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3741267408,
+        "armory_coal": null,
+        "armory_doubloons": 12800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3730782032,
+        "armory_coal": null,
+        "armory_doubloons": 12800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 4076745936,
+        "armory_coal": null,
+        "armory_doubloons": 9400,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3730782192,
+        "armory_coal": null,
+        "armory_doubloons": 12800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3741234640,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3741235184,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3750704880,
+        "armory_coal": 228000,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3730748880,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3761157968,
+        "armory_coal": 228000,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3761681872,
+        "armory_coal": null,
+        "armory_doubloons": 10300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3741267760,
+        "armory_coal": 144000,
+        "armory_doubloons": 12800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3761157328,
+        "armory_coal": null,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 4276008656,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3730749392,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3762271984,
+        "armory_coal": null,
+        "armory_doubloons": 14300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3751687984,
+        "armory_coal": null,
+        "armory_doubloons": 9400,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3751687376,
+        "armory_coal": null,
+        "armory_doubloons": 9400,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3740218576,
+        "armory_coal": null,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3751720912,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3750672368,
+        "armory_coal": 228000,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3750639600,
+        "armory_coal": 228000,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3761682384,
+        "armory_coal": null,
+        "armory_doubloons": 10300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3762206128,
+        "armory_coal": null,
+        "armory_doubloons": 11300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3761190192,
+        "armory_coal": null,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3761124656,
+        "armory_coal": null,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3720263632,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3750672176,
+        "armory_coal": 228000,
+        "armory_doubloons": 19300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      }
+    ],
+    "common": [
+      {
+        "ship_id": 3544102864,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3543087056,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3542071248,
+        "armory_coal": null,
+        "armory_doubloons": 14300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763254992,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3764303152,
+        "armory_coal": null,
+        "armory_doubloons": 5800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3752769264,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3762238928,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3658397424,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3544102736,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3659445712,
+        "armory_coal": null,
+        "armory_doubloons": 5800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3522115536,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3543086544,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3743364816,
+        "armory_coal": null,
+        "armory_doubloons": 7800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3752736208,
+        "armory_coal": 83000,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": false,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3752769328,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3765319664,
+        "armory_coal": 38000,
+        "armory_doubloons": 3800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3553572848,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3765384528,
+        "armory_coal": 53000,
+        "armory_doubloons": 4800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3543021520,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3720296272,
+        "armory_coal": null,
+        "armory_doubloons": 12800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3543577808,
+        "armory_coal": null,
+        "armory_doubloons": null,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": false,
+        "crate_only": true
+      },
+      {
+        "ship_id": 3752802000,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3752769232,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3764369232,
+        "armory_coal": null,
+        "armory_doubloons": 7300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3752802288,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3765352400,
+        "armory_coal": null,
+        "armory_doubloons": 4300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763255088,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763254608,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3764271088,
+        "armory_coal": null,
+        "armory_doubloons": 5300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3668883440,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763255024,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3764303696,
+        "armory_coal": null,
+        "armory_doubloons": 5800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763287760,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763222256,
+        "armory_coal": null,
+        "armory_doubloons": 6800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763288016,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3764270416,
+        "armory_coal": null,
+        "armory_doubloons": 5300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3764336336,
+        "armory_coal": null,
+        "armory_doubloons": 6800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3753818064,
+        "armory_coal": null,
+        "armory_doubloons": 6300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763287888,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763287408,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763221968,
+        "armory_coal": null,
+        "armory_doubloons": 6800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3753817456,
+        "armory_coal": null,
+        "armory_doubloons": 6300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763287856,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3763255120,
+        "armory_coal": null,
+        "armory_doubloons": 8300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3731830736,
+        "armory_coal": null,
+        "armory_doubloons": 9800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3765351888,
+        "armory_coal": 53000,
+        "armory_doubloons": 4300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3764271056,
+        "armory_coal": 48000,
+        "armory_doubloons": 5300,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": true,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      },
+      {
+        "ship_id": 3765319120,
+        "armory_coal": null,
+        "armory_doubloons": 3800,
+        "armory_steel": null,
+        "armory_free_xp": null,
+        "armory_rb": null,
+        "resource_coupon_eligible": false,
+        "doubloon_coupon_eligible": true,
+        "crate_only": false
+      }
+    ]
+  },
+  "fallback_ships": {
+    "3550360912": {
+      "name_en": "La Pampa",
+      "name_zh": "拉潘帕",
+      "tier": 10,
+      "ship_type": "Destroyer",
+      "nation": "pan_america",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PVSD710_b26d1d53aa7f91af513f6a57c683ae9ff6cbcdf104fc448db6118c4e3290ec23.png"
+    },
+    "3550393552": {
+      "name_en": "Incheon",
+      "name_zh": "仁川",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSC710_af856de69c98e080afd5a969334713251cfecb45f90eaae291369532a8b0e2d6.png"
+    },
+    "4273911760": {
+      "name_en": "Monmouth",
+      "name_zh": "蒙茅斯",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC020_cdf0554a57802b7d78c96902fa72c8e2b4c39ba9e6813483d3c5858e48df809c.png"
+    },
+    "3550426576": {
+      "name_en": "Sibir",
+      "name_zh": "西伯利亚",
+      "tier": 10,
+      "ship_type": "Battleship",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSB710_245887ad83aa9f5ae80c7ba67a93c8bed91b0bd10e6e04ac3acd4e34daf7fa0b.png"
+    },
+    "3550394160": {
+      "name_en": "Hildebrand",
+      "name_zh": "希尔德布兰德",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC710_347595501ff350dc79e69f99a13e6612d8786de5b02153fb75ea9ece2f4f0c01.png"
+    },
+    "3551474896": {
+      "name_en": "Taihang",
+      "name_zh": "太行",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSB709_0e86f8ce30b673f2a98f551bc48463e0b0c25047bbb9c3c2110adae67485db9a.png"
+    },
+    "3539941360": {
+      "name_en": "Rhode Island",
+      "name_zh": "罗德岛",
+      "tier": 10,
+      "ship_type": "Battleship",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASB720_c49bf6279b6c85d86643cedfefcd77971ceda07769b04ff914e76f1f0150d9c5.png"
+    },
+    "3445536720": {
+      "name_en": "Defence",
+      "name_zh": "防卫",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC810_fd857ceef0890478d69d2b6da8d35e50694efa202caef50f623e041cc3d80743.png"
+    },
+    "3760142288": {
+      "name_en": "Thunderer",
+      "name_zh": "雷神",
+      "tier": 10,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB510_21d69bbf542aa82e43e01a5ba3a31784a4df583d20daa805a8c077e625c17309.png"
+    },
+    "3655251408": {
+      "name_en": "Smolensk",
+      "name_zh": "斯摩棱斯克",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC610_c070b9c9a3b1ca9f05515c50feea1fb0f59cb56f85d7fa50c05903b8463b6a8e.png"
+    },
+    "3760076208": {
+      "name_en": "Álvaro de Bazán",
+      "name_zh": "阿尔瓦罗·德·巴赞",
+      "tier": 10,
+      "ship_type": "Destroyer",
+      "nation": "spain",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PSSD510_945bbdf767afc174a5526e8c577eccc616a482a7397f1bc1b7f3d3062a745cf0.png"
+    },
+    "3751753168": {
+      "name_en": "Lenin",
+      "name_zh": "列宁",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSB518_03952270b37c005edd521e04e59bfd489c052a9ee68824716d01f158c71f72a9.png"
+    },
+    "3751720944": {
+      "name_en": "Anchorage",
+      "name_zh": "安克雷奇",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC518_2c04adeedc12c9b2877e5570c4292fc3bb950101c4728313b6650bcd191b9aca.png"
+    },
+    "3762239280": {
+      "name_en": "Odin",
+      "name_zh": "奥丁",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSB508_83d1664ae9eef542099dbef64f77537be011b0da14d76189b3c4dbd01e14dec7.png"
+    },
+    "3750704848": {
+      "name_en": "Hizen",
+      "name_zh": "肥前",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB519_e831ca6d7cb77724e8406c2f59ec390f8ef694927d65be123078f94857440f23.png"
+    },
+    "3765384944": {
+      "name_en": "Giulio Cesare",
+      "name_zh": "尤里乌斯-恺撒",
+      "tier": 5,
+      "ship_type": "Battleship",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISB505_e886c50dba9c6453eab1d69b9bafb409082034ee3a12bf2e519538436679bae1.png"
+    },
+    "3763255248": {
+      "name_en": "Belfast",
+      "name_zh": "贝尔法斯特",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC507_2cfe2ef56e1d7f9aafd65abb3b42e2b5ba1f0527b0b0f7d62110fdb65c9484b4.png"
+    },
+    "3761125360": {
+      "name_en": "Benham",
+      "name_zh": "贝纳姆",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASD509_416a92f6023fe6d209316177e1c5b28d27b28c069d66becf28ea59942081a255.png"
+    },
+    "4268635856": {
+      "name_en": "Kamikaze",
+      "name_zh": "神风",
+      "tier": 5,
+      "ship_type": "Destroyer",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSD025_b7e23e0c827173f76fd9b11ce98c60647d90c37fccffdc6e6827ab8654452b50.png"
+    },
+    "4267587280": {
+      "name_en": "Kamikaze R",
+      "name_zh": "神风R",
+      "tier": 5,
+      "ship_type": "Destroyer",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSD026_ae4c4e5124b791147bd405a984b325e4dc0cd1272c64464df203ae644dcf84f4.png"
+    },
+    "4277024464": {
+      "name_en": "Fūjin",
+      "name_zh": "风神",
+      "tier": 5,
+      "ship_type": "Destroyer",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSD017_e674ae3673bb6ca14a72b76a2e5cc071ea1ec38e81fc44ee782813139b97061f.png"
+    },
+    "4293801424": {
+      "name_en": "Gremyashchy",
+      "name_zh": "轰鸣",
+      "tier": 5,
+      "ship_type": "Destroyer",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSD001_bab33b89c6978cdc1011b430fc1fe71af19ec3f1b9e56a406cbb606853160608.png"
+    },
+    "3751786480": {
+      "name_en": "Enterprise",
+      "name_zh": "企业",
+      "tier": 8,
+      "ship_type": "AirCarrier",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASA518_1d6166593fe612e7436a4cd708d938a973cee0a65c37c5c7479fd817644b8626.png"
+    },
+    "3761190896": {
+      "name_en": "Missouri",
+      "name_zh": "密苏里",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASB509_9b435c1100a6f5b7c3c188bffb12ee3243cd9394b7df9bf9dced5c8a003d0dd0.png"
+    },
+    "3761157584": {
+      "name_en": "Kronshtadt",
+      "name_zh": "喀琅施塔得",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC509_fb3152ccffe21b181bf0cc0ab39207e05c1e28d24f95653ec92bc03b5319d99a.png"
+    },
+    "3761190608": {
+      "name_en": "Musashi",
+      "name_zh": "武藏",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB509_51ef2df4e97193eec7ae82a5a4068f4a3618e7494343100c29966675264fc93e.png"
+    },
+    "3655218480": {
+      "name_en": "Småland",
+      "name_zh": "斯莫兰",
+      "tier": 10,
+      "ship_type": "Destroyer",
+      "nation": "europe",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PWSD610_4bb7261b1c22c1fd2e99ae07df98a25f6d5c5aa6e7f882b4e29e5bc4f90405a3.png"
+    },
+    "3540924400": {
+      "name_en": "Johnston",
+      "name_zh": "约翰斯顿",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASD719_9d87cdcf211c805b7840028b4a6c623957ece38902ab504602d6f98c75c27c60.png"
+    },
+    "3530504176": {
+      "name_en": "Georgia",
+      "name_zh": "佐治亚",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASB729_7e0a36575fdaaf6c64b52c86434e3e9f11d1b722076090bb0cf83eac6d4f1dcb.png"
+    },
+    "3764303664": {
+      "name_en": "Graf Spee",
+      "name_zh": "海军上将施佩伯爵",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC506_cd19a0c7ddbdcc99aef6f5cc2b0a27bbed9881faad07bed279305f04e6fa5bdd.png"
+    },
+    "3751753712": {
+      "name_en": "Massachusetts",
+      "name_zh": "马萨诸塞",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASB518_2f9d62bd58e089b4190828ea78dd173b0c85959dac242ce1ea0c192c5fc9b8fe.png"
+    },
+    "3751753552": {
+      "name_en": "Jean Bart",
+      "name_zh": "让·巴尔",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSB518_e98a1b58fe899c6c0f69cc9973ed0e55c42e68de1eee1fc58ef2513f9fa36da3.png"
+    },
+    "3764270896": {
+      "name_en": "T-61",
+      "name_zh": "T-61",
+      "tier": 6,
+      "ship_type": "Destroyer",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSD506_7dcc64e840bc4ff641d4669aae606aacf023f41a222cfb0b71bcfaf4c692d865.png"
+    },
+    "3751687888": {
+      "name_en": "Asashio",
+      "name_zh": "朝潮",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSD518_31adcca978dfffcaaceee151db4a83095a69aaf99d8b5ec0f503709480c5eeae.png"
+    },
+    "3762173744": {
+      "name_en": "Z-39",
+      "name_zh": "Z-39",
+      "tier": 7,
+      "ship_type": "Destroyer",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSD508_9aa92d1aab51689cf337177e30b27688c614bb9803dc617aacbf89f0ed4a0fa4.png"
+    },
+    "3763221872": {
+      "name_en": "Haida",
+      "name_zh": "海达人",
+      "tier": 7,
+      "ship_type": "Destroyer",
+      "nation": "commonwealth",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PUSD507_001ecb2e9c8eafa05dd9aca63569dc50e4cb1f5a2dbb130d2bdfd5ad1155cbee.png"
+    },
+    "3764369200": {
+      "name_en": "E. Loewenhardt",
+      "name_zh": "埃里希·勒文哈尔特",
+      "tier": 6,
+      "ship_type": "AirCarrier",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSA506_9aeb5484a2d385b989f8a74b448f766be7d8201569ed07e0693f84ba7dac4e37.png"
+    },
+    "3762206160": {
+      "name_en": "Kutuzov",
+      "name_zh": "米哈伊尔·库图佐夫",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC508_e047dfbb9700ac15ac06b7217523b7a6d34a9b5fba7d3829ebe4a4ea1c507d1f.png"
+    },
+    "3741300688": {
+      "name_en": "Colossus",
+      "name_zh": "巨像",
+      "tier": 8,
+      "ship_type": "AirCarrier",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSA528_662070b9c21163a137664b06223adcd0707098b251bbbe9d8efb3c92c692d1a4.png"
+    },
+    "3760109552": {
+      "name_en": "Alaska",
+      "name_zh": "阿拉斯加",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC510_1c368c094c16e8fc1fed07afbc237cb7fde0cf956ce171dc419eabfbaedf4364.png"
+    },
+    "3760076080": {
+      "name_en": "Friesland",
+      "name_zh": "弗里斯兰",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "europe",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PWSD510_fa46df265e3a795777c63a7d860174b347d2a326a3fb6e11e6c9e1587fdabdee.png"
+    },
+    "3752802256": {
+      "name_en": "Nelson",
+      "name_zh": "纳尔逊",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB517_703d1019bb3e7e37bc7cfc28698190262d13d299782c95ac0eaba7f660f4358c.png"
+    },
+    "3540956624": {
+      "name_en": "Kozma Minin",
+      "name_zh": "库兹马·米宁",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC719_07ee3a8cf24a023fb936d0ba398448e59af9f3f75f12fc0ccb9d7665e99a129f.png"
+    },
+    "3519985360": {
+      "name_en": "Suzuya",
+      "name_zh": "铃谷",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSC739_268c9c73ff71ff53800ea761d8c8aff9c199e9cfef248df2ac19e1af0105ac4c.png"
+    },
+    "3540957168": {
+      "name_en": "Cambridge",
+      "name_zh": "剑桥",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC719_baae4caa404845450eb29a4588dcd14fd69935b92f468a4390265ec0c3fc0aa7.png"
+    },
+    "3531519792": {
+      "name_en": "Wiesbaden",
+      "name_zh": "威斯巴登",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC728_3de0b100840ba3401f1e8d0aa8c4bd9349d8b631fc407bb72af03f26abc86acb.png"
+    },
+    "3719247568": {
+      "name_en": "Tsurugi",
+      "name_zh": "剑",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB549_b289bc10fa93c7aaa6e2fc60439bc30a27ce47467143fa6d2661ed78c462f9f4.png"
+    },
+    "3540989360": {
+      "name_en": "Victoria",
+      "name_zh": "维多利亚",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "spain",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PSSB719_835aa072e5a5ea0b53315a4a85665fcda0e0489a2e61695c136ffb5c4cf97009.png"
+    },
+    "3762206672": {
+      "name_en": "Cheshire",
+      "name_zh": "柴郡",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC508_9a9fd5931be8a5a9b3928465c84494f02f5763f97332d9ee23a4782568664601.png"
+    },
+    "3741234992": {
+      "name_en": "Schill",
+      "name_zh": "席尔",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC528_c9ad57db22cfafd3abcd32133b30860bfd46d934797735fe8c0ee5e06e2e5ee3.png"
+    },
+    "3656333264": {
+      "name_en": "S. Thunder",
+      "name_zh": "猩红雷霆",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB609_3ce3289d9714e016b69b37a846869534ad02580ccdb6958435450bdcea3cb323.png"
+    },
+    "3762206032": {
+      "name_en": "Almte. Grau",
+      "name_zh": "格劳海军上将",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "pan_america",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PVSC508_7cea8e14cad7dcde72664fefec04eca2da682d93c2726da0f61a5320a89b245b.png"
+    },
+    "3540956912": {
+      "name_en": "F. Gonzaga",
+      "name_zh": "费兰特·贡扎加",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISC719_c4f0abefa4da50e8e62fc52b8af61cc9fe88d500c95326ee2b7cd67f6457b188.png"
+    },
+    "3541972944": {
+      "name_en": "Eskimo",
+      "name_zh": "爱斯基摩人",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSD718_407ad07994a4bd2712d8b76ddfee3c13cbab0e20292cd4563d819217765f103a.png"
+    },
+    "3541972432": {
+      "name_en": "Provorny",
+      "name_zh": "灵巧",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSD718_a4011f3024fc9bd835b4f3f32bb09f008ffe60b410d19beb3997263b94d4c2e3.png"
+    },
+    "3540924112": {
+      "name_en": "Minegumo",
+      "name_zh": "峰云",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSD719_2567c3e3d8dc246fe10b61210b35a326d97071488bdb04213ef8dd0419fcfcec.png"
+    },
+    "4292818736": {
+      "name_en": "Tirpitz",
+      "name_zh": "提尔皮茨",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSB002_e7b49ecef4ae0be8382c3ff3c77ad70beeb89bdb90e7dd7a6d82b194c5812260.png"
+    },
+    "3761190352": {
+      "name_en": "Navarin",
+      "name_zh": "纳瓦林",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSB509_1404f32bc1b448d3e09dd9bcea0171dd010df4f2508cc7a0f3d6f4f2801a7420.png"
+    },
+    "3762173936": {
+      "name_en": "Kidd",
+      "name_zh": "基德",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASD508_932f023f70ccd57b093e1c765dacffeb8a73549842f2775db64622a9cb8f0eb6.png"
+    },
+    "3540956368": {
+      "name_en": "Tianjin",
+      "name_zh": "天津",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSC719_6f68b562a08c20c15fbf5ffe2351d608132eb6cbb5b6b092e2a78e49680ea638.png"
+    },
+    "3730814960": {
+      "name_en": "Hornet",
+      "name_zh": "大黄蜂",
+      "tier": 8,
+      "ship_type": "AirCarrier",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASA538_f49217f8ad41059575248f6a4eef22b9c7cdb5ec2d549b400adfba2d085c01e6.png"
+    },
+    "3762272208": {
+      "name_en": "Indomitable",
+      "name_zh": "不挠",
+      "tier": 8,
+      "ship_type": "AirCarrier",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSA508_6e97d7ad73519f2413f536e8f0acf2526eeb1a9d11e2bbc857e4a35f9ff595f6.png"
+    },
+    "3750638896": {
+      "name_en": "Jäger",
+      "name_zh": "耶格尔",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "europe",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PWSD519_3bccbcb988f173eb36c46164f27fd44631d3403829c5c694e2b7babf323c068b.png"
+    },
+    "3762271696": {
+      "name_en": "Chkalov",
+      "name_zh": "契卡洛夫",
+      "tier": 8,
+      "ship_type": "AirCarrier",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSA508_d4b44193f09b7a33a4f16522c02b1fb56054274322047b5d8abb2a553a8413c9.png"
+    },
+    "3751196368": {
+      "name_en": "I-56",
+      "name_zh": "I-56",
+      "tier": 8,
+      "ship_type": "Submarine",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSS518_ba8eced1d5d3e3f481ccc6df09cb1aaa00f7d8182cc4f4bbf501e34c5d4486e2.png"
+    },
+    "3762206704": {
+      "name_en": "Wichita",
+      "name_zh": "威奇塔",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC508_8cf65982bb9fa3c9dfe532a2d933b9c6df2149dab6f9d91d53d87753d0982b81.png"
+    },
+    "3750639408": {
+      "name_en": "Z-44",
+      "name_zh": "Z-44",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSD519_f05462005a9f458b20950a5419ff24879ebc2e232d72a50c3bb630571181a33b.png"
+    },
+    "3762173232": {
+      "name_en": "Orkan",
+      "name_zh": "奥坎",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "europe",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PWSD508_29af9a8fdb3ec4e0e20fe07c9042d3552aa6cef05efa8687efec540637ae80ac.png"
+    },
+    "3741267408": {
+      "name_en": "Borodino",
+      "name_zh": "博罗季诺",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSB528_cea8b33fad5e89c333bf33da29f9a7fcab29fdb36d8bf62bb754c8712c58ed4b.png"
+    },
+    "3730782032": {
+      "name_en": "Flandre",
+      "name_zh": "弗兰德尔",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSB538_88230ceef58767fc6917714f1b8a81c40adb455ed774303ad6e0543b2101c04d.png"
+    },
+    "4076745936": {
+      "name_en": "Siliwangi",
+      "name_zh": "西利旺义",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSD208_d7b9f7f1cf99a5ce0b17c5b3987ed872df39c7fc5cd4d6bbcfdd00bc34efd6fd.png"
+    },
+    "3730782192": {
+      "name_en": "Constellation",
+      "name_zh": "星座",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASB538_79c302cd4466b56622250c797fd80801d7315e1976b9b8d77916c883e764980a.png"
+    },
+    "3741234640": {
+      "name_en": "Ochakov",
+      "name_zh": "奥恰科夫",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC528_c0c4d94ec7f35fd60479049912b3dc65050b8517e2e97be98a70bb664ae8c68c.png"
+    },
+    "3741235184": {
+      "name_en": "Congress",
+      "name_zh": "国会",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC528_cf8b57450f225648646fbefbf5f17c9913cd62a47f450a1d4905ef6fa12bd384.png"
+    },
+    "3750704880": {
+      "name_en": "Giuseppe Verdi",
+      "name_zh": "朱塞佩·威尔第",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISB519_0968c7b13a913e41ee4b6d9c45640be4ea559bc4c8c2266aea2be97888105921.png"
+    },
+    "3730748880": {
+      "name_en": "P. Bagration",
+      "name_zh": "彼得罗·巴格拉季昂",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC538_3da61de0ff82ae273665c0db17c31567081fd0bfee1cfc41d97a07c9ade70f0d.png"
+    },
+    "3761157968": {
+      "name_en": "Carnot",
+      "name_zh": "卡诺",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSC509_75e67dc62eb151974ea01203994258387edca1efeda9ba90752bdd161999aecf.png"
+    },
+    "3761681872": {
+      "name_en": "S-189",
+      "name_zh": "S-189",
+      "tier": 8,
+      "ship_type": "Submarine",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSS508_a6c0a7f14e413087abc092c06ba3a8a7495ba974f9bfe919f61fc889725b99ec.png"
+    },
+    "3741267760": {
+      "name_en": "Anhalt",
+      "name_zh": "安哈尔特",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSB528_a266acc5c840e7ad1c3a1456ea71105ec84dd04a3efe79c14d06c4a3e67aedd9.png"
+    },
+    "3761157328": {
+      "name_en": "Dalian",
+      "name_zh": "大连",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSC509_7ee92df4e82319bad3c92a99c184dbbcde5bc7b36eac32a05d755eb43e7d34f9.png"
+    },
+    "4276008656": {
+      "name_en": "Tone",
+      "name_zh": "利根",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSC018_2ae928170d84b653950e5d294d9a869780e984924b2452f3e84dc2249bbd554b.png"
+    },
+    "3730749392": {
+      "name_en": "Hampshire",
+      "name_zh": "汉普郡",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC538_436c6c3b0f831e595c6562d6fc0ccbdf994fd9d852c93eb0c6904b2d32cdf1fd.png"
+    },
+    "3762271984": {
+      "name_en": "Aquila",
+      "name_zh": "天鹰",
+      "tier": 8,
+      "ship_type": "AirCarrier",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISA508_1b3d64d30eb427c61c29a0283290b6bd2b13f762d07034294fde9ad1053fdfbc.png"
+    },
+    "3751687984": {
+      "name_en": "Z-35",
+      "name_zh": "Z-35",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSD518_679ed930bc2d1e7b63ab2e5a8ad9c73f5a542fcc92206e0a7e6be21a5241506f.png"
+    },
+    "3751687376": {
+      "name_en": "Fenyang",
+      "name_zh": "汾阳",
+      "tier": 8,
+      "ship_type": "Destroyer",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSD518_e8c31988eb047869dc1f5d63472625c9a610631354a073631a580ce1eb722c17.png"
+    },
+    "3740218576": {
+      "name_en": "Sun Yat-Sen",
+      "name_zh": "载之",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSB529_cd930f604829e77479199aa2ab039ac29f6fd0a2426cb6c3a63871477b7dbc51.png"
+    },
+    "3751720912": {
+      "name_en": "Tiger '59",
+      "name_zh": "虎59",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC518_53a67085699bc04c0a95991ef25af319a4c6065d025cc7f0be8c10a8d3f463ca.png"
+    },
+    "3750672368": {
+      "name_en": "Tulsa",
+      "name_zh": "塔尔萨",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC519_823cdde2d22cf5062d33b79105bdaf17bd4822f1baf017c2047b2471fa674bf3.png"
+    },
+    "3750639600": {
+      "name_en": "Halford",
+      "name_zh": "哈尔福德",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASD519_84b94813904f87f546cdce0c319481932f1e2dd20bde62ada8782474de34921b.png"
+    },
+    "3761682384": {
+      "name_en": "Alliance",
+      "name_zh": "联盟",
+      "tier": 8,
+      "ship_type": "Submarine",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSS508_410b1a8db35a3568ce51d403d771d3b4046c72c72cebc5d2c4cda74e74793ae0.png"
+    },
+    "3762206128": {
+      "name_en": "Numancia",
+      "name_zh": "努曼西亚",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "spain",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PSSC508_a59010a91fd8682853f9d6dcde1eef659d00ab9da93e290367b4a19201a9bf70.png"
+    },
+    "3761190192": {
+      "name_en": "Karl XIV Johan",
+      "name_zh": "卡尔十四世·约翰",
+      "tier": 9,
+      "ship_type": "Battleship",
+      "nation": "europe",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PWSB509_a82a6bbaa7db2a3e149154330f399d08ab547fef7d1d4e4e92716d23521b60cd.png"
+    },
+    "3761124656": {
+      "name_en": "Velos",
+      "name_zh": "贝洛斯",
+      "tier": 9,
+      "ship_type": "Destroyer",
+      "nation": "europe",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PWSD509_ab1b7b0412c6f58098c27e4b38b23e2a474ba83478fba1aa7c77c8b3a1486cae.png"
+    },
+    "3720263632": {
+      "name_en": "Nottingham",
+      "name_zh": "诺丁汉",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC548_e2f4ae88a414e207f887d37ee5de2a2bd1113afbf506a2fb38a862df29ead7e9.png"
+    },
+    "3750672176": {
+      "name_en": "Ägir",
+      "name_zh": "埃吉尔",
+      "tier": 9,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC519_7e70a173146ffeea7e969f1987ca3decb88d42ee1e95f7516bd89633fceeb2ee.png"
+    },
+    "3544102864": {
+      "name_en": "Orion '44",
+      "name_zh": "俄里翁44",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC716_1bed48de47ae69e478952ce340dc95495d6893fb1651ccd7c1ca4d4c36d54956.png"
+    },
+    "3543087056": {
+      "name_en": "Rodney",
+      "name_zh": "罗德尼",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB717_cab754eb945d0787653f1a3a78e5ce5dc0a1d7c2f867ff26dfaac51b2dee9ba2.png"
+    },
+    "3542071248": {
+      "name_en": "Theseus",
+      "name_zh": "忒修斯",
+      "tier": 8,
+      "ship_type": "AirCarrier",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSA718_81384e6ef972ed293d9e158663ce521fccbdf263310985088c4928bcc136c3c8.png"
+    },
+    "3763254992": {
+      "name_en": "Tokachi",
+      "name_zh": "十胜",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSC507_09f1b920429a87cf52c30859f934dd2294ca908fa9965ee28ab7006df0fb2f93.png"
+    },
+    "3764303152": {
+      "name_en": "Elli",
+      "name_zh": "埃利",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "europe",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PWSC506_37a6f9bcf64f785fd861d641db58b8ded695d36ae93b87e1e3d2624c4bce665f.png"
+    },
+    "3752769264": {
+      "name_en": "F. Ferruccio",
+      "name_zh": "弗朗切斯科·费鲁乔",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISC517_972694144dbdbe4e59226c54cc193c990873b9d14b4f92d2dd912f2b45f192f0.png"
+    },
+    "3762238928": {
+      "name_en": "Poltava",
+      "name_zh": "波尔塔瓦",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSB508_57dadd4de8c446cd9d37bc493a81c2dde547e777e454ea156f1366adf4825834.png"
+    },
+    "3658397424": {
+      "name_en": "Gorizia",
+      "name_zh": "戈里齐亚",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISC607_17eb47772f4ca5ce8f86395e8968161c1bc745dc239980e14e0577230e1037d9.png"
+    },
+    "3544102736": {
+      "name_en": "Montcalm",
+      "name_zh": "蒙卡尔姆",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSC716_dc077c1d9cda367c847d2a3effff1b62ae0b766fe964a21fc7b65aab1175a277.png"
+    },
+    "3659445712": {
+      "name_en": "Makarov",
+      "name_zh": "马卡罗夫海军上将",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC606_a5298dbaca9b2f8f3779755dc75e192b895dbdb408cd4428204befc592b8cf90.png"
+    },
+    "3522115536": {
+      "name_en": "Royal Sovereign",
+      "name_zh": "君权",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB737_8b5bb81a788cbc97b8f1bfd902c0a34fb24ecfba40dc6d71754cc4d586ee9c1c.png"
+    },
+    "3543086544": {
+      "name_en": "Arkhangelsk",
+      "name_zh": "阿尔汉格尔斯克",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSB717_a989f26fe2152ef6569d3133f4b6dbc621eb9a47bbce7be24a30a8121bf1182c.png"
+    },
+    "3743364816": {
+      "name_en": "Ise",
+      "name_zh": "伊势",
+      "tier": 6,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB526_eb56dd993a0f99983b78ddf1f5660ab56dbf947da110120aa0a4f0c0473cbecc.png"
+    },
+    "3752736208": {
+      "name_en": "Tashkent '39",
+      "name_zh": "塔什干39",
+      "tier": 7,
+      "ship_type": "Destroyer",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSD517_e665b3a129867882ab230fa7373239b6d900baa5dd05ed8906010c37d6f85945.png"
+    },
+    "3752769328": {
+      "name_en": "Weimar",
+      "name_zh": "魏玛",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC517_5180a5a07408056ff2e32fbc7077fff58aa50482679d8b88c8ff8a0e2be69981.png"
+    },
+    "3765319664": {
+      "name_en": "Hill",
+      "name_zh": "希尔",
+      "tier": 5,
+      "ship_type": "Destroyer",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASD505_6e5d7f1db6cc0b3fedfb48455a8babe6454907a79f8d6b6767d19cde739273a6.png"
+    },
+    "3553572848": {
+      "name_en": "California",
+      "name_zh": "加利福尼亚",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASB707_5adb831f57bb58011aec94abb7e54ede1cd75c46df3cd092550c165981c6a797.png"
+    },
+    "3765384528": {
+      "name_en": "Rio de Janeiro",
+      "name_zh": "里约热内卢",
+      "tier": 5,
+      "ship_type": "Battleship",
+      "nation": "pan_america",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PVSB505_9cb6a17f25e4e6fb497c22bcbd74cfa6c0334f46fa8f48a31764a68ba95c4f61.png"
+    },
+    "3543021520": {
+      "name_en": "Jupiter '42",
+      "name_zh": "朱庇特42",
+      "tier": 7,
+      "ship_type": "Destroyer",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSD717_bb4a8c44cc754ed79e08a8f1459261723511ddce2f101eedb9ea504c787297a8.png"
+    },
+    "3720296272": {
+      "name_en": "Picardie",
+      "name_zh": "皮卡第",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSB548_b1018f82b47b09349f231001593b2d20afcb3b37f0ef41a67efc2f977863a00f.png"
+    },
+    "3543577808": {
+      "name_en": "Xin Zhong Guo 14",
+      "name_zh": "新中国14",
+      "tier": 6,
+      "ship_type": "Submarine",
+      "nation": "pan_asia",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PZSS716_e580363042790fa41c9d3e7f6d12538d755b878da04d4f0d3b7d4fba38f267f2.png"
+    },
+    "3752802000": {
+      "name_en": "Hyūga",
+      "name_zh": "日向",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB517_87846f80dce228cfae88a5e64d699e96f1ee0d9ae74898c5164bf6a7ced4c733.png"
+    },
+    "3752769232": {
+      "name_en": "Maya",
+      "name_zh": "摩耶",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSC517_87d083e81135154f167ede2f77f83b173637a7d330e0e647deb83396b7d69988.png"
+    },
+    "3764369232": {
+      "name_en": "Béarn",
+      "name_zh": "贝阿恩",
+      "tier": 6,
+      "ship_type": "AirCarrier",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSA506_1390b2cca525bd45b98026d0064db6d04c9367dbfb582f338cd09a703442605c.png"
+    },
+    "3752802288": {
+      "name_en": "Florida",
+      "name_zh": "佛罗里达",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASB517_b904d4dfac13920e69f4ebce1c154df4d7e15c05300e82fdc606b7f24ad4c666.png"
+    },
+    "3765352400": {
+      "name_en": "Exeter",
+      "name_zh": "埃克塞特",
+      "tier": 5,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC505_475aaceca4d71ac52e7734487b8975108ecdcd354f97a28187d8e2a7afb191ce.png"
+    },
+    "3763255088": {
+      "name_en": "München",
+      "name_zh": "慕尼黑",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC507_4277071123544bf007e1fbd24fe3da17191ce2de28f34efae896cb05816a9a24.png"
+    },
+    "3763254608": {
+      "name_en": "Nueve de Julio",
+      "name_zh": "七月九日",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "pan_america",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PVSC507_823e3d410006ac4bf8c793d3f0675c60b9408bf146a78bba2934cdb6864307e5.png"
+    },
+    "3764271088": {
+      "name_en": "Monaghan",
+      "name_zh": "莫纳汉",
+      "tier": 6,
+      "ship_type": "Destroyer",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASD506_cccf826bd401d17d94eb5e3707e49ebdc90819b7a55864f8d20cb41cf0cf9036.png"
+    },
+    "3668883440": {
+      "name_en": "Boise",
+      "name_zh": "博伊西",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC597_f157c4b6aa57582cb9336671d6838731b072756d5cc6cb64e54d12598fd16d2d.png"
+    },
+    "3763255024": {
+      "name_en": "Abruzzi",
+      "name_zh": "阿布鲁齐公爵",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISC507_c087484aa63c5c8cb5351c06b2afbff94a8c7a90a26a381b4c48b316d600f105.png"
+    },
+    "3764303696": {
+      "name_en": "De Grasse",
+      "name_zh": "格拉斯",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSC506_5a3b39c8b79ab063acd8125d7117e7e1a53e992e0640ccbf856d94cf336634b7.png"
+    },
+    "3763287760": {
+      "name_en": "Ashitaka",
+      "name_zh": "爱鹰",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB507_c640e33d5943ad652be03dcc03457a53312d3af4390c5cf39c1b0c3933ed9fc6.png"
+    },
+    "3763222256": {
+      "name_en": "FR25",
+      "name_zh": "FR25",
+      "tier": 7,
+      "ship_type": "Destroyer",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISD507_1263e7d12dc63e85a59a1469dae0f025867f5902dfa1b39eec383eff694a04b6.png"
+    },
+    "3763288016": {
+      "name_en": "Hood",
+      "name_zh": "胡德",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB507_e098ab5ebbaa15a51f4478426756ae0a6f54100e8fdb3046b3a128415d341e68.png"
+    },
+    "3764270416": {
+      "name_en": "Juruá",
+      "name_zh": "茹鲁阿",
+      "tier": 6,
+      "ship_type": "Destroyer",
+      "nation": "pan_america",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PVSD506_1b86f4d7975064be109d50ac3356866a76c2ca1ed202b181d97ac057f0c2fa26.png"
+    },
+    "3764336336": {
+      "name_en": "Mutsu",
+      "name_zh": "陆奥",
+      "tier": 6,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB506_f7afee3eeaab2267520c0e70725e9d89ea6acf2b9507b7116620abb1d518f0af.png"
+    },
+    "3753818064": {
+      "name_en": "London",
+      "name_zh": "伦敦",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSC516_bff72db6bcf79726ffe63e9ca1186e472ec8fdf5d6f212b988f4a49c7f07dba0.png"
+    },
+    "3763287888": {
+      "name_en": "Strasbourg",
+      "name_zh": "斯特拉斯堡",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSB507_23a710816e76a9933a3b3224fb525b0ff4de61ccd2c3840da7b5fa170631dfd7.png"
+    },
+    "3763287408": {
+      "name_en": "Yukon",
+      "name_zh": "育空",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "commonwealth",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PUSB507_a872c60bef17ffbd6321c6c1f6cbce51944c4aea844d010c75966a4fe46a074c.png"
+    },
+    "3763221968": {
+      "name_en": "Leningrad",
+      "name_zh": "列宁格勒",
+      "tier": 7,
+      "ship_type": "Destroyer",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSD507_4cd83bae304dc6a32e679848bd7cd0baa1cd87dd4cc12150198777c28b6bb126.png"
+    },
+    "3753817456": {
+      "name_en": "Mysore",
+      "name_zh": "迈索尔",
+      "tier": 6,
+      "ship_type": "Cruiser",
+      "nation": "commonwealth",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PUSC516_39cbe994d1ea4d9ee8a0df427b06a26fec1d3d697d760d330f6158697a448326.png"
+    },
+    "3763287856": {
+      "name_en": "Scharnhorst",
+      "name_zh": "沙恩霍斯特",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSB507_f73355091fc84cf4b698a3b9b6f0e60c14091a22503afe00b9533916f969533d.png"
+    },
+    "3763255120": {
+      "name_en": "Toulon",
+      "name_zh": "土伦",
+      "tier": 7,
+      "ship_type": "Cruiser",
+      "nation": "france",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PFSC507_418002a53af07c110cda6bd88423b414f9e7974855ef5cba892e4f05a4a1ff5b.png"
+    },
+    "3731830736": {
+      "name_en": "Collingwood",
+      "name_zh": "科林伍德",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB537_462030776dcb61cba23581705e3ec898061ba626137af590a0764bb092a8851e.png"
+    },
+    "3765351888": {
+      "name_en": "Krasny Krym",
+      "name_zh": "红色克里米亚",
+      "tier": 5,
+      "ship_type": "Cruiser",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSC505_fd72a15acaf34823a84fcf131ff6be508c7b0ee5390109fdd3e710dd6af8b455.png"
+    },
+    "3764271056": {
+      "name_en": "Gallant",
+      "name_zh": "勇敢",
+      "tier": 6,
+      "ship_type": "Destroyer",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSD506_e25a4de7802d06c90b5facc85ff7d753d3b43badc6a93fce41327562ee54d8e3.png"
+    },
+    "3765319120": {
+      "name_en": "Okhotnik",
+      "name_zh": "猎人",
+      "tier": 5,
+      "ship_type": "Destroyer",
+      "nation": "ussr",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PRSD505_fb23e6dda9643f61e83082be2c990505e97f224fc31abe23a894bbd596900970.png"
+    },
+    "3539908400": {
+      "name_en": "Bremen",
+      "name_zh": "不来梅",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC720_59ba01503f7890436e35c2b8f58caf5bb5c2289812e215ad73374f41fc625863.png"
+    },
+    "3539908592": {
+      "name_en": "Hawaii",
+      "name_zh": "夏威夷",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC720_e7f054d95e8acff2b6c9a81ca0832245c134260e1a4272a4ae6d02630cef20e0.png"
+    },
+    "3539941072": {
+      "name_en": "Aki",
+      "name_zh": "安艺",
+      "tier": 10,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB720_17032407c1d3b2ecd9acfc8b76b818a64bccaa78fbed3354b1e86456c26b9f96.png"
+    },
+    "3330193200": {
+      "name_en": "Bremen G",
+      "name_zh": "金色不来梅",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC920_0a281334ddf27cd5014e59a8a77744301ce213bc0d4f28c693cf3a1f4413eb33.png"
+    },
+    "3330193392": {
+      "name_en": "Hawaii G",
+      "name_zh": "金色夏威夷",
+      "tier": 10,
+      "ship_type": "Cruiser",
+      "nation": "usa",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PASC920_fb6f9f24cc7486b2dc7206221164bb70061cb0da4f3311384e2b815c78b84b6e.png"
+    },
+    "3330225872": {
+      "name_en": "Aki G",
+      "name_zh": "金色安艺",
+      "tier": 10,
+      "ship_type": "Battleship",
+      "nation": "japan",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PJSB920_22639babd902ad42a72115699b5afa85575e0e641e2f9c77774ea20cf8e25317.png"
+    },
+    "3342808816": {
+      "name_en": "Roma Aeterna",
+      "name_zh": "永恒罗马",
+      "tier": 8,
+      "ship_type": "Battleship",
+      "nation": "italy",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PISB908_2056e4ab5564b4ae97261300b82a12b1833734cd0d1ccf5877bf0235dffbff19.png"
+    },
+    "3762206512": {
+      "name_en": "Prinz Eugen",
+      "name_zh": "欧根亲王",
+      "tier": 8,
+      "ship_type": "Cruiser",
+      "nation": "germany",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PGSC508_f1aeb94a477976b1dc3a487804f06ef16688b53c9c3b6a796007e2f439815193.png"
+    },
+    "3742316496": {
+      "name_en": "Duke of York",
+      "name_zh": "约克公爵",
+      "tier": 7,
+      "ship_type": "Battleship",
+      "nation": "uk",
+      "icon_small": "https://wows-gloss-icons.wgcdn.co/icons/vehicle/small/PBSB527_1baf46c76e87e712a84fd1bb04b1042896373ae8fc4d03ad789f949d3cfff7f5.png"
+    }
+  }
+}
