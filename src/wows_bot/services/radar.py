@@ -1229,9 +1229,12 @@ class RadarService:
         normalized = await asyncio.to_thread(normalize_results, results, constants)
 
         arena_unique_id = int(normalized["arena_unique_id"])
-        if expected_arena_unique_id is not None and expected_arena_unique_id > 0:
-            if arena_unique_id != expected_arena_unique_id:
-                raise ReplayResultsError("arena_id_mismatch")
+        if (
+            expected_arena_unique_id is not None
+            and expected_arena_unique_id > 0
+            and arena_unique_id != expected_arena_unique_id
+        ):
+            raise ReplayResultsError("arena_id_mismatch")
 
         realm = str(match_doc["realm"])
         key = roster_key(realm, [(p["name"], p["ship_id"]) for p in normalized["players"]])
