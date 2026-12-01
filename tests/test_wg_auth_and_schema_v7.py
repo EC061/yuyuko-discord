@@ -818,33 +818,46 @@ async def test_wg_login_nofollow_security_and_ticket_resilience(tmp_path: Path) 
 
     wg = WGApiClient("secret_app_id_xyz", rate_per_sec=200.0)
     try:
-        # Valid regional + apex URLs accepted (including Wargaming's openid.return_to containing application_id)
+        # Valid regional + apex URLs accepted (including real captured WG nofollow=1 OpenID responses across NA/EU/ASIA)
+        real_wg_urls = {
+            "na": (
+                "https://na.wargaming.net/id/openid/?openid.assoc_handle=%7BHMAC-SHA1%7D%7B6af74a55%7D%7BA0uzJw%3D%3D%7D"
+                "&openid.mode=checkid_setup&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0"
+                "&openid.realm=https%3A%2F%2Fapi.worldoftanks.com%2F"
+                "&openid.return_to=https%3A%2F%2Fapi.worldoftanks.com%2Fid%2Fcomplete%2F%3Fredirect_uri%3D"
+                "https%253A%252F%252Fwows-dev.edwardcheng.net%252Fapi%252Fv1%252Fwg-auth%252Fcallback%252Fteststate123"
+                "%26application_id%3Dsecret_app_id_xyz%26language%3Den%26expires_at%3D1796135137"
+            ),
+            "eu": (
+                "https://eu.wargaming.net/id/openid/?openid.assoc_handle=%7BHMAC-SHA1%7D%7B6aef20de%7D%7BEq07Hw%3D%3D%7D"
+                "&openid.mode=checkid_setup&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0"
+                "&openid.realm=https%3A%2F%2Fapi.worldoftanks.eu%2F"
+                "&openid.return_to=https%3A%2F%2Fapi.worldoftanks.eu%2Fid%2Fcomplete%2F%3Fredirect_uri%3D"
+                "https%253A%252F%252Fwows-dev.edwardcheng.net%252Fapi%252Fv1%252Fwg-auth%252Fcallback%252Fteststate123"
+                "%26application_id%3Dsecret_app_id_xyz%26language%3Den%26expires_at%3D1796135137"
+            ),
+            "asia": (
+                "https://asia.wargaming.net/id/openid/?openid.assoc_handle=%7BHMAC-SHA1%7D%7B6af7476d%7D%7B%2FQwjGQ%3D%3D%7D"
+                "&openid.mode=checkid_setup&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0"
+                "&openid.realm=https%3A%2F%2Fapi.worldoftanks.asia%2F"
+                "&openid.return_to=https%3A%2F%2Fapi.worldoftanks.asia%2Fid%2Fcomplete%2F%3Fredirect_uri%3D"
+                "https%253A%252F%252Fwows-dev.edwardcheng.net%252Fapi%252Fv1%252Fwg-auth%252Fcallback%252Fteststate123"
+                "%26application_id%3Dsecret_app_id_xyz%26language%3Dth%26expires_at%3D1796135137"
+            ),
+        }
         with respx.mock(assert_all_called=True) as mock:
             mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
-                return_value=httpx.Response(
-                    200,
-                    json={
-                        "status": "ok",
-                        "data": {
-                            "location": (
-                                "https://wargaming.net/id/openid/?"
-                                "openid.return_to=https%3A%2F%2Fapi.worldoftanks.com%2Fwot%2Fauth%2Flogin%2F%3Fapplication_id%3Dsecret_app_id_xyz"
-                            )
-                        },
-                    },
-                )
+                return_value=httpx.Response(200, json={"status": "ok", "data": {"location": real_wg_urls["na"]}})
+            )
+            mock.post("https://api.worldoftanks.eu/wot/auth/login/").mock(
+                return_value=httpx.Response(200, json={"status": "ok", "data": {"location": real_wg_urls["eu"]}})
             )
             mock.post("https://api.worldoftanks.asia/wot/auth/login/").mock(
-                return_value=httpx.Response(
-                    200, json={"status": "ok", "data": {"location": "https://asia.wargaming.net/id/openid/?a=1"}}
-                )
+                return_value=httpx.Response(200, json={"status": "ok", "data": {"location": real_wg_urls["asia"]}})
             )
-            assert (await wg.auth_login_url("na", "https://stats.example.com/api/v1/wg-auth/callback/s1", 9999999999)).startswith(
-                "https://wargaming.net/id/openid/"
-            )
-            assert (await wg.auth_login_url("asia", "https://stats.example.com/api/v1/wg-auth/callback/s2", 9999999999)).startswith(
-                "https://asia.wargaming.net/id/openid/"
-            )
+            for rlm in ("na", "eu", "asia"):
+                got = await wg.auth_login_url(rlm, "https://wows-dev.edwardcheng.net/api/v1/wg-auth/callback/teststate123", 1796135137)
+                assert got == real_wg_urls[rlm]
 
         # Malicious / malformed locations all rejected as WGApiError (never ValueError/AttributeError)
         bad_payloads = [
