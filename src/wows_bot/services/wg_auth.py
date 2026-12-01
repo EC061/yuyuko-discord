@@ -13,7 +13,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from loguru import logger
 
@@ -84,6 +84,9 @@ class _WgBotTicket:
     realm: Realm
     confirm_code: str
     expires_at: float
+    in_flight: bool = False
+    discarded: bool = False
+    failed_attempts: int = 0
 
 
 def _pkce_s256(code_verifier: str) -> str:
@@ -131,6 +134,7 @@ class WgAuthService:
         self._pending_by_discord_confirm: dict[tuple[str, str], _WgPendingState] = {}
         self._bot_tickets: dict[str, _WgBotTicket] = {}
         self._port_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._login_sem = asyncio.Semaphore(4)
         self._reconciled_once = False
 
     def _new_lease_token(self) -> str:
@@ -176,8 +180,45 @@ class WgAuthService:
     def _default_expires_at(self) -> int:
         return int(time.time()) + (self.settings.wg_auth_token_ttl_days * 86400) - 60
 
+    def _validated_redirect_base(self) -> str:
+        base = self.settings.resolved_wg_redirect_base
+        try:
+            parsed = urlparse(base)
+            _ = parsed.port
+        except ValueError as exc:
+            raise WgAuthError("wg_auth_requires_https", status_code=503) from exc
+        host = (parsed.hostname or "").lower()
+        is_valid = (
+            parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+            and (
+                (parsed.scheme == "https" and bool(host))
+                or (parsed.scheme == "http" and host in ("127.0.0.1", "localhost"))
+            )
+        )
+        if not is_valid:
+            raise WgAuthError("wg_auth_requires_https", status_code=503)
+        return base
+
     def _callback_url(self, state: str) -> str:
-        return f"{self.settings.resolved_wg_redirect_base}/api/v1/wg-auth/callback/{state}"
+        return f"{self._validated_redirect_base()}/api/v1/wg-auth/callback/{state}"
+
+    def _store_pending_state(self, pending: _WgPendingState) -> None:
+        # Cap concurrent active flows per owner_key (evict oldest for this owner if >= 5)
+        owner_entries = [
+            (k, v)
+            for k, v in self._pending_by_state.items()
+            if v.owner_key == pending.owner_key
+        ]
+        if len(owner_entries) >= 5:
+            owner_entries.sort(key=lambda kv: kv[1].expires_at)
+            for k, old in owner_entries[: len(owner_entries) - 4]:
+                self._pending_by_state.pop(k, None)
+                if old.exchange_code:
+                    self._pending_by_exchange.pop(old.exchange_code, None)
+        self._pending_by_state[pending.state] = pending
 
     # ------------------------------------------------------------------
     # Public Serialization
@@ -236,7 +277,7 @@ class WgAuthService:
     # ------------------------------------------------------------------
     # Desktop RFC 8252 Loopback Flow
     # ------------------------------------------------------------------
-    def start_desktop_flow(
+    async def start_desktop_flow(
         self,
         *,
         app_account_id: str,
@@ -247,7 +288,17 @@ class WgAuthService:
     ) -> dict[str, str]:
         self._require_enabled()
         self._prune_ephemeral()
-        state = secrets.token_urlsafe(32)
+        callback_url = self._callback_url(state := secrets.token_urlsafe(32))
+        try:
+            async with self._login_sem:
+                authorize_url = await self.wg.auth_login_url(
+                    realm,
+                    callback_url,
+                    self._default_expires_at(),
+                )
+        except WGApiError as exc:
+            logger.warning("WG auth_login_url failed (desktop) realm={}: {}", realm, exc)
+            raise WgAuthError("wg_login_init_failed", status_code=502) from exc
         pending = _WgPendingState(
             state=state,
             purpose="desktop",
@@ -262,12 +313,7 @@ class WgAuthService:
             confirm_code="",
             expires_at=time.monotonic() + PENDING_STATE_TTL_SECONDS,
         )
-        self._pending_by_state[state] = pending
-        authorize_url = self.wg.build_wg_login_url(
-            realm,
-            self._callback_url(state),
-            self._default_expires_at(),
-        )
+        self._store_pending_state(pending)
         return {"authorize_url": authorize_url, "state": state}
 
     # ------------------------------------------------------------------
@@ -283,9 +329,7 @@ class WgAuthService:
         """Create a single-use Discord DM auth ticket. Returns (ticket, auth_url, confirm_code)."""
         self._require_enabled()
         self._prune_ephemeral()
-        base = self.settings.resolved_wg_redirect_base
-        if not base.startswith("https://") and not base.startswith("http://127.0.0.1"):
-            raise WgAuthError("wg_discord_auth_requires_https", status_code=503)
+        base = self._validated_redirect_base()
         ticket = secrets.token_urlsafe(24)
         confirm_code = _human_confirm_code()
         self._bot_tickets[ticket] = _WgBotTicket(
@@ -300,20 +344,58 @@ class WgAuthService:
         return ticket, url, confirm_code
 
     def discard_discord_ticket(self, ticket: str) -> None:
-        self._bot_tickets.pop(ticket, None)
+        tk = self._bot_tickets.pop(ticket, None)
+        if tk is not None:
+            tk.discarded = True
 
     def peek_discord_ticket(self, ticket: str) -> _WgBotTicket | None:
         self._prune_ephemeral()
-        return self._bot_tickets.get(ticket)
+        tk = self._bot_tickets.get(ticket)
+        if tk is None or tk.discarded:
+            return None
+        return tk
 
-    def start_discord_from_ticket(self, ticket: str) -> tuple[str, str]:
+    async def start_discord_from_ticket(self, ticket: str) -> tuple[str, str]:
         """Consume ticket once at POST /go. Returns (wg_authorize_url, raw_cookie_value)."""
         self._require_enabled()
         self._prune_ephemeral()
-        tk = self._bot_tickets.pop(ticket, None)
-        if tk is None:
+        tk = self._bot_tickets.get(ticket)
+        if tk is None or tk.discarded or tk.expires_at <= time.monotonic():
+            self._bot_tickets.pop(ticket, None)
             raise WgAuthError("invalid_or_expired_ticket", status_code=400)
+        if tk.in_flight:
+            raise WgAuthError("ticket_in_progress", status_code=409)
+
         state = secrets.token_urlsafe(32)
+        callback_url = self._callback_url(state)
+        tk.in_flight = True
+        try:
+            async with self._login_sem:
+                authorize_url = await self.wg.auth_login_url(
+                    tk.realm,
+                    callback_url,
+                    self._default_expires_at(),
+                )
+        except WGApiError as exc:
+            tk.in_flight = False
+            tk.failed_attempts += 1
+            if tk.discarded or tk.expires_at <= time.monotonic() or tk.failed_attempts >= 3:
+                self._bot_tickets.pop(ticket, None)
+            logger.warning("WG auth_login_url failed (discord) realm={}: {}", tk.realm, exc)
+            raise WgAuthError("wg_login_init_failed", status_code=502) from exc
+        except BaseException:
+            tk.in_flight = False
+            tk.failed_attempts += 1
+            if tk.discarded or tk.expires_at <= time.monotonic() or tk.failed_attempts >= 3:
+                self._bot_tickets.pop(ticket, None)
+            raise
+
+        tk.in_flight = False
+        if tk.discarded or tk.expires_at <= time.monotonic():
+            self._bot_tickets.pop(ticket, None)
+            raise WgAuthError("invalid_or_expired_ticket", status_code=400)
+        self._bot_tickets.pop(ticket, None)
+
         raw_cookie = secrets.token_urlsafe(32)
         pending = _WgPendingState(
             state=state,
@@ -329,12 +411,7 @@ class WgAuthService:
             confirm_code=tk.confirm_code,
             expires_at=time.monotonic() + PENDING_STATE_TTL_SECONDS,
         )
-        self._pending_by_state[state] = pending
-        authorize_url = self.wg.build_wg_login_url(
-            tk.realm,
-            self._callback_url(state),
-            self._default_expires_at(),
-        )
+        self._store_pending_state(pending)
         return authorize_url, raw_cookie
 
     # ------------------------------------------------------------------

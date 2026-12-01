@@ -7,7 +7,7 @@ import heapq
 import time
 from collections import deque
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 from loguru import logger
@@ -18,6 +18,7 @@ from wows_bot.config import (
     WG_AUTH_BASES,
     WG_CLAN_PORTAL_BASES,
     WG_GLOSS_ICON_BASE,
+    WG_OPENID_HOSTS,
     WG_VORTEX_BASES,
     Realm,
 )
@@ -220,7 +221,7 @@ class _ProjectionCache:
 class WGApiClient:
     def __init__(self, application_id: str, timeout: float = 15.0, rate_per_sec: float = 8.0) -> None:
         self.application_id = application_id.strip()
-        self._client = httpx.AsyncClient(timeout=timeout, http2=False)
+        self._client = httpx.AsyncClient(timeout=timeout, http2=False, follow_redirects=False)
         self._limiter = _PriorityAsyncRateLimiter(rate_per_sec=rate_per_sec)
         self._cache = _ProjectionCache(ttl_seconds=900.0, max_entries=2000)
 
@@ -356,8 +357,12 @@ class WGApiClient:
             except ValueError as exc:
                 raise WGApiError(f"WG API invalid JSON on {realm}:{label}") from exc
 
+            if not isinstance(payload, dict):
+                raise WGApiError(f"WG API invalid JSON envelope on {realm}:{label}")
+
             if payload.get("status") != "ok":
-                err = payload.get("error") or {}
+                raw_err = payload.get("error")
+                err = raw_err if isinstance(raw_err, dict) else {}
                 code = err.get("code")
                 msg = str(err.get("message") or "unknown")
                 last_err = WGApiError(
@@ -378,18 +383,66 @@ class WGApiClient:
 
         raise last_err or WGApiError(f"WG API failed on {realm}:{label}")
 
-    def build_wg_login_url(self, realm: Realm, redirect_uri: str, expires_at: int) -> str:
-        """Build Wargaming OpenID login URL (shared wot/auth namespace valid for WoWS)."""
-        self._ensure_key()
-        params = urlencode(
+    async def auth_login_url(
+        self,
+        realm: Realm,
+        redirect_uri: str,
+        expires_at: int,
+        *,
+        priority: int = PRIORITY_POSTGAME,
+    ) -> str:
+        """Resolve a Wargaming OpenID login URL server-side via POST /wot/auth/login/ (nofollow=1).
+
+        Calling from the server preserves WG Developer Room IP restrictions and keeps
+        WG_APPLICATION_ID out of end-user browser URLs.
+        """
+        url = f"{WG_AUTH_BASES[realm]}/login/"
+        payload = await self._post_raw(
+            realm,
+            url,
+            "/wot/auth/login/",
             {
-                "application_id": self.application_id,
                 "redirect_uri": redirect_uri,
                 "expires_at": str(int(expires_at)),
                 "display": "page",
-            }
+                "nofollow": "1",
+            },
+            max_retries=1,
+            priority=priority,
         )
-        return f"{WG_AUTH_BASES[realm]}/login/?{params}"
+        data = payload.get("data")
+        raw_loc = data.get("location") if isinstance(data, dict) else None
+        if not isinstance(raw_loc, str):
+            raise WGApiError(f"WG API invalid auth/login response on {realm}")
+        location = raw_loc.strip()
+        if not location:
+            raise WGApiError(f"WG API invalid auth/login response on {realm}")
+        if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in location) or "\\" in location:
+            raise WGApiError(f"WG API returned invalid OpenID location on {realm}")
+        try:
+            parsed = urlparse(location)
+            _ = parsed.port
+        except ValueError as exc:
+            raise WGApiError(f"WG API invalid OpenID location on {realm}") from exc
+        allowed_hosts = (WG_OPENID_HOSTS[realm], "wargaming.net")
+        unquoted_path = unquote(parsed.path)
+        path_segments = unquoted_path.split("/")
+        allowed_prefixes = ("/id/openid/", "/id/login/", "/id/signin/")
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc.lower() not in allowed_hosts
+            or parsed.fragment
+            or "\\" in unquoted_path
+            or "." in path_segments
+            or ".." in path_segments
+            or not unquoted_path.startswith(allowed_prefixes)
+        ):
+            raise WGApiError(f"WG API returned unexpected OpenID location on {realm}")
+        if self.application_id and (
+            self.application_id in location or self.application_id in unquote(location)
+        ):
+            raise WGApiError(f"WG API OpenID location unexpectedly exposed application_id on {realm}")
+        return location
 
     async def auth_prolongate(
         self,

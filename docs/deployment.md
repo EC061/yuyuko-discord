@@ -232,7 +232,10 @@ services:
       WORKERS_ENABLED: "false"
       API_ENABLED: "true"
       API_PUBLIC_URL: https://staging.example.com
+      WG_AUTH_ORIGIN: "staging"
+      WG_AUTH_MAINTENANCE_ENABLED: "false"
       # Share the same JWT_SECRET, WG_APPLICATION_ID, and OAuth/SMTP settings as production
+      # (Use a separate stg-k1:... WG_TOKEN_KEYS keyring for staging!)
       DATA_DIR: /data
       DB_PATH: /data/wows_bot.db
     volumes:
