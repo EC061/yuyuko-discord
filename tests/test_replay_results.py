@@ -1981,3 +1981,227 @@ def test_arena_id_serialized_as_string_and_enforces_single_owner_match_and_dual_
             assert "earned_credits" not in p
     finally:
         dbm.close()
+
+
+def test_replay_unavailable_solo_and_teammate_coordination(tmp_path: Path) -> None:
+    """Concluded local incomplete replay enforces mutual verified team checks, hides stranger names,
+    preserves flags across postgame/squad_shared, and pushes targeted WS updates."""
+    from wows_bot.services.radar import (
+        TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS,
+        _preserve_replay_coverage,
+    )
+
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 777001
+        rows = normalize_results(raw, _constants())["players"]
+        player_a = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        friendly_others = [r for r in rows if r["team_id"] == player_a["team_id"] and r is not player_a]
+        player_b = friendly_others[0]  # known guildmate
+        player_c = friendly_others[1]  # random same-team desktop user (non-guildmate)
+        player_u = friendly_others[2]  # unbound same-team desktop user
+        enemy_e = next(r for r in rows if r["team_id"] != player_a["team_id"])
+
+        acc_a = container.accounts.create_email_account(
+            email="ua@example.com", password_hash="h", display_name="A", is_approved=True, email_verified=True
+        )
+        acc_b = container.accounts.create_email_account(
+            email="ub@example.com", password_hash="h", display_name="B", is_approved=True, email_verified=True
+        )
+        acc_c = container.accounts.create_email_account(
+            email="uc@example.com", password_hash="h", display_name="C", is_approved=True, email_verified=True
+        )
+        acc_u = container.accounts.create_email_account(
+            email="uu@example.com", password_hash="h", display_name="U", is_approved=True, email_verified=True
+        )
+        acc_e = container.accounts.create_email_account(
+            email="ue@example.com", password_hash="h", display_name="E", is_approved=True, email_verified=True
+        )
+        # Exclusive WG bindings for A, B, C, E (acc_u intentionally left unbound)
+        for acc_obj, p_row in (
+            (acc_a, player_a),
+            (acc_b, player_b),
+            (acc_c, player_c),
+            (acc_e, enemy_e),
+        ):
+            container.repo.bind_account(
+                discord_user_id=acc_obj.binding_owner_id,
+                realm="na",
+                account_id=p_row["account_db_id"],
+                nickname=p_row["name"],
+            )
+        tok_a = container.auth.issue_access_token(acc_a)
+        tok_b = container.auth.issue_access_token(acc_b)
+        tok_c = container.auth.issue_access_token(acc_c)
+
+        now = int(time.time())
+
+        # 404 on missing match ID
+        r_missing = client.post(
+            "/api/v1/radar/matches/does_not_exist/replay-unavailable",
+            json={"reason": "replay_incomplete_no_results"},
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        assert r_missing.status_code == 404
+
+        # 1. Solo match + enemy (even with falsified client `team="friendly"` on A's doc) + unbound teammate
+        battle1_ts = now - 600
+        doc_a = _match_doc(acc_a.id, "m_ua", player_a, rows, "", started_at=battle1_ts, status="post_pending")
+        for p in doc_a["players"]:
+            if p["nickname"] == enemy_e["name"]:
+                # Simulate malicious client falsifying relation=1 to probe enemy app presence
+                p["team"] = "friendly"
+                p["relation"] = 1
+            elif p["nickname"] == player_b["name"]:
+                p["is_guildmate"] = True
+            elif p["nickname"] == player_c["name"]:
+                p["is_guildmate"] = False
+                p["clan_tag"] = "OTHER"
+        doc_e = _match_doc(acc_e.id, "m_ue", enemy_e, rows, "", started_at=battle1_ts, status="post_pending")
+        doc_u = _match_doc(acc_u.id, "m_uu", player_u, rows, "", started_at=battle1_ts + 2, status="post_pending")
+        container.accounts.save_live_match(doc_a)
+        container.accounts.save_live_match(doc_e)
+        container.accounts.save_live_match(doc_u)
+
+        res_solo = client.post(
+            "/api/v1/radar/matches/m_ua/replay-unavailable",
+            json={"reason": "replay_incomplete_no_results", "file_name": "20261202_Musashi.wowsreplay"},
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        assert res_solo.status_code == 200
+        cov_solo = res_solo.json()["match"]["coverage"]
+        assert cov_solo["local_replay_unavailable"] is True
+        assert cov_solo["local_replay_file_name"] == "20261202_Musashi.wowsreplay"
+        # Neither enemy (even with forged friendly label) nor unbound teammate may appear!
+        assert cov_solo["pending_teammate_count"] == 0
+        assert cov_solo["pending_teammate_replays"] == []
+        assert cov_solo["teammate_wait_until"] is None
+
+        # Marker survives _preserve_replay_coverage when WG post-game poll recomputes coverage
+        recomputed = _preserve_replay_coverage({"exact_count": 20, "total_humans": 24}, cov_solo)
+        assert recomputed["local_replay_unavailable"] is True
+        assert recomputed["local_replay_file_name"] == "20261202_Musashi.wowsreplay"
+
+        # 2. Add random non-guildmate ally C -> count=1, NO stranger nickname disclosed!
+        doc_c = _match_doc(acc_c.id, "m_uc", player_c, rows, "", started_at=battle1_ts + 4, status="post_pending")
+        container.accounts.save_live_match(doc_c)
+
+        detail_c = client.get("/api/v1/radar/matches/m_ua", headers={"Authorization": f"Bearer {tok_a}"})
+        assert detail_c.status_code == 200
+        cov_c = detail_c.json()["match"]["coverage"]
+        assert cov_c["pending_teammate_count"] == 1
+        assert cov_c["pending_teammate_replays"] == []  # Stranger's nickname MUST NOT leak
+        assert cov_c["teammate_wait_until"] == doc_a["started_at"] + TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS
+
+        # 3. Add known guildmate B -> count=2, only guildmate B's nickname exposed
+        doc_b = _match_doc(acc_b.id, "m_ub", player_b, rows, "", started_at=battle1_ts + 5, status="post_pending")
+        container.accounts.save_live_match(doc_b)
+
+        list_a = client.get("/api/v1/radar/matches", headers={"Authorization": f"Bearer {tok_a}"})
+        assert list_a.status_code == 200
+        item_a = next(m for m in list_a.json()["matches"] if m["id"] == "m_ua")
+        assert item_a["coverage"]["local_replay_unavailable"] is True
+        assert item_a["coverage"]["pending_teammate_count"] == 2
+        assert item_a["coverage"]["pending_teammate_replays"] == [player_b["name"]]
+
+        # Capture targeted WS notifications sent to acc_a when acc_b also exits early
+        ws_events: list[dict] = []
+        orig_pub = container.events.publish_to_account
+
+        def _capture_pub(account_id: str, payload: dict) -> None:
+            if account_id == acc_a.id:
+                ws_events.append(payload)
+            orig_pub(account_id, payload)
+
+        container.events.publish_to_account = _capture_pub  # type: ignore[method-assign]
+
+        res_b = client.post(
+            "/api/v1/radar/matches/m_ub/replay-unavailable",
+            json={"reason": "replay_incomplete_no_results"},
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        assert res_b.status_code == 200
+        assert res_b.json()["match"]["coverage"]["pending_teammate_count"] == 1
+        assert res_b.json()["match"]["coverage"]["pending_teammate_replays"] == []
+        # Player A receives lightweight targeted event (only C still pending, no stranger name)
+        assert len(ws_events) == 1
+        assert ws_events[0]["type"] == "postgame.teammate_replay_status"
+        assert ws_events[0]["match_id"] == "m_ua"
+        assert ws_events[0]["pending_teammate_count"] == 1
+        assert ws_events[0]["pending_teammate_replays"] == []
+
+        # 4. Reopening a partial match via trigger_postgame_check preserves local_replay_unavailable
+        partial_a = _match_doc(acc_a.id, "m_part_a", player_a, rows, "", started_at=now - 7200, status="partial")
+        partial_a["coverage"]["local_replay_unavailable"] = True
+        partial_a["coverage"]["local_replay_file_name"] = "part.wowsreplay"
+        partial_a["players"][0]["post_status"] = "unresolved"
+        partial_a["players"][0]["pre_ship_snapshot"] = {"battles": 10}
+        container.accounts.save_live_match(partial_a)
+        assert container.radar.trigger_postgame_check("m_part_a", acc_a.id, lang="zh") is True
+        reopened = container.accounts.get_live_match_for_owner("m_part_a", acc_a.id)
+        assert reopened is not None
+        assert reopened["coverage"]["local_replay_unavailable"] is True
+        assert reopened["coverage"]["local_replay_file_name"] == "part.wowsreplay"
+
+        # 5. Expired wait horizon applies unconditionally (even for live / post_pending matches)
+        old_ts = now - TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS - 600
+        old_a = _match_doc(acc_a.id, "m_old_a", player_a, rows, "", started_at=old_ts, status="post_pending")
+        old_a["coverage"]["local_replay_unavailable"] = True
+        old_b = _match_doc(acc_b.id, "m_old_b", player_b, rows, "", started_at=old_ts, status="post_pending")
+        container.accounts.save_live_match(old_a)
+        container.accounts.save_live_match(old_b)
+        detail_old = client.get("/api/v1/radar/matches/m_old_a", headers={"Authorization": f"Bearer {tok_a}"})
+        assert detail_old.status_code == 200
+        assert detail_old.json()["match"]["coverage"]["pending_teammate_count"] == 0
+        assert detail_old.json()["match"]["coverage"]["pending_teammate_replays"] == []
+        assert detail_old.json()["match"]["coverage"]["teammate_wait_until"] is None
+
+        # 6. Teammate C uploads real replay -> squad_shared upgrades A, clears pending_teammate_*,
+        # AND preserves A's local_replay_unavailable because A still lacks personal credits/XP!
+        raw_c = copy.deepcopy(raw)
+        raw_c["accountDBID"] = player_c["account_db_id"]
+        r_up_c = client.post(
+            "/api/v1/radar/matches/m_uc/replay-results",
+            json={"client_version": CLIENT_VERSION, "results": raw_c, "source": "watcher"},
+            headers={"Authorization": f"Bearer {tok_c}"},
+        )
+        assert r_up_c.status_code == 200, r_up_c.text
+        a_after_squad = container.accounts.get_live_match_for_owner("m_ua", acc_a.id)
+        assert a_after_squad is not None
+        assert a_after_squad["coverage"]["result_source"] == "replay"
+        assert a_after_squad["coverage"]["replay_source"] == "squad_shared"
+        assert a_after_squad["coverage"]["local_replay_unavailable"] is True
+        assert "pending_teammate_replays" not in a_after_squad["coverage"]
+        assert "pending_teammate_count" not in a_after_squad["coverage"]
+
+        # Own upload by A clears local_replay_unavailable (and populates A's earnings)
+        r_up_a = client.post(
+            "/api/v1/radar/matches/m_ua/replay-results",
+            json={"client_version": CLIENT_VERSION, "results": raw, "source": "manual"},
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        assert r_up_a.status_code == 200, r_up_a.text
+        assert "local_replay_unavailable" not in r_up_a.json()["match"]["coverage"]
+
+        # 7. Owner-only upload (arenaUniqueID=0) by verified teammate notifies waiting ally to stop waiting
+        ws_events.clear()
+        doc_a2 = _match_doc(acc_a.id, "m_ua2", player_a, rows, "", started_at=now - 60, status="post_pending")
+        doc_a2["coverage"]["local_replay_unavailable"] = True
+        doc_b2 = _match_doc(acc_b.id, "m_ub2", player_b, rows, "", started_at=now - 60, status="post_pending")
+        container.accounts.save_live_match(doc_a2)
+        container.accounts.save_live_match(doc_b2)
+        raw_no_arena = copy.deepcopy(raw)
+        raw_no_arena["accountDBID"] = player_b["account_db_id"]
+        raw_no_arena["arenaUniqueID"] = 0
+        r_owner_only = client.post(
+            "/api/v1/radar/matches/m_ub2/replay-results",
+            json={"client_version": CLIENT_VERSION, "results": raw_no_arena, "source": "manual"},
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        assert r_owner_only.status_code == 200, r_owner_only.text
+        wait_notifs = [ev for ev in ws_events if ev.get("type") == "postgame.teammate_replay_status" and ev.get("match_id") == "m_ua2"]
+        assert len(wait_notifs) == 1
+        assert wait_notifs[0]["pending_teammate_count"] == 0
+    finally:
+        dbm.close()
