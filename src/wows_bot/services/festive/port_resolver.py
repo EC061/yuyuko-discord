@@ -47,6 +47,7 @@ class ResolvedPort:
     currencies: dict[str, int] | None
     caveats: list[str] = field(default_factory=list)
     hidden_profile: bool = False
+    refreshing: bool = False
 
 
 class PortResolver:
@@ -311,6 +312,7 @@ class PortResolver:
                 currencies=currencies,
                 caveats=caveats,
                 hidden_profile=False,
+                refreshing=bool(meta.get("refreshing")),
             )
 
         # Approximate public fallback (never returns currencies) — uses persistent 5-min SWR cache
