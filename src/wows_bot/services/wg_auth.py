@@ -117,7 +117,7 @@ class WgAuthService:
         dm_notifier: Any = None,
     ) -> None:
         self.settings = settings
-        self.repo = wg_repo
+        self.repo = wg_repo.for_origin(settings.wg_auth_origin)
         self.wg = wg
         self.events = events
         self.dm_notifier = dm_notifier
@@ -262,7 +262,7 @@ class WgAuthService:
             "expires_at": row.token_expires_at,
             "expires_in_days": expires_in_days,
             "needs_reauth": needs_reauth,
-            "keep_alive": status in ("active", "expiring") and self.settings.wg_auth_maintenance_enabled,
+            "keep_alive": status in ("active", "expiring") and self.settings.resolved_wg_auth_maintenance_enabled,
             "last_port_sync_at": snapshot_fetched_at,
             "verified_binding": verified_binding,
         }
@@ -280,7 +280,7 @@ class WgAuthService:
             out.append(
                 self.serialize_authorization(
                     row,
-                    snapshot_fetched_at=snap.fetched_at if snap else None,
+                    snapshot_fetched_at=snap.fetched_at if (snap and snap.authorization_id == row.id) else None,
                 )
             )
         return out
@@ -661,9 +661,9 @@ class WgAuthService:
         make_default: bool,
     ) -> dict[str, Any]:
         cipher = self._require_enabled()
+        # self.repo is strictly scoped to self.settings.wg_auth_origin, so existing (if any) belongs to this origin.
         existing = self.repo.get_by_wg_account(pending.realm, pending.verified_wg_account_id)
         is_transfer = existing is not None and existing.owner_key != owner_key
-        is_origin_takeover = existing is not None and existing.origin != self.settings.wg_auth_origin
         previous_owner_key: str | None = existing.owner_key if is_transfer and existing else None
         old_token_to_logout: str | None = None
         lease_token: str | None = None
@@ -680,20 +680,7 @@ class WgAuthService:
             and existing.token_expires_at > now_ts
         )
 
-        # H2: fresh WG login proves live ownership -> allow cross-origin takeover (e.g. prod taking over stale staging row)
-        if is_origin_takeover and existing is not None:
-            lease_token = self._new_lease_token()
-            leased = self.repo.acquire_lease(
-                existing.id,
-                lease_owner=lease_token,
-                ttl_seconds=60,
-                allowed_origin=None,
-            )
-            if leased is None:
-                raise WgAuthError("wg_auth_busy", status_code=409)
-            leased_row_id = existing.id
-            # Skip decrypt/logout of foreign-origin token since keyring may differ
-        elif is_transfer and existing is not None:
+        if is_transfer and existing is not None:
             if (
                 existing_is_live
                 and existing.last_transferred_at
@@ -734,8 +721,8 @@ class WgAuthService:
                 token_ct=pending.stashed_token_ct,
                 token_expires_at=pending.verified_token_expires_at,
                 is_transfer=is_transfer,
-                is_origin_takeover=is_origin_takeover,
-                expected_existing_row_id=pending.stashed_row_id if existing is not None else None,
+                is_origin_takeover=False,
+                expected_existing_row_id=pending.stashed_row_id,
                 audit_actor_id=audit_actor_id,
                 previous_owner_key=previous_owner_key,
             )
@@ -762,11 +749,13 @@ class WgAuthService:
                 payload_kid=s_kid,
                 payload_ct=s_ct,
                 ship_count=len(pending.stashed_initial_private.get("port") or []),
+                require_active_token_gen=saved.token_gen,
             )
-            snap_ts = snap.fetched_at
+            snap_ts = snap.fetched_at if snap is not None else None
 
+        verified_binding = False
         if bind:
-            self.repo.claim_verified_binding(
+            verified_binding = self.repo.claim_verified_binding(
                 owner_key=owner_key,
                 realm=saved.realm,
                 wg_account_id=saved.wg_account_id,
@@ -797,7 +786,7 @@ class WgAuthService:
                 },
             )
 
-        return self.serialize_authorization(saved, snapshot_fetched_at=snap_ts, verified_binding=bind)
+        return self.serialize_authorization(saved, snapshot_fetched_at=snap_ts, verified_binding=verified_binding)
 
     # ------------------------------------------------------------------
     # Revoke & Manual Sync / Prolong
@@ -848,6 +837,8 @@ class WgAuthService:
                 realm=leased.realm,
                 wg_account_id=leased.wg_account_id,
                 audit_actor_id=audit_actor_id,
+                expected_gen=leased.token_gen,
+                lease_owner=lease_token,
             )
             return True
         except Exception:
@@ -1041,6 +1032,7 @@ class WgAuthService:
                 "auth_row": row,
             }
 
+        allowed_owner_keys = set(self.repo.candidate_owner_keys(owner_key, fallback_owner_key))
         return await self._fetch_and_save_private_port(
             row=row,
             realm=realm,
@@ -1049,6 +1041,7 @@ class WgAuthService:
             decrypted_snap=decrypted_snap,
             snap=snap,
             priority=PRIORITY_DISCORD,
+            allowed_owner_keys=allowed_owner_keys,
         )
 
     def _schedule_private_port_refresh(
@@ -1112,6 +1105,7 @@ class WgAuthService:
         decrypted_snap: dict[str, Any] | None,
         snap: Any | None,
         priority: int,
+        allowed_owner_keys: set[str] | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         cache_ttl = self.settings.wg_port_cache_seconds
         if self.cipher is None:
@@ -1121,7 +1115,7 @@ class WgAuthService:
                 self._port_locks.pop(k, None)
         lock = self._port_locks.setdefault((realm, wg_account_id), asyncio.Lock())
         async with lock:
-            # Re-verify authorization is still active and unchanged after acquiring lock
+            # Re-verify authorization is still active, owned by caller, and unchanged after acquiring lock
             fresh_row = self.repo.get_by_id(row.id)
             now_lock = int(time.time())
             if (
@@ -1129,10 +1123,20 @@ class WgAuthService:
                 or fresh_row.status != "active"
                 or fresh_row.token_expires_at <= now_lock
                 or fresh_row.origin != self.settings.wg_auth_origin
+                or (allowed_owner_keys is not None and fresh_row.owner_key not in allowed_owner_keys)
             ):
+                is_owner_changed = (
+                    fresh_row is not None
+                    and allowed_owner_keys is not None
+                    and fresh_row.owner_key not in allowed_owner_keys
+                )
                 return None, {
                     "mode": "approximate",
-                    "auth_status": self.serialize_authorization(fresh_row)["status"] if fresh_row else "revoked",
+                    "auth_status": (
+                        "revoked"
+                        if (fresh_row is None or is_owner_changed)
+                        else self.serialize_authorization(fresh_row)["status"]
+                    ),
                     "stale": False,
                     "fetched_at": 0,
                 }
@@ -1196,8 +1200,20 @@ class WgAuthService:
                     break
                 except WGApiError as exc:
                     if exc.code == 407 and exc.wg_message == "INVALID_ACCESS_TOKEN" and attempt == 0:
-                        # Might have just been prolonged concurrently -> re-read row once
+                        # Might have just been prolonged concurrently -> re-read row once,
+                        # but never cross an ownership transfer boundary.
                         reread = self.repo.get_by_id(fresh_row.id)
+                        if (
+                            reread is not None
+                            and allowed_owner_keys is not None
+                            and reread.owner_key not in allowed_owner_keys
+                        ):
+                            return None, {
+                                "mode": "approximate",
+                                "auth_status": "revoked",
+                                "stale": False,
+                                "fetched_at": 0,
+                            }
                         if (
                             reread is not None
                             and reread.status == "active"
@@ -1216,6 +1232,15 @@ class WgAuthService:
                     break
 
             if payload_obj is not None:
+                if allowed_owner_keys is not None:
+                    post_fetch_row = self.repo.get_by_id(fresh_row.id)
+                    if post_fetch_row is None or post_fetch_row.owner_key not in allowed_owner_keys:
+                        return None, {
+                            "mode": "approximate",
+                            "auth_status": "revoked",
+                            "stale": False,
+                            "fetched_at": 0,
+                        }
                 s_kid, s_ct = self.cipher.encrypt_json(
                     payload_obj,
                     aad=snapshot_aad(fresh_row.id, realm, wg_account_id),
@@ -1247,8 +1272,18 @@ class WgAuthService:
                     "auth_row": fresh_row,
                 }
 
-            # Fallback to preserved stale snapshot if upstream failed
-            if decrypted_snap is not None and snap is not None:
+            # Fallback to preserved stale snapshot if upstream failed (only if caller still owns the row)
+            if allowed_owner_keys is not None:
+                latest_row = self.repo.get_by_id(fresh_row.id)
+                if latest_row is None or latest_row.owner_key not in allowed_owner_keys:
+                    return None, {
+                        "mode": "approximate",
+                        "auth_status": "revoked",
+                        "stale": False,
+                        "fetched_at": 0,
+                    }
+                fresh_row = latest_row
+            if decrypted_snap is not None and snap is not None and snap.authorization_id == fresh_row.id:
                 return decrypted_snap, {
                     "mode": "authorized",
                     "auth_status": self.serialize_authorization(fresh_row)["status"],
@@ -1279,7 +1314,7 @@ class WgAuthService:
             "orphans_cleaned": 0,
             "circuit_broken": 0,
         }
-        if not self.enabled or self.cipher is None or not self.settings.wg_auth_maintenance_enabled:
+        if not self.enabled or self.cipher is None or not self.settings.resolved_wg_auth_maintenance_enabled:
             return stats
 
         origin = self.settings.wg_auth_origin
@@ -1339,6 +1374,8 @@ class WgAuthService:
                 realm=leased.realm,
                 wg_account_id=leased.wg_account_id,
                 audit_actor_id="system:orphan_gc",
+                expected_gen=leased.token_gen,
+                lease_owner=lease_token,
             ):
                 stats["orphans_cleaned"] += 1
 
@@ -1378,7 +1415,7 @@ class WgAuthService:
 
     async def maintenance_loop(self, shutdown_event: asyncio.Event) -> None:
         """Supervise permanent keep-alive loop every 6h +/- 30m jitter."""
-        if not self.enabled or not self.settings.wg_auth_maintenance_enabled:
+        if not self.enabled or not self.settings.resolved_wg_auth_maintenance_enabled:
             return
         # Short initial delay after startup
         try:

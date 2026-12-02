@@ -470,6 +470,7 @@ class AccountsRepository:
                 [did, app_account_id],
             )
             merged_from_id: str | None = None
+            other: AppAccount | None = None
             new_approved = cur.is_approved or grant_approved
             # Admin is derived dynamically from ADMIN_USER_IDS; never escalated/copied via link/merge
             new_admin = bool(grant_admin)
@@ -509,6 +510,42 @@ class AccountsRepository:
                     "UPDATE live_matches SET owner_account_id = ? WHERE owner_account_id = ?",
                     [app_account_id, other.id],
                 )
+                # Rekey WG authorizations BEFORE deleting shell account or updating discord_user_id
+                # so v10 audit counts capture every rekeyed row before the SQLite triggers fire as no-ops.
+                rekey_sources = [synthetic_owner, f"app:{other.id}"]
+            else:
+                rekey_sources = [synthetic_owner]
+
+            for src_key in rekey_sources:
+                rekeyed_prod = tx.query(
+                    "SELECT id FROM wg_authorizations WHERE owner_key = ?",
+                    [src_key],
+                )
+                if rekeyed_prod:
+                    tx.execute(
+                        "UPDATE wg_authorizations SET owner_key = ?, updated_at = ? WHERE owner_key = ?",
+                        [did, now, src_key],
+                    )
+                rekeyed_scoped = tx.query(
+                    "SELECT id FROM wg_origin_authorizations WHERE owner_key = ?",
+                    [src_key],
+                )
+                if rekeyed_scoped:
+                    tx.execute(
+                        "UPDATE wg_origin_authorizations SET owner_key = ?, updated_at = ? WHERE owner_key = ?",
+                        [did, now, src_key],
+                    )
+                total_rekeyed = len(rekeyed_prod) + len(rekeyed_scoped)
+                if total_rekeyed:
+                    self._write_audit_tx(
+                        tx,
+                        app_account_id,
+                        "wg_auth_rekeyed",
+                        {"from_owner_key": src_key, "to_owner_key": did, "count": total_rekeyed},
+                        now,
+                    )
+
+            if other is not None and other.id != app_account_id:
                 # Explicitly clean child rows (do not rely on SQLite FK cascade) before deleting shell account
                 tx.execute("DELETE FROM app_sessions WHERE account_id = ?", [other.id])
                 tx.execute("DELETE FROM email_action_tokens WHERE account_id = ?", [other.id])
@@ -552,7 +589,7 @@ class AccountsRepository:
                 )
             tx.execute("DELETE FROM user_preferences WHERE discord_user_id = ?", [synthetic_owner])
 
-            # Reconcile canonical owner_key on festive preferences & WG authorizations (v7)
+            # Reconcile canonical owner_key on festive preferences (v7)
             discord_fpref = tx.query(
                 "SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?",
                 [did],
@@ -576,27 +613,6 @@ class AccountsRepository:
                     "DELETE FROM user_festive_preferences WHERE owner_key = ?",
                     [f"app:{merged_from_id}"],
                 )
-
-            rekey_sources = [synthetic_owner]
-            if merged_from_id:
-                rekey_sources.append(f"app:{merged_from_id}")
-            for src_key in rekey_sources:
-                rekeyed = tx.query(
-                    "SELECT id FROM wg_authorizations WHERE owner_key = ?",
-                    [src_key],
-                )
-                if rekeyed:
-                    tx.execute(
-                        "UPDATE wg_authorizations SET owner_key = ?, updated_at = ? WHERE owner_key = ?",
-                        [did, now, src_key],
-                    )
-                    self._write_audit_tx(
-                        tx,
-                        app_account_id,
-                        "wg_auth_rekeyed",
-                        {"from_owner_key": src_key, "to_owner_key": did, "count": len(rekeyed)},
-                        now,
-                    )
 
             # Migrate app:<id> WoWS bindings -> discord_user_id with strictly ONE is_default=1
             discord_existing_default = tx.query(
@@ -717,7 +733,7 @@ class AccountsRepository:
                     """,
                     [synthetic_owner, fpref[0]["preferred_currency"], now],
                 )
-            # Note: wg_authorizations remain on old_did (same contract as user_bindings);
+            # Note: wg_authorizations and wg_origin_authorizations remain on old_did (same contract as user_bindings);
             # desktop loses access immediately and shows "re-authorize". Never duplicate token rows.
 
             tx.execute(
@@ -893,6 +909,14 @@ class AccountsRepository:
                 [synthetic_owner],
             )
             tx.execute("DELETE FROM wg_authorizations WHERE owner_key = ?", [synthetic_owner])
+            tx.execute(
+                """
+                DELETE FROM wg_origin_private_snapshots
+                WHERE authorization_id IN (SELECT id FROM wg_origin_authorizations WHERE owner_key = ?)
+                """,
+                [synthetic_owner],
+            )
+            tx.execute("DELETE FROM wg_origin_authorizations WHERE owner_key = ?", [synthetic_owner])
             tx.execute("DELETE FROM app_accounts WHERE id = ?", [app_account_id])
             self._write_audit_tx(tx, app_account_id, "admin_delete_account", snapshot, now)
             return snapshot

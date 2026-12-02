@@ -92,8 +92,37 @@ class WgAuthRepository:
     MAX_AUTHS_PER_OWNER = 6
     TRANSFER_COOLDOWN_SECONDS = 24 * 3600
 
-    def __init__(self, dbm: DatabaseManager) -> None:
+    def __init__(self, dbm: DatabaseManager, *, origin: str = "prod") -> None:
         self.dbm = dbm
+        self.origin = origin.strip() or "prod"
+
+    def for_origin(self, origin: str) -> WgAuthRepository:
+        normalized = origin.strip() or "prod"
+        if normalized == self.origin:
+            return self
+        return WgAuthRepository(self.dbm, origin=normalized)
+
+    @property
+    def _use_scoped_tables(self) -> bool:
+        return self.origin != "prod"
+
+    @property
+    def _auth_table(self) -> str:
+        return "wg_origin_authorizations" if self._use_scoped_tables else "wg_authorizations"
+
+    @property
+    def _snap_table(self) -> str:
+        return "wg_origin_private_snapshots" if self._use_scoped_tables else "wg_private_snapshots"
+
+    @staticmethod
+    def _table_for_origin(origin: str) -> tuple[str, str, bool]:
+        normalized = origin.strip() or "prod"
+        scoped = normalized != "prod"
+        return (
+            "wg_origin_authorizations" if scoped else "wg_authorizations",
+            "wg_origin_private_snapshots" if scoped else "wg_private_snapshots",
+            scoped,
+        )
 
     @property
     def db(self):
@@ -156,17 +185,20 @@ class WgAuthRepository:
         return now
 
     # ------------------------------------------------------------------
-    # WG Authorizations CRUD, Leasing & CAS
+    # WG Authorizations CRUD, Leasing & CAS (origin-isolated)
     # ------------------------------------------------------------------
     def get_by_wg_account(self, realm: Realm, wg_account_id: int) -> WgAuthorizationRow | None:
         rows = self.db.query(
-            "SELECT * FROM wg_authorizations WHERE realm = ? AND wg_account_id = ?",
-            [realm, int(wg_account_id)],
+            f"SELECT * FROM {self._auth_table} WHERE origin = ? AND realm = ? AND wg_account_id = ?",
+            [self.origin, realm, int(wg_account_id)],
         )
         return _row_to_auth(rows[0]) if rows else None
 
     def get_by_id(self, row_id: str) -> WgAuthorizationRow | None:
-        rows = self.db.query("SELECT * FROM wg_authorizations WHERE id = ?", [row_id])
+        rows = self.db.query(
+            f"SELECT * FROM {self._auth_table} WHERE origin = ? AND id = ?",
+            [self.origin, row_id],
+        )
         return _row_to_auth(rows[0]) if rows else None
 
     def get_for_owner(
@@ -181,10 +213,10 @@ class WgAuthRepository:
         placeholders = ",".join("?" for _ in keys)
         rows = self.db.query(
             f"""
-            SELECT * FROM wg_authorizations
-            WHERE realm = ? AND wg_account_id = ? AND owner_key IN ({placeholders})
+            SELECT * FROM {self._auth_table}
+            WHERE origin = ? AND realm = ? AND wg_account_id = ? AND owner_key IN ({placeholders})
             """,
-            [realm, int(wg_account_id), *keys],
+            [self.origin, realm, int(wg_account_id), *keys],
         )
         return _row_to_auth(rows[0]) if rows else None
 
@@ -198,18 +230,18 @@ class WgAuthRepository:
         placeholders = ",".join("?" for _ in keys)
         rows = self.db.query(
             f"""
-            SELECT * FROM wg_authorizations
-            WHERE owner_key IN ({placeholders})
+            SELECT * FROM {self._auth_table}
+            WHERE origin = ? AND owner_key IN ({placeholders})
             ORDER BY updated_at DESC
             """,
-            keys,
+            [self.origin, *keys],
         )
         return [_row_to_auth(r) for r in rows]
 
     def count_for_owner(self, owner_key: str) -> int:
         rows = self.db.query(
-            "SELECT COUNT(*) AS cnt FROM wg_authorizations WHERE owner_key = ?",
-            [owner_key],
+            f"SELECT COUNT(*) AS cnt FROM {self._auth_table} WHERE origin = ? AND owner_key = ?",
+            [self.origin, owner_key],
         )
         return int(rows[0]["cnt"]) if rows else 0
 
@@ -226,8 +258,8 @@ class WgAuthRepository:
         until = now + max(10, ttl_seconds)
         with self.db.transaction() as tx:
             cur_rows = tx.query(
-                "SELECT origin, lease_owner, lease_until FROM wg_authorizations WHERE id = ?",
-                [row_id],
+                f"SELECT origin, lease_owner, lease_until FROM {self._auth_table} WHERE origin = ? AND id = ?",
+                [self.origin, row_id],
             )
             if not cur_rows:
                 return None
@@ -239,36 +271,36 @@ class WgAuthRepository:
             if cur_owner and cur_until >= now:
                 return None
             tx.execute(
-                """
-                UPDATE wg_authorizations
+                f"""
+                UPDATE {self._auth_table}
                 SET lease_owner = ?, lease_until = ?
-                WHERE id = ?
+                WHERE origin = ? AND id = ?
                   AND (lease_until IS NULL OR lease_until < ? OR lease_owner = '')
                 """,
-                [lease_owner, until, row_id, now],
+                [lease_owner, until, self.origin, row_id, now],
             )
             rows = tx.query(
-                "SELECT * FROM wg_authorizations WHERE id = ? AND lease_owner = ? AND lease_until = ?",
-                [row_id, lease_owner, until],
+                f"SELECT * FROM {self._auth_table} WHERE origin = ? AND id = ? AND lease_owner = ? AND lease_until = ?",
+                [self.origin, row_id, lease_owner, until],
             )
             return _row_to_auth(rows[0]) if rows else None
 
     def release_lease(self, row_id: str, *, lease_owner: str) -> None:
         with self.db.transaction() as tx:
             tx.execute(
-                """
-                UPDATE wg_authorizations
+                f"""
+                UPDATE {self._auth_table}
                 SET lease_owner = '', lease_until = 0
-                WHERE id = ? AND lease_owner = ?
+                WHERE origin = ? AND id = ? AND lease_owner = ?
                 """,
-                [row_id, lease_owner],
+                [self.origin, row_id, lease_owner],
             )
 
     def upsert_authorization(
         self,
         *,
         row_id: str,
-        origin: str,
+        origin: str | None = None,
         wg_application_id_hash: str,
         realm: Realm,
         wg_account_id: int,
@@ -284,20 +316,95 @@ class WgAuthRepository:
         previous_owner_key: str | None = None,
     ) -> WgAuthorizationRow:
         now = int(time.time())
+        target_origin = (origin.strip() or "prod") if origin is not None else self.origin
+        if target_origin != self.origin:
+            raise ValueError(f"origin_mismatch: repo={self.origin!r} arg={target_origin!r}")
+        auth_table, snap_table, scoped = self._table_for_origin(target_origin)
         with self.db.transaction() as tx:
-            existing = tx.query(
-                "SELECT * FROM wg_authorizations WHERE realm = ? AND wg_account_id = ?",
-                [realm, int(wg_account_id)],
-            )
+            if scoped:
+                existing = tx.query(
+                    f"SELECT * FROM {auth_table} WHERE origin = ? AND realm = ? AND wg_account_id = ?",
+                    [target_origin, realm, int(wg_account_id)],
+                )
+            else:
+                existing = tx.query(
+                    f"SELECT * FROM {auth_table} WHERE realm = ? AND wg_account_id = ?",
+                    [realm, int(wg_account_id)],
+                )
+
             if existing:
                 old = _row_to_auth(existing[0])
-                if expected_existing_row_id is not None and old.id != expected_existing_row_id:
+                if not scoped and old.origin != target_origin:
+                    # Defense-in-depth if a pre-v10 non-prod writer inserted into `wg_authorizations`
+                    # after v10 migration: preserve/backfill it into `wg_origin_*` before removing it
+                    # so prod inserts its own row with `id = row_id` matching the new token AAD.
+                    if old.origin.strip() and old.origin != "prod":
+                        tx.execute(
+                            """
+                            INSERT OR IGNORE INTO wg_origin_authorizations (
+                                id, origin, wg_application_id_hash, realm, wg_account_id, nickname,
+                                owner_key, token_kid, token_ct, token_expires_at, token_gen, status,
+                                last_used_at, last_prolonged_at, prolong_fail_count, first_invalid_at,
+                                last_transferred_at, lease_owner, lease_until, created_at, updated_at
+                            )
+                            SELECT
+                                id, origin, wg_application_id_hash, realm, wg_account_id, nickname,
+                                owner_key, token_kid, token_ct, token_expires_at, token_gen, status,
+                                last_used_at, last_prolonged_at, prolong_fail_count, first_invalid_at,
+                                last_transferred_at, lease_owner, lease_until, created_at, updated_at
+                            FROM wg_authorizations
+                            WHERE id = ?
+                            """,
+                            [old.id],
+                        )
+                        tx.execute(
+                            """
+                            INSERT OR IGNORE INTO wg_origin_private_snapshots (
+                                origin, realm, wg_account_id, authorization_id, payload_kid, payload_ct, ship_count, fetched_at
+                            )
+                            SELECT
+                                ?, s.realm, s.wg_account_id, s.authorization_id, s.payload_kid, s.payload_ct, s.ship_count, s.fetched_at
+                            FROM wg_private_snapshots s
+                            WHERE s.authorization_id = ? AND s.realm = ? AND s.wg_account_id = ?
+                            """,
+                            [old.origin, old.id, realm, int(wg_account_id)],
+                        )
+                    tx.execute(
+                        "DELETE FROM wg_private_snapshots WHERE realm = ? AND wg_account_id = ?",
+                        [realm, int(wg_account_id)],
+                    )
+                    tx.execute("DELETE FROM wg_authorizations WHERE id = ?", [old.id])
+                    tx.execute(
+                        """
+                        INSERT INTO account_audit_log (account_id, action, detail_json, created_at)
+                        VALUES (?, 'wg_auth_legacy_origin_replaced', ?, ?)
+                        """,
+                        [
+                            audit_actor_id or owner_key,
+                            json.dumps(
+                                {
+                                    "realm": realm,
+                                    "wg_account_id": int(wg_account_id),
+                                    "legacy_origin": old.origin,
+                                    "to_origin": target_origin,
+                                }
+                            ),
+                            now,
+                        ],
+                    )
+                    existing = []
+
+            if existing:
+                old = _row_to_auth(existing[0])
+                # Enforce row_id / AAD invariant: ciphertext was encrypted with token_aad(row_id, ...),
+                # so updating a different existing row ID would corrupt AES-GCM AAD.
+                if old.id != row_id or (expected_existing_row_id is not None and old.id != expected_existing_row_id):
                     raise ValueError("row_id_changed_during_commit")
                 new_gen = old.token_gen + 1
                 transferred_at = now if is_transfer else old.last_transferred_at
                 tx.execute(
-                    """
-                    UPDATE wg_authorizations
+                    f"""
+                    UPDATE {auth_table}
                     SET origin = ?,
                         wg_application_id_hash = ?,
                         nickname = ?,
@@ -318,7 +425,7 @@ class WgAuthRepository:
                     WHERE id = ?
                     """,
                     [
-                        origin,
+                        target_origin,
                         wg_application_id_hash,
                         nickname,
                         owner_key,
@@ -334,10 +441,16 @@ class WgAuthRepository:
                     ],
                 )
                 if is_transfer or is_origin_takeover:
-                    tx.execute(
-                        "DELETE FROM wg_private_snapshots WHERE realm = ? AND wg_account_id = ?",
-                        [realm, int(wg_account_id)],
-                    )
+                    if scoped:
+                        tx.execute(
+                            f"DELETE FROM {snap_table} WHERE origin = ? AND realm = ? AND wg_account_id = ?",
+                            [target_origin, realm, int(wg_account_id)],
+                        )
+                    else:
+                        tx.execute(
+                            f"DELETE FROM {snap_table} WHERE realm = ? AND wg_account_id = ?",
+                            [realm, int(wg_account_id)],
+                        )
                     tx.execute(
                         """
                         INSERT INTO account_audit_log (account_id, action, detail_json, created_at)
@@ -351,7 +464,7 @@ class WgAuthRepository:
                                     "realm": realm,
                                     "wg_account_id": int(wg_account_id),
                                     "from_origin": old.origin,
-                                    "to_origin": origin,
+                                    "to_origin": target_origin,
                                     "from_owner_key": previous_owner_key or old.owner_key,
                                     "to_owner_key": owner_key,
                                 }
@@ -359,12 +472,12 @@ class WgAuthRepository:
                             now,
                         ],
                     )
-                updated = tx.query("SELECT * FROM wg_authorizations WHERE id = ?", [old.id])
+                updated = tx.query(f"SELECT * FROM {auth_table} WHERE id = ?", [old.id])
                 return _row_to_auth(updated[0])
 
             tx.execute(
-                """
-                INSERT INTO wg_authorizations (
+                f"""
+                INSERT INTO {auth_table} (
                     id, origin, wg_application_id_hash, realm, wg_account_id, nickname,
                     owner_key, token_kid, token_ct, token_expires_at, token_gen, status,
                     last_used_at, last_prolonged_at, prolong_fail_count, first_invalid_at,
@@ -373,7 +486,7 @@ class WgAuthRepository:
                 """,
                 [
                     row_id,
-                    origin,
+                    target_origin,
                     wg_application_id_hash,
                     realm,
                     int(wg_account_id),
@@ -395,11 +508,18 @@ class WgAuthRepository:
                 """,
                 [
                     audit_actor_id or owner_key,
-                    json.dumps({"realm": realm, "wg_account_id": int(wg_account_id), "owner_key": owner_key}),
+                    json.dumps(
+                        {
+                            "origin": target_origin,
+                            "realm": realm,
+                            "wg_account_id": int(wg_account_id),
+                            "owner_key": owner_key,
+                        }
+                    ),
                     now,
                 ],
             )
-            created = tx.query("SELECT * FROM wg_authorizations WHERE id = ?", [row_id])
+            created = tx.query(f"SELECT * FROM {auth_table} WHERE id = ?", [row_id])
             return _row_to_auth(created[0])
 
     def commit_prolonged_token_cas(
@@ -416,14 +536,14 @@ class WgAuthRepository:
         now = int(time.time())
         with self.db.transaction() as tx:
             cur = tx.query(
-                "SELECT token_gen, lease_owner FROM wg_authorizations WHERE id = ?",
-                [row_id],
+                f"SELECT token_gen, lease_owner FROM {self._auth_table} WHERE origin = ? AND id = ?",
+                [self.origin, row_id],
             )
             if not cur or int(cur[0]["token_gen"]) != expected_gen or str(cur[0]["lease_owner"]) != lease_owner:
                 return False
             tx.execute(
-                """
-                UPDATE wg_authorizations
+                f"""
+                UPDATE {self._auth_table}
                 SET token_kid = ?,
                     token_ct = ?,
                     token_expires_at = ?,
@@ -435,9 +555,9 @@ class WgAuthRepository:
                     lease_owner = '',
                     lease_until = 0,
                     updated_at = ?
-                WHERE id = ? AND token_gen = ? AND lease_owner = ?
+                WHERE origin = ? AND id = ? AND token_gen = ? AND lease_owner = ?
                 """,
-                [new_kid, new_ct, int(new_expires_at), now, now, row_id, expected_gen, lease_owner],
+                [new_kid, new_ct, int(new_expires_at), now, now, self.origin, row_id, expected_gen, lease_owner],
             )
             return True
 
@@ -452,8 +572,8 @@ class WgAuthRepository:
         now = int(time.time())
         with self.db.transaction() as tx:
             cur = tx.query(
-                "SELECT token_gen, lease_owner, lease_until FROM wg_authorizations WHERE id = ?",
-                [row_id],
+                f"SELECT token_gen, lease_owner, lease_until FROM {self._auth_table} WHERE origin = ? AND id = ?",
+                [self.origin, row_id],
             )
             if not cur or int(cur[0]["token_gen"]) != expected_gen:
                 return False
@@ -462,12 +582,12 @@ class WgAuthRepository:
             if l_owner and l_until >= now:
                 return False
             tx.execute(
-                """
-                UPDATE wg_authorizations
+                f"""
+                UPDATE {self._auth_table}
                 SET token_kid = ?, token_ct = ?, token_gen = token_gen + 1, updated_at = ?
-                WHERE id = ? AND token_gen = ? AND (lease_owner = '' OR lease_until < ?)
+                WHERE origin = ? AND id = ? AND token_gen = ? AND (lease_owner = '' OR lease_until < ?)
                 """,
-                [new_kid, new_ct, now, row_id, expected_gen, now],
+                [new_kid, new_ct, now, self.origin, row_id, expected_gen, now],
             )
             return True
 
@@ -483,11 +603,14 @@ class WgAuthRepository:
         """Record a prolong failure; only transitions to 'invalid' on 2-strike INVALID_ACCESS_TOKEN."""
         now = int(time.time())
         with self.db.transaction() as tx:
-            rows = tx.query("SELECT * FROM wg_authorizations WHERE id = ?", [row_id])
+            rows = tx.query(
+                f"SELECT * FROM {self._auth_table} WHERE origin = ? AND id = ?",
+                [self.origin, row_id],
+            )
             if not rows:
                 return "deleted"
             cur = _row_to_auth(rows[0])
-            if cur.token_gen != expected_gen:
+            if cur.token_gen != expected_gen or cur.lease_owner != lease_owner:
                 return "stale_gen"
 
             new_status = cur.status
@@ -499,17 +622,17 @@ class WgAuthRepository:
                     new_status = "invalid"
 
             tx.execute(
-                """
-                UPDATE wg_authorizations
+                f"""
+                UPDATE {self._auth_table}
                 SET status = ?,
                     prolong_fail_count = prolong_fail_count + 1,
                     first_invalid_at = ?,
                     lease_owner = '',
                     lease_until = 0,
                     updated_at = ?
-                WHERE id = ? AND token_gen = ?
+                WHERE origin = ? AND id = ? AND token_gen = ? AND lease_owner = ?
                 """,
-                [new_status, first_invalid, now, row_id, expected_gen],
+                [new_status, first_invalid, now, self.origin, row_id, expected_gen, lease_owner],
             )
             return new_status
 
@@ -517,8 +640,8 @@ class WgAuthRepository:
         now = int(time.time())
         with self.db.transaction() as tx:
             tx.execute(
-                "UPDATE wg_authorizations SET last_used_at = ? WHERE id = ?",
-                [now, row_id],
+                f"UPDATE {self._auth_table} SET last_used_at = ? WHERE origin = ? AND id = ?",
+                [now, self.origin, row_id],
             )
 
     def delete_authorization_and_snapshot(
@@ -528,17 +651,48 @@ class WgAuthRepository:
         realm: Realm,
         wg_account_id: int,
         audit_actor_id: str,
+        expected_gen: int | None = None,
+        lease_owner: str | None = None,
     ) -> bool:
         now = int(time.time())
         with self.db.transaction() as tx:
-            existing = tx.query("SELECT id FROM wg_authorizations WHERE id = ?", [row_id])
+            existing = tx.query(
+                f"SELECT id, token_gen, lease_owner FROM {self._auth_table} WHERE origin = ? AND id = ?",
+                [self.origin, row_id],
+            )
             if not existing:
                 return False
+            if expected_gen is not None and int(existing[0]["token_gen"]) != expected_gen:
+                return False
+            if lease_owner is not None and str(existing[0]["lease_owner"] or "") != lease_owner:
+                return False
+            if self._use_scoped_tables:
+                tx.execute(
+                    f"DELETE FROM {self._snap_table} WHERE origin = ? AND realm = ? AND wg_account_id = ?",
+                    [self.origin, realm, int(wg_account_id)],
+                )
+                # Defense-in-depth: also purge any pre-v10 copy left in legacy tables for this non-prod row
+                tx.execute(
+                    """
+                    DELETE FROM wg_private_snapshots
+                    WHERE authorization_id = ?
+                      AND EXISTS (SELECT 1 FROM wg_authorizations WHERE id = ? AND origin = ?)
+                    """,
+                    [row_id, row_id, self.origin],
+                )
+                tx.execute(
+                    "DELETE FROM wg_authorizations WHERE id = ? AND origin = ?",
+                    [row_id, self.origin],
+                )
+            else:
+                tx.execute(
+                    f"DELETE FROM {self._snap_table} WHERE realm = ? AND wg_account_id = ?",
+                    [realm, int(wg_account_id)],
+                )
             tx.execute(
-                "DELETE FROM wg_private_snapshots WHERE realm = ? AND wg_account_id = ?",
-                [realm, int(wg_account_id)],
+                f"DELETE FROM {self._auth_table} WHERE origin = ? AND id = ?",
+                [self.origin, row_id],
             )
-            tx.execute("DELETE FROM wg_authorizations WHERE id = ?", [row_id])
             tx.execute(
                 """
                 INSERT INTO account_audit_log (account_id, action, detail_json, created_at)
@@ -546,7 +700,14 @@ class WgAuthRepository:
                 """,
                 [
                     audit_actor_id,
-                    json.dumps({"realm": realm, "wg_account_id": int(wg_account_id), "row_id": row_id}),
+                    json.dumps(
+                        {
+                            "origin": self.origin,
+                            "realm": realm,
+                            "wg_account_id": int(wg_account_id),
+                            "row_id": row_id,
+                        }
+                    ),
                     now,
                 ],
             )
@@ -560,9 +721,10 @@ class WgAuthRepository:
         renew_before_ts: int,
         limit: int = 200,
     ) -> list[WgAuthorizationRow]:
+        auth_table, _, _ = self._table_for_origin(origin)
         rows = self.db.query(
-            """
-            SELECT * FROM wg_authorizations
+            f"""
+            SELECT * FROM {auth_table}
             WHERE origin = ?
               AND wg_application_id_hash = ?
               AND status = 'active'
@@ -575,9 +737,10 @@ class WgAuthRepository:
         return [_row_to_auth(r) for r in rows]
 
     def list_needing_rewrap(self, *, origin: str, primary_kid: str, limit: int = 200) -> list[WgAuthorizationRow]:
+        auth_table, _, _ = self._table_for_origin(origin)
         rows = self.db.query(
-            """
-            SELECT * FROM wg_authorizations
+            f"""
+            SELECT * FROM {auth_table}
             WHERE origin = ? AND token_kid != ?
             ORDER BY updated_at ASC
             LIMIT ?
@@ -588,10 +751,11 @@ class WgAuthRepository:
 
     def mark_expired_past_deadline(self, *, origin: str) -> int:
         now = int(time.time())
+        auth_table, _, _ = self._table_for_origin(origin)
         with self.db.transaction() as tx:
             rows = tx.query(
-                """
-                SELECT id FROM wg_authorizations
+                f"""
+                SELECT id FROM {auth_table}
                 WHERE origin = ? AND status = 'active' AND token_expires_at <= ?
                 """,
                 [origin, now],
@@ -599,8 +763,8 @@ class WgAuthRepository:
             if not rows:
                 return 0
             tx.execute(
-                """
-                UPDATE wg_authorizations
+                f"""
+                UPDATE {auth_table}
                 SET status = 'expired', updated_at = ?
                 WHERE origin = ? AND status = 'active' AND token_expires_at <= ?
                 """,
@@ -608,8 +772,8 @@ class WgAuthRepository:
             )
             return len(rows)
 
-    def reconcile_drifted_owner_keys(self, *, origin: str) -> int:
-        """Reconcile any `app:<id>` keys whose app_account was linked to Discord while prod ran v6."""
+    def reconcile_drifted_owner_keys(self, *, origin: str | None = None) -> int:
+        """Reconcile any `app:<id>` keys whose app_account was linked to Discord (both prod & scoped tables)."""
         now = int(time.time())
         with self.db.transaction() as tx:
             linked = tx.query(
@@ -623,16 +787,19 @@ class WgAuthRepository:
             for row in linked:
                 src = f"app:{row['app_id']}"
                 did = str(row["did"])
-                matches = tx.query(
-                    "SELECT id FROM wg_authorizations WHERE origin = ? AND owner_key = ?",
-                    [origin, src],
-                )
-                if matches:
-                    tx.execute(
-                        "UPDATE wg_authorizations SET owner_key = ?, updated_at = ? WHERE origin = ? AND owner_key = ?",
-                        [did, now, origin, src],
+                for table in ("wg_authorizations", "wg_origin_authorizations"):
+                    if origin is not None and table == "wg_authorizations" and origin != "prod":
+                        continue
+                    matches = tx.query(
+                        f"SELECT id FROM {table} WHERE owner_key = ?",
+                        [src],
                     )
-                    updated += len(matches)
+                    if matches:
+                        tx.execute(
+                            f"UPDATE {table} SET owner_key = ?, updated_at = ? WHERE owner_key = ?",
+                            [did, now, src],
+                        )
+                        updated += len(matches)
                 fprefs = tx.query("SELECT preferred_currency FROM user_festive_preferences WHERE owner_key = ?", [src])
                 if fprefs:
                     tx.execute(
@@ -648,10 +815,11 @@ class WgAuthRepository:
 
     def list_orphaned_app_auths(self, *, origin: str, limit: int = 100) -> list[WgAuthorizationRow]:
         """Return ONLY `app:<id>` rows whose app_account no longer exists (never raw Discord IDs)."""
+        auth_table, _, _ = self._table_for_origin(origin)
         rows = self.db.query(
-            """
+            f"""
             SELECT w.*
-            FROM wg_authorizations w
+            FROM {auth_table} w
             WHERE w.origin = ?
               AND w.owner_key LIKE 'app:%'
               AND NOT EXISTS (
@@ -664,14 +832,40 @@ class WgAuthRepository:
         return [_row_to_auth(r) for r in rows]
 
     def admin_summary(self) -> dict[str, Any]:
+        now = int(time.time())
+        combined_cte = """
+            WITH all_auths AS (
+                SELECT
+                    origin,
+                    CASE WHEN status = 'active' AND token_expires_at <= ? THEN 'expired' ELSE status END AS eff_status,
+                    token_kid,
+                    prolong_fail_count
+                FROM wg_authorizations
+                WHERE origin = 'prod'
+                UNION ALL
+                SELECT
+                    origin,
+                    CASE WHEN status = 'active' AND token_expires_at <= ? THEN 'expired' ELSE status END AS eff_status,
+                    token_kid,
+                    prolong_fail_count
+                FROM wg_origin_authorizations
+                WHERE origin != 'prod'
+            )
+        """
         by_status = self.db.query(
-            "SELECT origin, status, COUNT(*) AS cnt FROM wg_authorizations GROUP BY origin, status"
+            f"{combined_cte} SELECT origin, eff_status AS status, COUNT(*) AS cnt FROM all_auths GROUP BY origin, eff_status",
+            [now, now],
         )
         by_kid = self.db.query(
-            "SELECT origin, token_kid, COUNT(*) AS cnt FROM wg_authorizations GROUP BY origin, token_kid"
+            f"{combined_cte} SELECT origin, token_kid, COUNT(*) AS cnt FROM all_auths GROUP BY origin, token_kid",
+            [now, now],
         )
         failing = self.db.query(
-            "SELECT COUNT(*) AS cnt FROM wg_authorizations WHERE prolong_fail_count > 0 AND status = 'active'"
+            f"{combined_cte} SELECT COUNT(*) AS cnt FROM all_auths WHERE prolong_fail_count > 0 AND eff_status = 'active'",
+            [now, now],
+        )
+        legacy = self.db.query(
+            "SELECT COUNT(*) AS cnt FROM wg_authorizations WHERE origin != 'prod'"
         )
         return {
             "by_status": [
@@ -683,16 +877,23 @@ class WgAuthRepository:
                 for r in by_kid
             ],
             "active_with_failures": int(failing[0]["cnt"]) if failing else 0,
+            "legacy_non_prod": int(legacy[0]["cnt"]) if legacy else 0,
         }
 
     # ------------------------------------------------------------------
-    # Encrypted Private Snapshots
+    # Encrypted Private Snapshots (origin-isolated)
     # ------------------------------------------------------------------
     def get_snapshot(self, realm: Realm, wg_account_id: int) -> WgSnapshotRow | None:
-        rows = self.db.query(
-            "SELECT * FROM wg_private_snapshots WHERE realm = ? AND wg_account_id = ?",
-            [realm, int(wg_account_id)],
-        )
+        if self._use_scoped_tables:
+            rows = self.db.query(
+                f"SELECT * FROM {self._snap_table} WHERE origin = ? AND realm = ? AND wg_account_id = ?",
+                [self.origin, realm, int(wg_account_id)],
+            )
+        else:
+            rows = self.db.query(
+                f"SELECT * FROM {self._snap_table} WHERE realm = ? AND wg_account_id = ?",
+                [realm, int(wg_account_id)],
+            )
         return _row_to_snapshot(rows[0]) if rows else None
 
     def upsert_snapshot(
@@ -711,33 +912,53 @@ class WgAuthRepository:
         with self.db.transaction() as tx:
             if require_active_token_gen is not None:
                 auth_rows = tx.query(
-                    """
-                    SELECT id FROM wg_authorizations
-                    WHERE id = ? AND realm = ? AND wg_account_id = ?
+                    f"""
+                    SELECT id FROM {self._auth_table}
+                    WHERE id = ? AND origin = ? AND realm = ? AND wg_account_id = ?
                       AND status = 'active' AND token_gen = ?
                     """,
-                    [authorization_id, realm, int(wg_account_id), int(require_active_token_gen)],
+                    [authorization_id, self.origin, realm, int(wg_account_id), int(require_active_token_gen)],
                 )
                 if not auth_rows:
                     return None
-            tx.execute(
-                """
-                INSERT INTO wg_private_snapshots (
-                    realm, wg_account_id, authorization_id, payload_kid, payload_ct, ship_count, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(realm, wg_account_id) DO UPDATE SET
-                    authorization_id = excluded.authorization_id,
-                    payload_kid = excluded.payload_kid,
-                    payload_ct = excluded.payload_ct,
-                    ship_count = excluded.ship_count,
-                    fetched_at = excluded.fetched_at
-                """,
-                [realm, int(wg_account_id), authorization_id, payload_kid, payload_ct, int(ship_count), ts],
-            )
-            rows = tx.query(
-                "SELECT * FROM wg_private_snapshots WHERE realm = ? AND wg_account_id = ?",
-                [realm, int(wg_account_id)],
-            )
+            if self._use_scoped_tables:
+                tx.execute(
+                    f"""
+                    INSERT INTO {self._snap_table} (
+                        origin, realm, wg_account_id, authorization_id, payload_kid, payload_ct, ship_count, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(origin, realm, wg_account_id) DO UPDATE SET
+                        authorization_id = excluded.authorization_id,
+                        payload_kid = excluded.payload_kid,
+                        payload_ct = excluded.payload_ct,
+                        ship_count = excluded.ship_count,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    [self.origin, realm, int(wg_account_id), authorization_id, payload_kid, payload_ct, int(ship_count), ts],
+                )
+                rows = tx.query(
+                    f"SELECT * FROM {self._snap_table} WHERE origin = ? AND realm = ? AND wg_account_id = ?",
+                    [self.origin, realm, int(wg_account_id)],
+                )
+            else:
+                tx.execute(
+                    f"""
+                    INSERT INTO {self._snap_table} (
+                        realm, wg_account_id, authorization_id, payload_kid, payload_ct, ship_count, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(realm, wg_account_id) DO UPDATE SET
+                        authorization_id = excluded.authorization_id,
+                        payload_kid = excluded.payload_kid,
+                        payload_ct = excluded.payload_ct,
+                        ship_count = excluded.ship_count,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    [realm, int(wg_account_id), authorization_id, payload_kid, payload_ct, int(ship_count), ts],
+                )
+                rows = tx.query(
+                    f"SELECT * FROM {self._snap_table} WHERE realm = ? AND wg_account_id = ?",
+                    [realm, int(wg_account_id)],
+                )
             return _row_to_snapshot(rows[0])
 
     # ------------------------------------------------------------------
@@ -752,23 +973,64 @@ class WgAuthRepository:
         nickname: str,
         make_default: bool = False,
         audit_actor_id: str | None = None,
-    ) -> None:
-        """Bind a WG-OpenID-verified account, reclaiming any unverified squatter binding atomically."""
+    ) -> bool:
+        """Bind a WG-OpenID-verified account, reclaiming any unverified squatter binding atomically.
+
+        On non-prod origins (e.g. staging), never clobbers shared `user_bindings` when a different
+        owner holds an active verified production authorization for the same WG account.
+        Returns True if the binding was claimed, False if skipped to preserve an active prod owner.
+        """
         now = int(time.time())
         with self.db.transaction() as tx:
+            if self._use_scoped_tables:
+                prod_owner = tx.query(
+                    """
+                    SELECT owner_key FROM wg_authorizations
+                    WHERE origin = 'prod' AND realm = ? AND wg_account_id = ?
+                      AND status = 'active' AND token_expires_at > ? AND owner_key != ?
+                    """,
+                    [realm, int(wg_account_id), now, owner_key],
+                )
+                if prod_owner:
+                    tx.execute(
+                        """
+                        INSERT INTO tracked_accounts (realm, account_id, nickname)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(realm, account_id) DO UPDATE SET nickname = excluded.nickname
+                        """,
+                        [realm, int(wg_account_id), nickname],
+                    )
+                    return False
+
             squatters = tx.query(
                 """
-                SELECT discord_user_id FROM user_bindings
+                SELECT discord_user_id, is_default FROM user_bindings
                 WHERE realm = ? AND account_id = ? AND discord_user_id != ?
                 """,
                 [realm, int(wg_account_id), owner_key],
             )
             for sq in squatters:
                 sq_owner = str(sq["discord_user_id"])
+                was_default = int(sq["is_default"] or 0) == 1
                 tx.execute(
                     "DELETE FROM user_bindings WHERE discord_user_id = ? AND realm = ? AND account_id = ?",
                     [sq_owner, realm, int(wg_account_id)],
                 )
+                if was_default:
+                    remaining = tx.query(
+                        """
+                        SELECT id FROM user_bindings
+                        WHERE discord_user_id = ?
+                        ORDER BY updated_at DESC, id DESC
+                        LIMIT 1
+                        """,
+                        [sq_owner],
+                    )
+                    if remaining:
+                        tx.execute(
+                            "UPDATE user_bindings SET is_default = 1, updated_at = ? WHERE id = ?",
+                            [now, int(remaining[0]["id"])],
+                        )
                 tx.execute(
                     """
                     INSERT INTO account_audit_log (account_id, action, detail_json, created_at)
@@ -827,6 +1089,7 @@ class WgAuthRepository:
                 """,
                 [realm, int(wg_account_id), nickname],
             )
+            return True
 
     @staticmethod
     def new_row_id() -> str:

@@ -46,6 +46,7 @@ from wows_bot.services.token_crypto import (
     TokenCipher,
     TokenCryptoError,
     TokenUndecryptableError,
+    snapshot_aad,
     token_aad,
 )
 from wows_bot.services.wg_auth import WgAuthError, WgAuthService
@@ -174,9 +175,9 @@ def test_schema_v6_to_v7_migration(tmp_path: Path) -> None:
 
     dbm = DatabaseManager(db_path).open()
     try:
-        assert SCHEMA_VERSION == 9
+        assert SCHEMA_VERSION == 10
         ver_rows = dbm.db.query("PRAGMA user_version")
-        assert int(ver_rows[0]["user_version"]) == 9
+        assert int(ver_rows[0]["user_version"]) == 10
         tables = {
             r["name"]
             for r in dbm.db.query("SELECT name FROM sqlite_master WHERE type='table'")
@@ -184,6 +185,8 @@ def test_schema_v6_to_v7_migration(tmp_path: Path) -> None:
         assert {
             "wg_authorizations",
             "wg_private_snapshots",
+            "wg_origin_authorizations",
+            "wg_origin_private_snapshots",
             "encyclopedia_ship_tags",
             "user_festive_preferences",
             "wg_account_stats_cache",
@@ -493,14 +496,15 @@ def test_desktop_and_discord_wg_openid_flows_and_staging_guard(tmp_path: Path) -
             )
             assert decrypted == "ROTATED_SERVER_TOKEN"
 
-        # Staging instance sharing the SAME DB cannot revoke prod row (403), but lists it read_only=True
+        # Staging instance sharing the SAME DB is origin-isolated: does NOT see prod's row
+        # (no false undecryptable status) and revoking on staging cannot touch prod's row.
         staging_settings = _make_settings(tmp_path, wg_auth_origin="staging")
         staging_wg = WGApiClient("test_wg_app_id", rate_per_sec=200.0)
         staging_svc = WgAuthService(staging_settings, WgAuthRepository(dbm), staging_wg)
         acc = container.accounts.get_account_by_email("captain@example.com")
         assert acc is not None
         listed = staging_svc.list_authorizations(owner_key=acc.binding_owner_id, fallback_owner_key=None)
-        assert len(listed) == 1 and listed[0]["read_only"] is True
+        assert listed == []
         with pytest.raises(WgAuthError) as rev_err:
             import asyncio
 
@@ -513,8 +517,10 @@ def test_desktop_and_discord_wg_openid_flows_and_staging_guard(tmp_path: Path) -
                     audit_actor_id="test",
                 )
             )
-        assert rev_err.value.status_code == 403
-        assert rev_err.value.code == "cross_origin_mutation_forbidden"
+        assert rev_err.value.status_code == 404
+        assert rev_err.value.code == "wg_authorization_not_found"
+        # Prod row remains completely untouched!
+        assert container.wg_auth.repo.get_by_wg_account("na", 1049454182) is not None
 
         # Discord DM ticket flow (anti-phishing H1): GET is non-mutating, POST /go sets wgflow cookie,
         # callback enforces cookie & emits a post-login confirm code requiring in-Discord `wws wgauth confirm <CODE>`
@@ -959,3 +965,640 @@ async def test_wg_login_nofollow_security_and_ticket_resilience(tmp_path: Path) 
         assert client.post(f"/api/v1/wg-auth/discord/{t2}/go", follow_redirects=False).status_code == 400
     finally:
         dbm2.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Shared-DB Prod + Staging Simultaneous Authorization (Separate Keyrings)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_prod_and_staging_coexist_with_separate_keyrings_on_shared_db(tmp_path: Path) -> None:
+    """Prod (prod-k1) and Staging (stg-k1) sharing one SQLite DB must stay active simultaneously."""
+    prod_key = f"prod-k1:{TEST_KEY_1}"
+    stg_key = f"stg-k1:{TEST_KEY_2}"
+    db_path = tmp_path / "wg_test.db"
+    dbm = DatabaseManager(db_path).open()
+
+    prod_settings = _make_settings(tmp_path, wg_auth_origin="prod", wg_token_keys=prod_key)
+    stg_settings = _make_settings(tmp_path, wg_auth_origin="staging", wg_token_keys=stg_key)
+    prod_wg = WGApiClient(prod_settings.wg_application_id, rate_per_sec=200.0)
+    stg_wg = WGApiClient(stg_settings.wg_application_id, rate_per_sec=200.0)
+
+    try:
+        prod_svc = WgAuthService(prod_settings, WgAuthRepository(dbm, origin="prod"), prod_wg)
+        stg_svc = WgAuthService(stg_settings, WgAuthRepository(dbm, origin="staging"), stg_wg)
+
+        owner_key = "app:shared-user"
+        aid = 1049454182
+        now = int(time.time())
+
+        async def _complete_desktop_auth(svc: WgAuthService, token_val: str, gold: int) -> dict:
+            verifier = f"verifier_{token_val}_" + "a" * 32
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+            with respx.mock(assert_all_called=True) as mock:
+                mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                    return_value=httpx.Response(
+                        200, json={"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/?ok=1"}}
+                    )
+                )
+                start = await svc.start_desktop_flow(
+                    app_account_id="shared-user",
+                    owner_key=owner_key,
+                    realm="na",
+                    code_challenge=challenge,
+                    local_redirect_port=51234,
+                )
+            with respx.mock(assert_all_called=True) as mock:
+                mock.post("https://api.worldofwarships.com/wows/account/info/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": {
+                                str(aid): {
+                                    "nickname": "Player_1159465670",
+                                    "private": {"port": [4179605456], "gold": gold, "credits": 1000, "free_xp": 500},
+                                }
+                            },
+                        },
+                    )
+                )
+                mock.post("https://api.worldoftanks.com/wot/auth/prolongate/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "data": {"access_token": f"ROTATED_{token_val}", "account_id": aid, "expires_at": now + 14 * 86400},
+                        },
+                    )
+                )
+                cb = await svc.handle_wg_callback(
+                    state=start["state"],
+                    raw_params={
+                        "status": "ok",
+                        "access_token": f"URL_{token_val}",
+                        "account_id": str(aid),
+                        "nickname": "Player_1159465670",
+                    },
+                )
+            ex_code = parse_qs(urlparse(cb["url"]).query)["exchange_code"][0]
+            return await svc.exchange_desktop_code(
+                caller_app_account_id="shared-user",
+                caller_owner_key=owner_key,
+                exchange_code=ex_code,
+                state=start["state"],
+                code_verifier=verifier,
+            )
+
+        # 1. Authorize on PROD -> prod works, staging sees [] (NOT undecryptable!)
+        prod_auth = await _complete_desktop_auth(prod_svc, "PROD_1", gold=1111)
+        assert prod_auth["status"] == "active"
+        assert prod_auth["origin"] == "prod"
+        assert stg_svc.list_authorizations(owner_key=owner_key) == []
+
+        # 2. Authorize on STAGING -> staging works AND prod STILL works!
+        stg_auth = await _complete_desktop_auth(stg_svc, "STG_1", gold=2222)
+        assert stg_auth["status"] == "active"
+        assert stg_auth["origin"] == "staging"
+
+        prod_list = prod_svc.list_authorizations(owner_key=owner_key)
+        stg_list = stg_svc.list_authorizations(owner_key=owner_key)
+        assert len(prod_list) == 1 and prod_list[0]["status"] == "active" and prod_list[0]["origin"] == "prod"
+        assert len(stg_list) == 1 and stg_list[0]["status"] == "active" and stg_list[0]["origin"] == "staging"
+
+        prod_port, prod_meta = await prod_svc.get_private_port_payload(
+            owner_key=owner_key, fallback_owner_key=None, realm="na", wg_account_id=aid
+        )
+        stg_port, stg_meta = await stg_svc.get_private_port_payload(
+            owner_key=owner_key, fallback_owner_key=None, realm="na", wg_account_id=aid
+        )
+        assert prod_port is not None and prod_port["gold"] == 1111 and prod_meta["mode"] == "authorized"
+        assert stg_port is not None and stg_port["gold"] == 2222 and stg_meta["mode"] == "authorized"
+
+        # Admin summary aggregates both origins accurately
+        summary = prod_svc.repo.admin_summary()
+        origins_seen = {item["origin"] for item in summary["by_status"]}
+        assert origins_seen == {"prod", "staging"}
+
+        # 3. Revoking on STAGING leaves PROD active & decryptable!
+        with respx.mock(assert_all_called=False) as mock:
+            mock.post("https://api.worldoftanks.com/wot/auth/logout/").mock(
+                return_value=httpx.Response(200, json={"status": "ok"})
+            )
+            await stg_svc.revoke_authorization(
+                owner_key=owner_key, fallback_owner_key=None, realm="na", wg_account_id=aid, audit_actor_id="u1"
+            )
+        assert stg_svc.list_authorizations(owner_key=owner_key) == []
+        prod_port_after, _ = await prod_svc.get_private_port_payload(
+            owner_key=owner_key, fallback_owner_key=None, realm="na", wg_account_id=aid
+        )
+        assert prod_port_after is not None and prod_port_after["gold"] == 1111
+    finally:
+        await prod_wg.aclose()
+        await stg_wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_v10_migration_backfills_legacy_staging_row_and_prod_reauth_recovers(tmp_path: Path) -> None:
+    """Upgrading a v9 DB where staging overwrote wg_authorizations preserves staging AND lets prod recover cleanly."""
+    from wows_bot.db.schema import (
+        MIGRATION_V1_SQL,
+        MIGRATION_V2_SQL,
+        MIGRATION_V3_SQL,
+        MIGRATION_V4_SQL,
+        MIGRATION_V5_SQL,
+        MIGRATION_V6_SQL,
+        MIGRATION_V7_SQL,
+        MIGRATION_V8_SQL,
+        MIGRATION_V9_SQL,
+    )
+
+    prod_key = f"prod-k1:{TEST_KEY_1}"
+    stg_key = f"stg-k1:{TEST_KEY_2}"
+    stg_cipher = TokenCipher.from_env_string(stg_key)
+    prod_cipher = TokenCipher.from_env_string(prod_key)
+
+    db_path = tmp_path / "wg_test.db"
+    conn = sqlite3.connect(str(db_path))
+    for stmt in (
+        *MIGRATION_V1_SQL,
+        *MIGRATION_V2_SQL,
+        *MIGRATION_V3_SQL,
+        *MIGRATION_V4_SQL,
+        *MIGRATION_V5_SQL,
+        *MIGRATION_V6_SQL,
+        *MIGRATION_V7_SQL,
+        *MIGRATION_V8_SQL,
+        *MIGRATION_V9_SQL,
+    ):
+        conn.execute(stmt)
+
+    now = int(time.time())
+    aid = 1049454182
+    legacy_stg_id = "legacy-stg-row"
+    t_kid, t_ct = stg_cipher.encrypt_str("STG_TOK", aad=token_aad(legacy_stg_id, "na", aid))
+    s_kid, s_ct = stg_cipher.encrypt_json(
+        {"port": [1001], "gold": 777, "credits": 10, "free_xp": 5, "nickname": "LegacyCap"},
+        aad=snapshot_aad(legacy_stg_id, "na", aid),
+    )
+    conn.execute(
+        """
+        INSERT INTO wg_authorizations (
+            id, origin, wg_application_id_hash, realm, wg_account_id, nickname,
+            owner_key, token_kid, token_ct, token_expires_at, token_gen, status,
+            last_used_at, last_prolonged_at, prolong_fail_count, first_invalid_at,
+            last_transferred_at, lease_owner, lease_until, created_at, updated_at
+        ) VALUES (?, 'staging', 'h', 'na', ?, 'LegacyCap', 'app:u1', ?, ?, ?, 1, 'active', ?, ?, 0, NULL, 0, '', 0, ?, ?)
+        """,
+        (legacy_stg_id, aid, t_kid, t_ct, now + 86400 * 10, now, now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO wg_private_snapshots (
+            realm, wg_account_id, authorization_id, payload_kid, payload_ct, ship_count, fetched_at
+        ) VALUES ('na', ?, ?, ?, ?, 1, ?)
+        """,
+        (aid, legacy_stg_id, s_kid, s_ct, now),
+    )
+    conn.execute("PRAGMA user_version = 9")
+    conn.commit()
+    conn.close()
+
+    # Open with v10 migration
+    dbm = DatabaseManager(db_path).open()
+    prod_settings = _make_settings(tmp_path, wg_auth_origin="prod", wg_token_keys=prod_key)
+    stg_settings = _make_settings(tmp_path, wg_auth_origin="staging", wg_token_keys=stg_key)
+    prod_wg = WGApiClient(prod_settings.wg_application_id, rate_per_sec=200.0)
+    stg_wg = WGApiClient(stg_settings.wg_application_id, rate_per_sec=200.0)
+    try:
+        prod_svc = WgAuthService(prod_settings, WgAuthRepository(dbm, origin="prod"), prod_wg)
+        stg_svc = WgAuthService(stg_settings, WgAuthRepository(dbm, origin="staging"), stg_wg)
+
+        # Staging works immediately from backfilled row + snapshot
+        stg_port, stg_meta = await stg_svc.get_private_port_payload(
+            owner_key="app:u1", fallback_owner_key=None, realm="na", wg_account_id=aid
+        )
+        assert stg_port is not None and stg_port["gold"] == 777 and stg_meta["mode"] == "authorized"
+
+        # Legacy non-prod row was moved OUT of wg_authorizations so even pre-v10 v0.0.7 prod sees []
+        assert dbm.db.query("SELECT * FROM wg_authorizations WHERE owner_key = 'app:u1'") == []
+        assert dbm.db.query("SELECT * FROM wg_private_snapshots WHERE realm = 'na' AND wg_account_id = ?", [aid]) == []
+        assert prod_svc.list_authorizations(owner_key="app:u1") == []
+
+        # Full desktop auth flow on prod succeeds cleanly alongside backfilled staging row
+        verifier = "verifier_prod_recover_" + "a" * 32
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("https://api.worldoftanks.com/wot/auth/login/").mock(
+                return_value=httpx.Response(
+                    200, json={"status": "ok", "data": {"location": "https://na.wargaming.net/id/openid/?ok=1"}}
+                )
+            )
+            start = await prod_svc.start_desktop_flow(
+                app_account_id="u1",
+                owner_key="app:u1",
+                realm="na",
+                code_challenge=challenge,
+                local_redirect_port=51234,
+            )
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("https://api.worldofwarships.com/wows/account/info/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            str(aid): {
+                                "nickname": "LegacyCap",
+                                "private": {"port": [2002], "gold": 999, "credits": 100, "free_xp": 50},
+                            }
+                        },
+                    },
+                )
+            )
+            mock.post("https://api.worldoftanks.com/wot/auth/prolongate/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {"access_token": "PROD_ROTATED_TOK", "account_id": aid, "expires_at": now + 14 * 86400},
+                    },
+                )
+            )
+            cb = await prod_svc.handle_wg_callback(
+                state=start["state"],
+                raw_params={"status": "ok", "access_token": "PROD_URL_TOK", "account_id": str(aid), "nickname": "LegacyCap"},
+            )
+        ex_code = parse_qs(urlparse(cb["url"]).query)["exchange_code"][0]
+        prod_ex = await prod_svc.exchange_desktop_code(
+            caller_app_account_id="u1",
+            caller_owner_key="app:u1",
+            exchange_code=ex_code,
+            state=start["state"],
+            code_verifier=verifier,
+        )
+        assert prod_ex["status"] == "active"
+        prod_port, _ = await prod_svc.get_private_port_payload(
+            owner_key="app:u1", fallback_owner_key=None, realm="na", wg_account_id=aid
+        )
+        assert prod_port is not None and prod_port["gold"] == 999
+
+        # And staging STILL works!
+        stg_port_after, _ = await stg_svc.get_private_port_payload(
+            owner_key="app:u1", fallback_owner_key=None, realm="na", wg_account_id=aid
+        )
+        assert stg_port_after is not None and stg_port_after["gold"] == 777
+
+        # Defense-in-depth: if a pre-v10 staging process writes a row into wg_authorizations AFTER migration,
+        # prod replacing it preserves/backfills that staging row into wg_origin_* first.
+        aid2 = 2049454182
+        late_stg_id = "late-legacy-stg-row"
+        lt_kid, lt_ct = stg_cipher.encrypt_str("LATE_STG_TOK", aad=token_aad(late_stg_id, "na", aid2))
+        ls_kid, ls_ct = stg_cipher.encrypt_json(
+            {"port": [3003], "gold": 555, "credits": 1, "free_xp": 2, "nickname": "LateCap"},
+            aad=snapshot_aad(late_stg_id, "na", aid2),
+        )
+        with dbm.db.transaction() as tx:
+            tx.execute(
+                """
+                INSERT INTO wg_authorizations (
+                    id, origin, wg_application_id_hash, realm, wg_account_id, nickname,
+                    owner_key, token_kid, token_ct, token_expires_at, token_gen, status,
+                    last_used_at, last_prolonged_at, prolong_fail_count, first_invalid_at,
+                    last_transferred_at, lease_owner, lease_until, created_at, updated_at
+                ) VALUES (?, 'staging', 'h', 'na', ?, 'LateCap', 'app:u1', ?, ?, ?, 1, 'active', ?, ?, 0, NULL, 0, '', 0, ?, ?)
+                """,
+                [late_stg_id, aid2, lt_kid, lt_ct, now + 86400 * 10, now, now, now, now],
+            )
+            tx.execute(
+                """
+                INSERT INTO wg_private_snapshots (
+                    realm, wg_account_id, authorization_id, payload_kid, payload_ct, ship_count, fetched_at
+                ) VALUES ('na', ?, ?, ?, ?, 1, ?)
+                """,
+                [aid2, late_stg_id, ls_kid, ls_ct, now],
+            )
+        new_prod_id = prod_svc.repo.new_row_id()
+        pt_kid, pt_ct = prod_cipher.encrypt_str("PROD_NEW_TOK", aad=token_aad(new_prod_id, "na", aid2))
+        saved_prod = prod_svc.repo.upsert_authorization(
+            row_id=new_prod_id,
+            origin="prod",
+            wg_application_id_hash=prod_settings.wg_application_id_hash,
+            realm="na",
+            wg_account_id=aid2,
+            nickname="LateCap",
+            owner_key="app:u1",
+            token_kid=pt_kid,
+            token_ct=pt_ct,
+            token_expires_at=now + 86400 * 14,
+        )
+        assert saved_prod.id == new_prod_id
+        assert prod_cipher.decrypt_str(
+            saved_prod.token_kid, saved_prod.token_ct, aad=token_aad(saved_prod.id, "na", aid2)
+        ) == "PROD_NEW_TOK"
+        # Late staging row was preserved into wg_origin_* and decrypts cleanly on staging!
+        late_stg_port, _ = await stg_svc.get_private_port_payload(
+            owner_key="app:u1", fallback_owner_key=None, realm="na", wg_account_id=aid2
+        )
+        assert late_stg_port is not None and late_stg_port["gold"] == 555
+    finally:
+        await prod_wg.aclose()
+        await stg_wg.aclose()
+        dbm.close()
+
+
+def test_link_discord_and_delete_account_sync_origin_scoped_auths(tmp_path: Path) -> None:
+    """Linking Discord rekeys both prod and staging rows; admin delete cleans synthetic rows from both."""
+    dbm = DatabaseManager(tmp_path / "sync_origins.db").open()
+    try:
+        accounts = AccountsRepository(dbm)
+        prod_repo = WgAuthRepository(dbm, origin="prod")
+        stg_repo = WgAuthRepository(dbm, origin="staging")
+        now = int(time.time())
+
+        acc = accounts.create_email_account(
+            email="dual@example.com", password_hash="h", display_name="Dual", email_verified=True, is_approved=True
+        )
+        synth = f"app:{acc.id}"
+        for repo, org in ((prod_repo, "prod"), (stg_repo, "staging")):
+            rid = repo.new_row_id()
+            repo.upsert_authorization(
+                row_id=rid, origin=org, wg_application_id_hash="h", realm="na", wg_account_id=5050,
+                nickname="DualCap", owner_key=synth, token_kid=f"{org}-k1", token_ct="ct",
+                token_expires_at=now + 86400,
+            )
+            repo.upsert_snapshot(
+                realm="na", wg_account_id=5050, authorization_id=rid,
+                payload_kid=f"{org}-k1", payload_ct="sct", ship_count=1,
+            )
+
+        accounts.link_discord_account(
+            app_account_id=acc.id, discord_user_id="disc-999", discord_username="Dual#1", avatar_url=""
+        )
+        assert prod_repo.get_for_owner("disc-999", "na", 5050) is not None
+        assert stg_repo.get_for_owner("disc-999", "na", 5050) is not None
+        assert prod_repo.get_for_owner(synth, "na", 5050) is None
+        assert stg_repo.get_for_owner(synth, "na", 5050) is None
+
+        # Separate unlinked account deleted by admin cleans both prod & staging synthetic rows + snapshots
+        acc2 = accounts.create_email_account(
+            email="del@example.com", password_hash="h", display_name="Del", email_verified=True, is_approved=True
+        )
+        synth2 = f"app:{acc2.id}"
+        for repo, org in ((prod_repo, "prod"), (stg_repo, "staging")):
+            rid = repo.new_row_id()
+            repo.upsert_authorization(
+                row_id=rid, origin=org, wg_application_id_hash="h", realm="eu", wg_account_id=6060,
+                nickname="DelCap", owner_key=synth2, token_kid=f"{org}-k1", token_ct="ct",
+                token_expires_at=now + 86400,
+            )
+            repo.upsert_snapshot(
+                realm="eu", wg_account_id=6060, authorization_id=rid,
+                payload_kid=f"{org}-k1", payload_ct="sct", ship_count=1,
+            )
+
+        accounts.delete_account_admin(acc2.id, admin_actor="admin")
+        assert prod_repo.get_by_wg_account("eu", 6060) is None
+        assert stg_repo.get_by_wg_account("eu", 6060) is None
+        assert prod_repo.get_snapshot("eu", 6060) is None
+        assert stg_repo.get_snapshot("eu", 6060) is None
+        # Discord-linked rows for acc1 are strictly preserved in both tables!
+        assert prod_repo.get_by_wg_account("na", 5050) is not None
+        assert stg_repo.get_by_wg_account("na", 5050) is not None
+    finally:
+        dbm.close()
+
+
+def test_v10_triggers_sync_legacy_v007_mutations_and_binding_protection(tmp_path: Path) -> None:
+    """SQLite triggers keep wg_origin_* synced even on v0.0.7 raw mutations; staging can't hijack prod bindings."""
+    dbm = DatabaseManager(tmp_path / "triggers_and_bindings.db").open()
+    try:
+        accounts = AccountsRepository(dbm)
+        repo = Repository(dbm)
+        prod_repo = WgAuthRepository(dbm, origin="prod")
+        stg_repo = WgAuthRepository(dbm, origin="staging")
+        now = int(time.time())
+
+        # 1. Simulate a v0.0.7 prod process linking Discord via raw UPDATE app_accounts (no v10 app code)
+        acc = accounts.create_email_account(
+            email="legacy_link@example.com", password_hash="h", display_name="LegacyLink", email_verified=True, is_approved=True
+        )
+        synth = f"app:{acc.id}"
+        stg_rid = stg_repo.new_row_id()
+        stg_repo.upsert_authorization(
+            row_id=stg_rid, origin="staging", wg_application_id_hash="h", realm="na", wg_account_id=7070,
+            nickname="TrigCap", owner_key=synth, token_kid="stg-k1", token_ct="ct", token_expires_at=now + 86400,
+        )
+        with dbm.db.transaction() as tx:
+            tx.execute(
+                "UPDATE app_accounts SET discord_user_id = 'disc-v007', updated_at = ? WHERE id = ?",
+                [now, acc.id],
+            )
+        assert stg_repo.get_for_owner("disc-v007", "na", 7070) is not None
+        assert stg_repo.get_for_owner(synth, "na", 7070) is None
+        # Subsequent unlink leaves the credential with Discord, not app:<id>
+        with dbm.db.transaction() as tx:
+            tx.execute("UPDATE app_accounts SET discord_user_id = NULL, updated_at = ? WHERE id = ?", [now, acc.id])
+        assert stg_repo.get_for_owner(synth, "na", 7070) is None
+        assert stg_repo.get_for_owner("disc-v007", "na", 7070) is not None
+
+        # 2. Simulate a v0.0.7 prod process deleting an app_account via raw DELETE FROM app_accounts
+        acc_del = accounts.create_email_account(
+            email="legacy_del@example.com", password_hash="h", display_name="LegacyDel", email_verified=True, is_approved=True
+        )
+        synth_del = f"app:{acc_del.id}"
+        stg_rid2 = stg_repo.new_row_id()
+        stg_repo.upsert_authorization(
+            row_id=stg_rid2, origin="staging", wg_application_id_hash="h", realm="eu", wg_account_id=8080,
+            nickname="DelTrigCap", owner_key=synth_del, token_kid="stg-k1", token_ct="ct", token_expires_at=now + 86400,
+        )
+        stg_repo.upsert_snapshot(
+            realm="eu", wg_account_id=8080, authorization_id=stg_rid2, payload_kid="stg-k1", payload_ct="sct", ship_count=2
+        )
+        with dbm.db.transaction() as tx:
+            tx.execute("DELETE FROM app_accounts WHERE id = ?", [acc_del.id])
+        assert stg_repo.get_by_wg_account("eu", 8080) is None
+        assert stg_repo.get_snapshot("eu", 8080) is None
+
+        # 3. Cross-origin binding protection: staging cannot steal user_bindings from an active prod owner
+        prod_rid = prod_repo.new_row_id()
+        prod_repo.upsert_authorization(
+            row_id=prod_rid, origin="prod", wg_application_id_hash="h", realm="na", wg_account_id=9090,
+            nickname="ProdOwner", owner_key="disc-prod-owner", token_kid="prod-k1", token_ct="ct",
+            token_expires_at=now + 86400,
+        )
+        assert prod_repo.claim_verified_binding(
+            owner_key="disc-prod-owner", realm="na", wg_account_id=9090, nickname="ProdOwner", make_default=True
+        ) is True
+        # Different user on staging tries to claim binding for the same WG account -> blocked!
+        assert stg_repo.claim_verified_binding(
+            owner_key="disc-stg-other", realm="na", wg_account_id=9090, nickname="ProdOwner", make_default=True
+        ) is False
+        owner_bindings = repo.list_bindings("disc-prod-owner")
+        assert [(b.realm, b.account_id) for b in owner_bindings] == [("na", 9090)]
+        assert repo.list_bindings("disc-stg-other") == []
+
+        # Squatter with two bindings loses default binding -> remaining binding is promoted to is_default=1
+        repo.bind_account(discord_user_id="disc-squatter", realm="na", account_id=22222, nickname="OwnShip")
+        repo.bind_account(discord_user_id="disc-squatter", realm="na", account_id=11111, nickname="Squatted")
+        assert repo.get_default_binding("disc-squatter") is not None
+        assert repo.get_default_binding("disc-squatter").account_id == 11111  # type: ignore[union-attr]
+        assert prod_repo.claim_verified_binding(
+            owner_key="disc-real-owner", realm="na", wg_account_id=11111, nickname="Squatted", make_default=True
+        ) is True
+        squatter_left = repo.list_bindings("disc-squatter")
+        assert len(squatter_left) == 1 and squatter_left[0].account_id == 22222 and squatter_left[0].is_default is True
+    finally:
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_private_port_transfer_race_concurrent_commit_and_maintenance_default(tmp_path: Path) -> None:
+    """Ownership transfer never leaks private data; concurrent first commit raises 409; maintenance default resolves properly."""
+    prod_key = f"prod-k1:{TEST_KEY_1}"
+    stg_key = f"stg-k1:{TEST_KEY_2}"
+    db_path = tmp_path / "race_and_maint.db"
+    dbm = DatabaseManager(db_path).open()
+
+    # Leave wg_auth_maintenance_enabled=None (real Docker Compose default!)
+    prod_settings = _make_settings(tmp_path, wg_auth_origin="prod", wg_token_keys=prod_key).model_copy(
+        update={"wg_auth_maintenance_enabled": None}
+    )
+    stg_settings = _make_settings(tmp_path, wg_auth_origin="staging", wg_token_keys=stg_key).model_copy(
+        update={"wg_auth_maintenance_enabled": None}
+    )
+    prod_wg = WGApiClient(prod_settings.wg_application_id, rate_per_sec=200.0)
+    stg_wg = WGApiClient(stg_settings.wg_application_id, rate_per_sec=200.0)
+
+    try:
+        prod_svc = WgAuthService(prod_settings, WgAuthRepository(dbm, origin="prod"), prod_wg)
+        stg_svc = WgAuthService(stg_settings, WgAuthRepository(dbm, origin="staging"), stg_wg)
+        assert prod_svc.cipher is not None
+
+        now = int(time.time())
+        aid = 445566
+        rid = prod_svc.repo.new_row_id()
+        kid, ct = prod_svc.cipher.encrypt_str("OWNER_A_TOK", aad=token_aad(rid, "na", aid))
+        row_a = prod_svc.repo.upsert_authorization(
+            row_id=rid,
+            origin="prod",
+            wg_application_id_hash=prod_settings.wg_application_id_hash,
+            realm="na",
+            wg_account_id=aid,
+            nickname="RaceCap",
+            owner_key="owner-A",
+            token_kid=kid,
+            token_ct=ct,
+            token_expires_at=now + 3 * 86400,  # < 7 days so due for prolong
+        )
+        # 1. Resolved maintenance flag works when wg_auth_maintenance_enabled=None
+        assert prod_svc.serialize_authorization(row_a)["keep_alive"] is True
+        stg_row = stg_svc.repo.upsert_authorization(
+            row_id=stg_svc.repo.new_row_id(),
+            origin="staging",
+            wg_application_id_hash=stg_settings.wg_application_id_hash,
+            realm="na",
+            wg_account_id=aid,
+            nickname="RaceCap",
+            owner_key="owner-A",
+            token_kid="stg-k1",
+            token_ct="ct",
+            token_expires_at=now + 3 * 86400,
+        )
+        assert stg_svc.serialize_authorization(stg_row)["keep_alive"] is False
+        # Prod maintenance tick actually runs and prolongs when wg_auth_maintenance_enabled is None!
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("https://api.worldoftanks.com/wot/auth/prolongate/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {"access_token": "OWNER_A_PROLONGED", "account_id": aid, "expires_at": now + 14 * 86400},
+                    },
+                )
+            )
+            tick_stats = await prod_svc.run_maintenance_tick()
+            assert tick_stats["prolonged"] == 1
+        # Staging tick is a no-op when wg_auth_maintenance_enabled is None
+        stg_tick = await stg_svc.run_maintenance_tick()
+        assert stg_tick["prolonged"] == 0
+
+        # 2. Concurrent first-time commit with different row_id raises ValueError (409 wg_auth_retry_required)
+        other_rid = prod_svc.repo.new_row_id()
+        with pytest.raises(ValueError, match="row_id_changed_during_commit"):
+            prod_svc.repo.upsert_authorization(
+                row_id=other_rid,
+                origin="prod",
+                wg_application_id_hash=prod_settings.wg_application_id_hash,
+                realm="na",
+                wg_account_id=aid,
+                nickname="RaceCap",
+                owner_key="owner-A",
+                token_kid=kid,
+                token_ct=ct,
+                token_expires_at=now + 14 * 86400,
+                expected_existing_row_id=None,
+            )
+
+        # 3. Ownership transfer race: owner-A had a stale snapshot; while owner-A's foreground refresh
+        # runs (407 INVALID_ACCESS_TOKEN on old token), row transfers to owner-B reusing `rid`.
+        # Owner-A MUST NOT receive owner-B's fresh data OR stale snapshot fallback!
+        row_a_cur = prod_svc.repo.get_by_id(rid)
+        assert row_a_cur is not None
+        s_kid, s_ct = prod_svc.cipher.encrypt_json(
+            {"port": [111], "gold": 100, "credits": 0, "free_xp": 0, "nickname": "RaceCap"},
+            aad=snapshot_aad(rid, "na", aid),
+        )
+        old_snap = prod_svc.repo.upsert_snapshot(
+            realm="na", wg_account_id=aid, authorization_id=rid, payload_kid=s_kid, payload_ct=s_ct, ship_count=1
+        )
+        assert old_snap is not None
+        with dbm.db.transaction() as tx:
+            tx.execute(
+                "UPDATE wg_private_snapshots SET fetched_at = ? WHERE realm = 'na' AND wg_account_id = ?",
+                [now - 600, aid],
+            )
+        old_snap = prod_svc.repo.get_snapshot("na", aid)
+        assert old_snap is not None
+
+        def _wg_407_during_transfer(_request: httpx.Request) -> httpx.Response:
+            # Transfer row to owner-B in-flight (reusing rid, bumping token_gen)
+            b_kid, b_ct = prod_svc.cipher.encrypt_str("OWNER_B_SECRET_TOK", aad=token_aad(rid, "na", aid))
+            prod_svc.repo.upsert_authorization(
+                row_id=rid,
+                origin="prod",
+                wg_application_id_hash=prod_settings.wg_application_id_hash,
+                realm="na",
+                wg_account_id=aid,
+                nickname="RaceCap",
+                owner_key="owner-B",
+                token_kid=b_kid,
+                token_ct=b_ct,
+                token_expires_at=now + 14 * 86400,
+                is_transfer=True,
+                expected_existing_row_id=rid,
+            )
+            return httpx.Response(
+                200,
+                json={"status": "error", "error": {"code": 407, "message": "INVALID_ACCESS_TOKEN"}},
+            )
+
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("https://api.worldofwarships.com/wows/account/info/").mock(side_effect=_wg_407_during_transfer)
+            payload_a, meta_a = await prod_svc._fetch_and_save_private_port(
+                row=row_a_cur,
+                realm="na",
+                wg_account_id=aid,
+                force_refresh=True,
+                decrypted_snap={"port": [111], "gold": 100},
+                snap=old_snap,
+                priority=0,
+                allowed_owner_keys={"owner-A"},
+            )
+        assert payload_a is None
+        assert meta_a["mode"] == "approximate"
+        assert meta_a["auth_status"] == "revoked"
+    finally:
+        await prod_wg.aclose()
+        await stg_wg.aclose()
+        dbm.close()
