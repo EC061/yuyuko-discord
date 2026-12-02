@@ -185,6 +185,18 @@ function RatingBadgeCell({
         </div>
       );
     }
+    if (p.stats_status === "ok") {
+      return (
+        <div
+          className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
+          style={badgeStyle}
+          title={zh ? "暂无随机战历史数据" : "No random battle history"}
+        >
+          <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>–</span>
+          <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "新号" : "New"}</span>
+        </div>
+      );
+    }
     return (
       <div
         className={`${base} bg-[var(--bg-subtle)] animate-pulse`}

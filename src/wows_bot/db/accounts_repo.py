@@ -1802,11 +1802,11 @@ class AccountsRepository:
     def delete_player_match_scores(self, realm: str, account_id: int) -> int:
         """Purge stored score observations for a player whose profile is hidden."""
         with self.db.transaction() as tx:
-            cur = tx.execute(
+            tx.execute(
                 "DELETE FROM radar_player_match_scores WHERE realm = ? AND account_id = ?",
                 [realm, int(account_id)],
             )
-            return int(cur.rowcount or 0)
+            return int(tx.query("SELECT changes() AS c")[0]["c"])
 
     def get_player_match_scores(
         self,

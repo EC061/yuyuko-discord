@@ -555,20 +555,50 @@ class WGApiClient:
                 seen.add(low)
                 cleaned.append(name)
 
+        _SEARCH_VALIDATION_MESSAGES = frozenset(
+            {
+                "INVALID_SEARCH",
+                "NOT_ENOUGH_SEARCH_LENGTH",
+                "SEARCH_NOT_SPECIFIED",
+                "SEARCH_LIST_LIMIT_EXCEEDED",
+            }
+        )
         result: dict[str, dict[str, Any]] = {}
-        for i in range(0, len(cleaned), 100):
-            chunk = cleaned[i : i + 100]
-            data = await self._get(
-                realm,
-                "/account/list/",
-                {"search": ",".join(chunk), "type": "exact"},
-                priority=priority,
-            )
+
+        async def _resolve_chunk(chunk: list[str]) -> None:
+            if not chunk:
+                return
+            try:
+                data = await self._get(
+                    realm,
+                    "/account/list/",
+                    {"search": ",".join(chunk), "type": "exact"},
+                    priority=priority,
+                )
+            except WGApiError as exc:
+                # Only bisect on confirmed search-input validation errors so one malformed/short
+                # nickname doesn't poison the lobby; never bisect/swallow auth, IP, or 504 errors.
+                is_validation_err = (
+                    exc.code in (402, 407)
+                    and exc.wg_message in _SEARCH_VALIDATION_MESSAGES
+                )
+                if not is_validation_err:
+                    raise
+                if len(chunk) == 1:
+                    return
+                mid = len(chunk) // 2
+                await _resolve_chunk(chunk[:mid])
+                await _resolve_chunk(chunk[mid:])
+                return
+
             if isinstance(data, list):
                 for entry in data:
                     nick = str(entry.get("nickname") or "")
                     if nick:
                         result[nick.lower()] = entry
+
+        for i in range(0, len(cleaned), 100):
+            await _resolve_chunk(cleaned[i : i + 100])
         return result
 
     async def get_accounts_info_batch(
