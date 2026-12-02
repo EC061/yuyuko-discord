@@ -291,7 +291,7 @@ async def wg_auth_list(
         out.append(
             container.wg_auth.serialize_authorization(
                 row,
-                snapshot_fetched_at=snap.fetched_at if snap else None,
+                snapshot_fetched_at=snap.fetched_at if (snap and snap.authorization_id == row.id) else None,
                 verified_binding=(row.realm, row.wg_account_id) in bindings,
             )
         )
@@ -350,7 +350,10 @@ async def wg_auth_manual_prolong(
     return {
         "outcome": outcome,
         "error_code": err_code,
-        "authorization": svc.serialize_authorization(updated, snapshot_fetched_at=snap.fetched_at if snap else None),
+        "authorization": svc.serialize_authorization(
+            updated,
+            snapshot_fetched_at=snap.fetched_at if (snap and snap.authorization_id == updated.id) else None,
+        ),
     }
 
 
@@ -365,7 +368,7 @@ async def admin_wg_auth_summary(
     return {
         "enabled": container.wg_auth.enabled,
         "origin": container.settings.wg_auth_origin,
-        "maintenance_enabled": container.settings.wg_auth_maintenance_enabled,
+        "maintenance_enabled": container.settings.resolved_wg_auth_maintenance_enabled,
         "primary_kid": container.wg_auth.cipher.primary_kid if container.wg_auth.cipher else None,
         "summary": container.wg_auth.repo.admin_summary(),
     }
