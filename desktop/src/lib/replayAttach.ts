@@ -9,6 +9,7 @@ import {
 import type {
   Lang,
   LiveMatch,
+  MatchCoverage,
   MatchReplayScanState,
   MatchSummaryItem,
   ReplayMatchQuery,
@@ -21,6 +22,7 @@ import type {
 
 export const AUTO_SCAN_REPLAY_STORAGE_KEY = "wows_postgame_auto_scan_replay";
 const TERMINAL_MATCHES_STORAGE_KEY = "wows_replay_terminal_matches_v1";
+const CONCLUDED_UNAVAILABLE_STORAGE_KEY = "wows_replay_concluded_unavailable_v1";
 
 /** Progressive backoff schedule after battle end / summary generation (~30 min total horizon). */
 export const AUTO_SCAN_BACKOFF_MS = [
@@ -83,6 +85,30 @@ function saveTerminalMatches(ids: Set<string>): void {
   }
 }
 
+function loadConcludedUnavailableMatches(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(CONCLUDED_UNAVAILABLE_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((x): x is string => typeof x === "string").slice(-50));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveConcludedUnavailableMatches(ids: Set<string>): void {
+  try {
+    if (ids.size === 0) {
+      window.localStorage.removeItem(CONCLUDED_UNAVAILABLE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(CONCLUDED_UNAVAILABLE_STORAGE_KEY, JSON.stringify([...ids].slice(-50)));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 export function buildReplayQuery(match: LiveMatch): ReplayMatchQuery | null {
   if (!match || !Array.isArray(match.players) || match.players.length === 0) return null;
   const self = match.players.find((p) => p.is_self);
@@ -138,6 +164,68 @@ export function computeReplayUpgradeDiff(
   };
 }
 
+function hasOwnReplayEarnings(match: LiveMatch): boolean {
+  const selfP = (match.players || []).find((p) => p.is_self);
+  return Boolean(selfP && (selfP.earned_credits != null || selfP.earned_xp != null));
+}
+
+function shouldClearLocalUnavailableOnReplay(match: LiveMatch): boolean {
+  if (match.coverage?.result_source !== "replay") return false;
+  if (match.coverage.local_replay_unavailable) return false;
+  if (match.coverage.replay_source === "squad_shared" && !hasOwnReplayEarnings(match)) {
+    return false;
+  }
+  return true;
+}
+
+function mergeConcludedCoverage(
+  curCov: MatchCoverage | undefined,
+  nextCov: MatchCoverage
+): MatchCoverage {
+  if (!curCov) return nextCov;
+  if (nextCov.result_source === "replay") {
+    if (
+      nextCov.local_replay_unavailable === undefined &&
+      curCov.local_replay_unavailable &&
+      nextCov.replay_source === "squad_shared"
+    ) {
+      return {
+        ...nextCov,
+        local_replay_unavailable: true,
+        local_replay_unavailable_reason: curCov.local_replay_unavailable_reason,
+        local_replay_file_name: curCov.local_replay_file_name,
+      };
+    }
+    return nextCov;
+  }
+  const keepUnavailable =
+    curCov.local_replay_unavailable && nextCov.local_replay_unavailable === undefined;
+  const isUnavailable = Boolean(nextCov.local_replay_unavailable || keepUnavailable);
+  if (!isUnavailable) return nextCov;
+  return {
+    ...nextCov,
+    ...(keepUnavailable
+      ? {
+          local_replay_unavailable: true,
+          local_replay_unavailable_reason: curCov.local_replay_unavailable_reason,
+          local_replay_file_name: curCov.local_replay_file_name,
+        }
+      : {}),
+    pending_teammate_replays:
+      nextCov.pending_teammate_replays !== undefined
+        ? nextCov.pending_teammate_replays
+        : curCov.pending_teammate_replays,
+    pending_teammate_count:
+      nextCov.pending_teammate_count !== undefined
+        ? nextCov.pending_teammate_count
+        : curCov.pending_teammate_count,
+    teammate_wait_until:
+      nextCov.teammate_wait_until !== undefined
+        ? nextCov.teammate_wait_until
+        : curCov.teammate_wait_until,
+  };
+}
+
 /** Anti-downgrade merge: never let a stale WG-only response overwrite a replay-backed match of the same ID. */
 export function mergeMatchPreferReplay(cur: LiveMatch | null, next: LiveMatch): LiveMatch {
   if (!cur || cur.id !== next.id) return next;
@@ -146,7 +234,9 @@ export function mergeMatchPreferReplay(cur: LiveMatch | null, next: LiveMatch): 
   if (curHasReplay && !nextHasReplay) {
     return cur;
   }
-  return next;
+  const mergedCov = mergeConcludedCoverage(cur.coverage, next.coverage);
+  if (mergedCov === next.coverage) return next;
+  return { ...next, coverage: mergedCov };
 }
 
 /** Atomically project updated post-game fields into the left sidebar match history rail. */
@@ -166,7 +256,7 @@ export function projectMatchIntoHistory(
       ended_at: updated.ended_at,
       status: updated.status,
       outcome: updated.outcome,
-      coverage: updated.coverage,
+      coverage: mergeConcludedCoverage(item.coverage, updated.coverage),
       summary: updated.summary,
     };
   });
@@ -278,12 +368,18 @@ export function useReplayAttach({
   pushLog,
 }: UseReplayAttachOptions) {
   const [scanStates, setScanStates] = useState<Record<string, MatchReplayScanState>>({});
+  const [concludedUnavailableIds, setConcludedUnavailableIds] = useState<Set<string>>(() =>
+    loadConcludedUnavailableMatches()
+  );
 
   const sessionGenRef = useRef<number>(1);
   const trackedRef = useRef<Map<string, TrackedMatch>>(new Map());
   const terminalMatchesRef = useRef<Set<string>>(loadTerminalMatches());
+  const concludedUnavailableRef = useRef<Set<string>>(loadConcludedUnavailableMatches());
+  const unavailableRetryTimersRef = useRef<Map<string, number>>(new Map());
   const autoPausedUntilRef = useRef<number>(0);
   const serverUnsupportedRef = useRef<boolean>(false);
+  const unavailableUnsupportedRef = useRef<boolean>(false);
 
   const pathStatusRef = useRef(pathStatus);
   pathStatusRef.current = pathStatus;
@@ -351,6 +447,165 @@ export function useReplayAttach({
     terminalMatchesRef.current.add(matchId);
     saveTerminalMatches(terminalMatchesRef.current);
   }, []);
+
+  const markConcludedUnavailable = useCallback((matchId: string) => {
+    if (!concludedUnavailableRef.current.has(matchId)) {
+      concludedUnavailableRef.current.add(matchId);
+      saveConcludedUnavailableMatches(concludedUnavailableRef.current);
+      setConcludedUnavailableIds(new Set(concludedUnavailableRef.current));
+    }
+  }, []);
+
+  const clearUnavailableRetryTimer = useCallback((matchId: string) => {
+    const tid = unavailableRetryTimersRef.current.get(matchId);
+    if (tid !== undefined) {
+      window.clearTimeout(tid);
+      unavailableRetryTimersRef.current.delete(matchId);
+    }
+  }, []);
+
+  const clearConcludedUnavailable = useCallback(
+    (matchId: string) => {
+      clearUnavailableRetryTimer(matchId);
+      if (concludedUnavailableRef.current.has(matchId)) {
+        concludedUnavailableRef.current.delete(matchId);
+        saveConcludedUnavailableMatches(concludedUnavailableRef.current);
+        setConcludedUnavailableIds(new Set(concludedUnavailableRef.current));
+      }
+    },
+    [clearUnavailableRetryTimer]
+  );
+
+  const syncReplayUnavailableToServer = useCallback(
+    async (
+      entry: TrackedMatch,
+      fileName: string | null,
+      filePath: string | null,
+      gen: number,
+      retryAttempt = 0
+    ) => {
+      const matchId = entry.match.id;
+      if (gen !== sessionGenRef.current) return;
+      if (unavailableUnsupportedRef.current || serverUnsupportedRef.current) return;
+      if (shouldClearLocalUnavailableOnReplay(entry.match)) return;
+
+      const scheduleQuietRetry = () => {
+        const retryDelays = [15_000, 60_000];
+        if (retryAttempt >= retryDelays.length || gen !== sessionGenRef.current) return;
+        clearUnavailableRetryTimer(matchId);
+        const tid = window.setTimeout(() => {
+          unavailableRetryTimersRef.current.delete(matchId);
+          if (gen !== sessionGenRef.current) return;
+          void syncReplayUnavailableToServer(entry, fileName, filePath, gen, retryAttempt + 1);
+        }, retryDelays[retryAttempt]);
+        unavailableRetryTimersRef.current.set(matchId, tid);
+      };
+
+      try {
+        const res = await apiRequest<{ match?: LiveMatch; detail?: string }>(
+          "POST",
+          `/api/v1/radar/matches/${matchId}/replay-unavailable`,
+          {
+            reason: "replay_incomplete_no_results",
+            ...(fileName ? { file_name: fileName } : {}),
+          }
+        );
+        if (gen !== sessionGenRef.current) return;
+        if (res.status === 404 && res.body?.detail === "Not Found") {
+          unavailableUnsupportedRef.current = true;
+          clearUnavailableRetryTimer(matchId);
+          return;
+        }
+        if (res.status === 429 || res.status >= 500) {
+          scheduleQuietRetry();
+          return;
+        }
+        clearUnavailableRetryTimer(matchId);
+        if (res.ok && res.body?.match) {
+          const merged = mergeMatchPreferReplay(entry.match, res.body.match);
+          entry.match = merged;
+          onMatchUpgradedRef.current(merged);
+          if (merged.coverage?.result_source === "replay") {
+            if (shouldClearLocalUnavailableOnReplay(merged)) {
+              clearConcludedUnavailable(matchId);
+            }
+            return;
+          }
+          const waitingTeammates = merged.coverage?.pending_teammate_replays || [];
+          const waitingCount =
+            merged.coverage?.pending_teammate_count ?? waitingTeammates.length;
+          const waitUntil = merged.coverage?.teammate_wait_until ?? null;
+          setMatchState(
+            matchId,
+            {
+              phase: "incomplete-replay",
+              fileName,
+              filePath,
+              awaitingBattleEnd: false,
+              stillWriting: false,
+              waitingTeammates,
+              waitingCount,
+              waitUntil,
+            },
+            gen
+          );
+        }
+      } catch {
+        scheduleQuietRetry();
+      }
+    },
+    [clearConcludedUnavailable, clearUnavailableRetryTimer, setMatchState]
+  );
+
+  const concludeLocalIncompleteReplay = useCallback(
+    (
+      entry: TrackedMatch,
+      fileName: string | null,
+      filePath: string | null,
+      gen: number,
+      notifyLog = false
+    ) => {
+      const matchId = entry.match.id;
+      clearTimer(entry);
+      markTerminal(matchId);
+      markConcludedUnavailable(matchId);
+
+      if (notifyLog) {
+        const zh = langRef.current === "zh";
+        pushLogRef.current(
+          zh
+            ? `ℹ️ 本机回放${fileName ? ` (${fileName})` : ""}缺少战后结算块，已结束本机扫描。`
+            : `ℹ️ Local replay${fileName ? ` (${fileName})` : ""} has no post-battle block; local scan concluded.`
+        );
+      }
+
+      if (entry.match.coverage?.result_source !== "replay") {
+        // Optimistically show concluded state immediately while syncing with the server.
+        const waitingTeammates = entry.match.coverage?.pending_teammate_replays || [];
+        const waitingCount =
+          entry.match.coverage?.pending_teammate_count ?? waitingTeammates.length;
+        const waitUntil = entry.match.coverage?.teammate_wait_until ?? null;
+        setMatchState(
+          matchId,
+          {
+            phase: "incomplete-replay",
+            fileName,
+            filePath,
+            awaitingBattleEnd: false,
+            stillWriting: false,
+            waitingTeammates,
+            waitingCount,
+            waitUntil,
+          },
+          gen
+        );
+      }
+
+      // Sync to the server without holding entry.inFlight so manual file picks are never blocked.
+      void syncReplayUnavailableToServer(entry, fileName, filePath, gen, 0);
+    },
+    [clearTimer, markConcludedUnavailable, markTerminal, setMatchState, syncReplayUnavailableToServer]
+  );
 
   const uploadFoundOutcome = useCallback(
     async (
@@ -424,6 +679,7 @@ export function useReplayAttach({
         entry.match = updated;
         entry.lastError = undefined;
         entry.uploadedFingerprints.add(found.fingerprint);
+        clearConcludedUnavailable(entry.match.id);
         clearTimer(entry);
         onMatchUpgradedRef.current(updated);
         if (alreadyApplied) {
@@ -566,6 +822,11 @@ export function useReplayAttach({
 
       try {
         if (gen !== sessionGenRef.current) return;
+        // Guard against a teammate's squad_shared replay arriving over WS while the local scan ran.
+        if (mode === "auto" && entry.match.coverage?.result_source === "replay") {
+          clearTimer(entry);
+          return;
+        }
 
         if (outcome.status === "found") {
           const uploadRes = await uploadFoundOutcome(
@@ -616,19 +877,18 @@ export function useReplayAttach({
 
         // outcome.status === "failed"
         if (outcome.reason === "replay_incomplete_no_results") {
-          markTerminal(matchId);
-          setMatchState(
-            matchId,
-            {
-              phase: "incomplete-replay",
-              fileName: outcome.file_name,
-              filePath: outcome.replay_path,
-              awaitingBattleEnd: false,
-              stillWriting: false,
-            },
-            gen
-          );
-          return;
+          if (outcome.terminal) {
+            concludeLocalIncompleteReplay(
+              entry,
+              outcome.file_name,
+              outcome.replay_path,
+              gen,
+              mode === "manual"
+            );
+            return;
+          }
+          // Non-terminal incomplete match (e.g. wide-window rematch from hours earlier):
+          // never conclude this match permanently; fall through to retry / not-found handling.
         }
 
         if (outcome.reason === "wows_path_missing") {
@@ -711,14 +971,89 @@ export function useReplayAttach({
         entry.inFlight = false;
       }
     },
-    [clearTimer, markTerminal, scheduleEntryTimer, setMatchState, uploadFoundOutcome]
+    [clearTimer, concludeLocalIncompleteReplay, markTerminal, scheduleEntryTimer, setMatchState, uploadFoundOutcome]
   );
 
   const registerMatch = useCallback(
     (match: LiveMatch) => {
-      ensureTracked(match);
+      const entry = ensureTracked(match);
+      if (match.coverage?.result_source === "replay") {
+        if (shouldClearLocalUnavailableOnReplay(match)) {
+          clearConcludedUnavailable(match.id);
+        } else if (match.coverage.local_replay_unavailable) {
+          markConcludedUnavailable(match.id);
+        }
+        if (entry) clearTimer(entry);
+        return;
+      }
+      if (match.coverage?.local_replay_unavailable) {
+        if (entry) clearTimer(entry);
+        markTerminal(match.id);
+        markConcludedUnavailable(match.id);
+        const hasWaitUpdate =
+          match.coverage.pending_teammate_replays !== undefined ||
+          match.coverage.pending_teammate_count !== undefined ||
+          match.coverage.teammate_wait_until !== undefined;
+        if (hasWaitUpdate) {
+          const waitingTeammates = match.coverage.pending_teammate_replays || [];
+          const waitingCount =
+            match.coverage.pending_teammate_count ?? waitingTeammates.length;
+          const waitUntil = match.coverage.teammate_wait_until ?? null;
+          setScanStates((prev) => {
+            const cur = prev[match.id];
+            if (cur && cur.phase === "incomplete-replay" && !cur.stillWriting && !cur.awaitingBattleEnd) {
+              const sameList =
+                (cur.waitingTeammates || []).length === waitingTeammates.length &&
+                (cur.waitingTeammates || []).every((name, idx) => name === waitingTeammates[idx]) &&
+                (cur.waitingCount ?? (cur.waitingTeammates || []).length) === waitingCount &&
+                (cur.waitUntil ?? null) === waitUntil;
+              if (sameList) return prev;
+              return { ...prev, [match.id]: { ...cur, waitingTeammates, waitingCount, waitUntil } };
+            }
+            return prev;
+          });
+        }
+      }
     },
-    [ensureTracked]
+    [clearConcludedUnavailable, clearTimer, ensureTracked, markConcludedUnavailable, markTerminal]
+  );
+
+  const applyTeammateReplayStatus = useCallback(
+    (
+      matchId: string,
+      pendingNames: string[],
+      pendingCount: number,
+      waitUntil: number | null
+    ) => {
+      const entry = trackedRef.current.get(matchId);
+      if (entry && entry.match.coverage?.result_source !== "replay") {
+        entry.match = {
+          ...entry.match,
+          coverage: {
+            ...entry.match.coverage,
+            pending_teammate_replays: pendingNames,
+            pending_teammate_count: pendingCount,
+            teammate_wait_until: waitUntil,
+          },
+        };
+      }
+      setScanStates((prev) => {
+        const cur = prev[matchId];
+        if (!cur || cur.phase !== "incomplete-replay" || cur.stillWriting || cur.awaitingBattleEnd) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [matchId]: {
+            ...cur,
+            waitingTeammates: pendingNames,
+            waitingCount: pendingCount,
+            waitUntil,
+          },
+        };
+      });
+    },
+    []
   );
 
   const notifyBattleEndedOrSummary = useCallback(
@@ -727,7 +1062,15 @@ export function useReplayAttach({
       const entry = ensureTracked(match);
       if (!entry) return;
       if (match.coverage?.result_source === "replay") {
+        if (shouldClearLocalUnavailableOnReplay(match)) {
+          clearConcludedUnavailable(match.id);
+        }
         clearTimer(entry);
+        return;
+      }
+      if (match.coverage?.local_replay_unavailable || concludedUnavailableRef.current.has(match.id)) {
+        clearTimer(entry);
+        markTerminal(match.id);
         return;
       }
       if (!autoScanRef.current || !isTauriRuntime()) return;
@@ -751,7 +1094,7 @@ export function useReplayAttach({
         void runScanForEntry(entry, "auto", true);
       });
     },
-    [clearTimer, ensureTracked, runScanForEntry, scheduleEntryTimer, setMatchState]
+    [clearConcludedUnavailable, clearTimer, ensureTracked, markTerminal, runScanForEntry, scheduleEntryTimer, setMatchState]
   );
 
   const notifyMatchSelected = useCallback(
@@ -759,6 +1102,11 @@ export function useReplayAttach({
       const entry = ensureTracked(match);
       if (!entry) return;
       if (match.coverage?.result_source === "replay") return;
+      if (match.coverage?.local_replay_unavailable || concludedUnavailableRef.current.has(match.id)) {
+        clearTimer(entry);
+        markTerminal(match.id);
+        return;
+      }
       if (!autoScanRef.current || !isTauriRuntime()) return;
       if (terminalMatchesRef.current.has(match.id)) return;
       if (entry.inFlight || entry.timerId !== null) return;
@@ -770,18 +1118,23 @@ export function useReplayAttach({
       const allowBackoff = ageSec <= ACTIVE_BATTLE_WINDOW_SEC;
       void runScanForEntry(entry, "auto", allowBackoff);
     },
-    [ensureTracked, runScanForEntry]
+    [clearTimer, ensureTracked, markTerminal, runScanForEntry]
   );
 
   const notifySquadReplaySync = useCallback(
     (before: LiveMatch | null, after: LiveMatch) => {
       if (after.coverage?.result_source !== "replay") return;
+      if (shouldClearLocalUnavailableOnReplay(after)) {
+        clearConcludedUnavailable(after.id);
+      } else if (after.coverage.local_replay_unavailable) {
+        markConcludedUnavailable(after.id);
+      }
       const entry = trackedRef.current.get(after.id);
       const alreadyUploadedLocally = Boolean(
         entry && (entry.uploadedFingerprints.size > 0 || entry.match.coverage?.result_source === "replay")
       );
       if (entry) {
-        entry.match = after;
+        entry.match = mergeMatchPreferReplay(entry.match, after);
         clearTimer(entry);
       }
       if (alreadyUploadedLocally) return;
@@ -790,7 +1143,7 @@ export function useReplayAttach({
         setMatchState(after.id, { phase: "upgraded", diff, dismissed: false });
       }
     },
-    [clearTimer, setMatchState]
+    [clearConcludedUnavailable, clearTimer, markConcludedUnavailable, setMatchState]
   );
 
   /** T1: Route watcher `wows://replay-created(path)` to the exact matching recent battle (not blind liveMatchIdRef). */
@@ -803,6 +1156,8 @@ export function useReplayAttach({
         .filter(
           (e) =>
             e.match.coverage?.result_source !== "replay" &&
+            !e.match.coverage?.local_replay_unavailable &&
+            !concludedUnavailableRef.current.has(e.match.id) &&
             nowSec - e.match.started_at <= WATCHER_MATCH_WINDOW_SEC
         )
         .sort((a, b) => b.match.started_at - a.match.started_at);
@@ -850,6 +1205,14 @@ export function useReplayAttach({
             }
             return;
           }
+          if (outcome.status === "failed" && outcome.reason === "replay_incomplete_no_results") {
+            if (outcome.terminal) {
+              concludeLocalIncompleteReplay(entry, outcome.file_name, outcome.replay_path, gen);
+              return;
+            }
+            // Non-terminal wide-window match (e.g. earlier rematch): keep scanning other candidates.
+            continue;
+          }
         } catch {
           /* continue checking other recent tracked matches */
         } finally {
@@ -857,7 +1220,7 @@ export function useReplayAttach({
         }
       }
     },
-    [runScanForEntry, scheduleEntryTimer, setMatchState, uploadFoundOutcome]
+    [concludeLocalIncompleteReplay, runScanForEntry, scheduleEntryTimer, setMatchState, uploadFoundOutcome]
   );
 
   /** T4: On watcher startup, catch up the 3 most recent non-replay matches from the last 2 hours. */
@@ -873,6 +1236,8 @@ export function useReplayAttach({
           (item) =>
             item.status !== "live" &&
             item.coverage?.result_source !== "replay" &&
+            !item.coverage?.local_replay_unavailable &&
+            !concludedUnavailableRef.current.has(item.id) &&
             nowSec - item.started_at <= WATCHER_MATCH_WINDOW_SEC &&
             !terminalMatchesRef.current.has(item.id)
         )
@@ -945,17 +1310,16 @@ export function useReplayAttach({
             gen
           );
         } else if (outcome.reason === "replay_incomplete_no_results") {
-          setMatchState(
-            match.id,
-            {
-              phase: "incomplete-replay",
-              fileName: outcome.file_name,
-              filePath: outcome.replay_path,
-              awaitingBattleEnd: false,
-              stillWriting: false,
-            },
-            gen
-          );
+          if (outcome.terminal) {
+            concludeLocalIncompleteReplay(entry, outcome.file_name, outcome.replay_path, gen, true);
+          } else {
+            entry.lastError = { code: "time_mismatch", detail: outcome.reason };
+            setMatchState(
+              match.id,
+              { phase: "error", code: "time_mismatch", detail: outcome.reason },
+              gen
+            );
+          }
         } else {
           const code = mapScanReasonToErrorCode(outcome.reason);
           entry.lastError = { code, detail: outcome.reason };
@@ -970,7 +1334,7 @@ export function useReplayAttach({
         entry.inFlight = false;
       }
     },
-    [clearTimer, ensureTracked, setMatchState, uploadFoundOutcome]
+    [clearTimer, concludeLocalIncompleteReplay, ensureTracked, setMatchState, uploadFoundOutcome]
   );
 
   const pickReplayFileForMatch = useCallback(
@@ -1008,11 +1372,18 @@ export function useReplayAttach({
     for (const entry of trackedRef.current.values()) {
       clearTimer(entry);
     }
+    for (const tid of unavailableRetryTimersRef.current.values()) {
+      window.clearTimeout(tid);
+    }
+    unavailableRetryTimersRef.current.clear();
     trackedRef.current.clear();
     terminalMatchesRef.current.clear();
     saveTerminalMatches(terminalMatchesRef.current);
+    // Keep concludedUnavailableRef in localStorage across sign-out/sign-in (match IDs are random UUID4s)
+    // so older servers without /replay-unavailable don't regress to showing "Missing Replay" after re-login.
     autoPausedUntilRef.current = 0;
     serverUnsupportedRef.current = false;
+    unavailableUnsupportedRef.current = false;
     setScanStates({});
   }, [clearTimer]);
 
@@ -1036,12 +1407,18 @@ export function useReplayAttach({
       for (const entry of trackedRef.current.values()) {
         if (entry.timerId !== null) window.clearTimeout(entry.timerId);
       }
+      for (const tid of unavailableRetryTimersRef.current.values()) {
+        window.clearTimeout(tid);
+      }
+      unavailableRetryTimersRef.current.clear();
     };
   }, []);
 
   return {
     scanStates,
+    concludedUnavailableIds,
     registerMatch,
+    applyTeammateReplayStatus,
     notifyBattleEndedOrSummary,
     notifyMatchSelected,
     notifySquadReplaySync,

@@ -280,6 +280,16 @@ export interface MatchCoverage {
   replay_source?: "watcher" | "auto_scan" | "manual" | "squad_shared";
   replay_arena_unique_id?: number | string;
   replay_player_count?: number;
+  /** True when the owner's local `.wowsreplay` was confirmed to lack post-battle results (early exit / closed client). */
+  local_replay_unavailable?: boolean;
+  local_replay_unavailable_reason?: string;
+  local_replay_file_name?: string;
+  /** Known-ally (guildmate / same-clan) desktop teammates in the same battle who may still upload a shared replay. */
+  pending_teammate_replays?: string[];
+  /** Total verified friendly desktop teammates in the same battle who may still upload a shared replay. */
+  pending_teammate_count?: number;
+  /** Unix timestamp (seconds) after which teammate replay waiting automatically concludes. */
+  teammate_wait_until?: number | null;
 }
 
 export type ScanReason =
@@ -402,6 +412,9 @@ export type MatchReplayScanState =
       filePath: string | null;
       awaitingBattleEnd: boolean;
       stillWriting?: boolean;
+      waitingTeammates?: string[];
+      waitingCount?: number;
+      waitUntil?: number | null;
     }
   | { phase: "path-not-configured"; reason: "no_path" | "invalid_path" | "browser_runtime" }
   | { phase: "error"; code: ReplayScanErrorCode; detail?: string };

@@ -436,6 +436,7 @@ export function SquadSpotlight({
   onOpenBreakdown,
   hasReplay,
   justUpgraded,
+  suppressReplayHint,
 }: {
   players: RadarPlayer[];
   tagMap: Map<string, PlayerTag[]>;
@@ -446,6 +447,7 @@ export function SquadSpotlight({
   onOpenBreakdown?: (p: RadarPlayer) => void;
   hasReplay?: boolean;
   justUpgraded?: boolean;
+  suppressReplayHint?: boolean;
 }) {
   const [prFocus] = usePrFocus();
   const [fallbackDrawerPlayer, setFallbackDrawerPlayer] = useState<RadarPlayer | null>(null);
@@ -470,7 +472,7 @@ export function SquadSpotlight({
           <Sparkles className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">{title}</span>
         </div>
-        {hasReplay === false && (
+        {hasReplay === false && !suppressReplayHint && (
           <span className="text-[10.5px] text-[var(--text-muted)] truncate hidden @[480px]:inline">
             {zh ? "补全回放可解锁承伤、命中率、伤害构成与勋章" : "Attach replay to unlock taken DMG, accuracy, DMG split & ribbons"}
           </span>

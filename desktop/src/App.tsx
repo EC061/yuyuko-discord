@@ -446,6 +446,51 @@ export const App: React.FC = () => {
           removeViewCacheByPrefix(accountIdRef.current, "feed:items:");
           return;
         }
+        if (ev.type === "postgame.teammate_replay_status" && ev.match_id) {
+          const pendingNames: string[] = Array.isArray(ev.pending_teammate_replays)
+            ? ev.pending_teammate_replays
+            : [];
+          const pendingCount: number =
+            typeof ev.pending_teammate_count === "number"
+              ? ev.pending_teammate_count
+              : pendingNames.length;
+          const waitUntil: number | null =
+            typeof ev.teammate_wait_until === "number" ? ev.teammate_wait_until : null;
+          setActiveMatch((cur) => {
+            if (!cur || cur.id !== ev.match_id || cur.coverage?.result_source === "replay") return cur;
+            return {
+              ...cur,
+              coverage: {
+                ...cur.coverage,
+                pending_teammate_replays: pendingNames,
+                pending_teammate_count: pendingCount,
+                teammate_wait_until: waitUntil,
+              },
+            };
+          });
+          setMatchHistory((prev) =>
+            prev.map((item) =>
+              item.id === ev.match_id && item.coverage?.result_source !== "replay"
+                ? {
+                    ...item,
+                    coverage: {
+                      ...item.coverage,
+                      pending_teammate_replays: pendingNames,
+                      pending_teammate_count: pendingCount,
+                      teammate_wait_until: waitUntil,
+                    },
+                  }
+                : item
+            )
+          );
+          replayAttachRef.current.applyTeammateReplayStatus(
+            ev.match_id,
+            pendingNames,
+            pendingCount,
+            waitUntil
+          );
+          return;
+        }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
           if (ev.type === "postgame.updated" && ev.match.status !== "live") {
             removeViewCacheByPrefix(accountIdRef.current, "feed:items:");
@@ -717,6 +762,8 @@ export const App: React.FC = () => {
     if (res.ok && res.body?.match) {
       const loaded = res.body.match;
       setActiveMatch((cur) => mergeMatchPreferReplay(cur, loaded));
+      setMatchHistory((prev) => projectMatchIntoHistory(prev, loaded));
+      replayAttachRef.current.registerMatch(loaded);
       replayAttachRef.current.notifyMatchSelected(loaded);
     }
   }
@@ -973,6 +1020,7 @@ export const App: React.FC = () => {
               onTriggerPoll={handleTriggerPostPoll}
               polling={postPolling}
               replayScanStates={replayAttach.scanStates}
+              concludedNoReplayIds={replayAttach.concludedUnavailableIds}
               onScanReplay={(m) => void replayAttach.triggerManualScan(m)}
               onPickReplayFile={(m) => void replayAttach.pickReplayFileForMatch(m)}
               onCancelAutoScan={replayAttach.cancelAutoScan}

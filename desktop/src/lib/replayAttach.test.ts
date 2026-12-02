@@ -212,6 +212,58 @@ describe("replayAttach helpers", () => {
     expect(afterStale[0].coverage.result_source).toBe("replay");
   });
 
+  it("preserves concluded local_replay_unavailable and teammate wait state across unhydrated updates and squad_shared replay", () => {
+    const concluded: LiveMatch = {
+      ...makeMatch(false),
+      coverage: {
+        ...makeMatch(false).coverage,
+        local_replay_unavailable: true,
+        local_replay_unavailable_reason: "replay_incomplete_no_results",
+        local_replay_file_name: "early_exit.wowsreplay",
+        pending_teammate_replays: ["kent5g"],
+        pending_teammate_count: 2,
+        teammate_wait_until: 1700002700,
+      },
+    };
+    const unhydratedWg = makeMatch(false);
+    const merged = mergeMatchPreferReplay(concluded, unhydratedWg);
+    expect(merged.coverage.local_replay_unavailable).toBe(true);
+    expect(merged.coverage.pending_teammate_replays).toEqual(["kent5g"]);
+    expect(merged.coverage.pending_teammate_count).toBe(2);
+    expect(merged.coverage.teammate_wait_until).toBe(1700002700);
+
+    const history: MatchSummaryItem[] = [
+      {
+        id: concluded.id,
+        realm: concluded.realm,
+        map_name: concluded.map_name,
+        map_display_name: concluded.map_display_name,
+        match_group: concluded.match_group,
+        started_at: concluded.started_at,
+        ended_at: concluded.ended_at,
+        status: concluded.status,
+        outcome: concluded.outcome,
+        coverage: concluded.coverage,
+        summary: concluded.summary,
+        player_count: 3,
+      },
+    ];
+    const projectedUnhydrated = projectMatchIntoHistory(history, unhydratedWg);
+    expect(projectedUnhydrated[0].coverage.local_replay_unavailable).toBe(true);
+    expect(projectedUnhydrated[0].coverage.pending_teammate_count).toBe(2);
+
+    const squadShared: LiveMatch = {
+      ...makeMatch(true),
+      coverage: {
+        ...makeMatch(true).coverage,
+        replay_source: "squad_shared",
+      },
+    };
+    const mergedSquad = mergeMatchPreferReplay(concluded, squadShared);
+    expect(mergedSquad.coverage.result_source).toBe("replay");
+    expect(mergedSquad.coverage.local_replay_unavailable).toBe(true);
+  });
+
   it("classifies server rejection statuses into actionable client verdicts", () => {
     expect(classifyServerReplayRejection(429, "replay_results_quota_exceeded").pauseAutoMs).toBeGreaterThan(0);
     expect(classifyServerReplayRejection(409, "replay_arena_conflict").code).toBe("arena_conflict");

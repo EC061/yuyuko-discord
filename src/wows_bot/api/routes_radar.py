@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any, Literal
@@ -92,7 +93,8 @@ async def list_matches(
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    matches = container.accounts.list_live_matches_for_owner(account.id, limit=limit)
+    matches = await asyncio.to_thread(container.accounts.list_live_matches_for_owner, account.id, limit=limit)
+    await asyncio.to_thread(container.radar.hydrate_teammate_replay_status, matches)
     # Strip heavy pre_ship_snapshot blobs from list summary view
     compact = []
     for m in matches:
@@ -125,9 +127,10 @@ async def get_match_detail(
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    match = container.accounts.get_live_match_for_owner(match_id, account.id)
+    match = await asyncio.to_thread(container.accounts.get_live_match_for_owner, match_id, account.id)
     if match is None:
         raise HTTPException(status_code=404, detail="match_not_found")
+    await asyncio.to_thread(container.radar.hydrate_teammate_replay_status, [match])
     # Strip internal pre_ship_snapshot dict and enemy earnings before returning to client
     return {"match": serialize_match_for_client(match)}
 
@@ -156,6 +159,34 @@ async def trigger_postgame(
     if match is None:
         raise HTTPException(status_code=404, detail="match_not_found")
     return {"queued": queued, "status": match["status"]}
+
+
+class ReplayUnavailableRequest(BaseModel):
+    reason: Literal["replay_incomplete_no_results"] = "replay_incomplete_no_results"
+    file_name: str | None = Field(default=None, max_length=180)
+
+
+@router.post("/matches/{match_id}/replay-unavailable")
+async def mark_match_replay_unavailable(
+    match_id: str,
+    body: ReplayUnavailableRequest | None = None,
+    account: AppAccount = Depends(get_approved_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Record that this owner's local replay file concluded without a post-battle results block."""
+    if not container.auth.rate_limiter.allow(f"replay_unavailable:{account.id}", limit=30, window_seconds=60):
+        raise HTTPException(status_code=429, detail="rate_limit_exceeded")
+    req = body or ReplayUnavailableRequest()
+    try:
+        match = await container.radar.mark_local_replay_unavailable(
+            match_id=match_id,
+            owner_account_id=account.id,
+            reason=req.reason,
+            file_name=req.file_name,
+        )
+    except MatchNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="match_not_found") from exc
+    return {"match": match}
 
 
 class ReplayHeaderPayload(BaseModel):

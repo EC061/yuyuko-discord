@@ -55,6 +55,7 @@ _BOT_NAME_RE = re.compile(r"^:[^:]+:$")
 POSTGAME_POLL_DELAYS: tuple[int, ...] = (180, 60, 60, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 75, 90, 90, 90, 90, 90, 90, 90)
 POSTGAME_HORIZON_SECONDS = 1860  # 31 minutes max from match start
 REPLAY_MATCH_TIME_WINDOW_SECONDS = 20 * 60  # ±20 minutes for sibling/fallback replay matching
+TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS = 45 * 60  # Max 45 min after match start to wait for a teammate replay
 
 # Stage-2 per-player retry backoff for transient WG /ships/stats/ failures (e.g. 504 SOURCE_NOT_AVAILABLE).
 # Exponential base 2s (2, 4, 8, 16, 32, 64s...) with 0.8-1.2x jitter, capped at ~3.5 minutes
@@ -151,19 +152,61 @@ _REPLAY_COVERAGE_KEYS: tuple[str, ...] = (
     "replay_player_count",
 )
 
+_LOCAL_REPLAY_UNAVAILABLE_KEYS: tuple[str, ...] = (
+    "local_replay_unavailable",
+    "local_replay_unavailable_reason",
+    "local_replay_file_name",
+)
+
+_PENDING_TEAMMATE_KEYS: tuple[str, ...] = (
+    "pending_teammate_replays",
+    "pending_teammate_count",
+    "teammate_wait_until",
+)
+
+
+def _has_self_earnings(match_doc: dict[str, Any]) -> bool:
+    self_p = next((p for p in (match_doc.get("players") or []) if p.get("is_self")), None)
+    if self_p is None:
+        return False
+    return self_p.get("earned_credits") is not None or self_p.get("earned_xp") is not None
+
 
 def _preserve_replay_coverage(
     new_cov: dict[str, Any], old_cov: dict[str, Any] | None
 ) -> dict[str, Any]:
-    if not old_cov or old_cov.get("result_source") != "replay":
+    if not old_cov:
         return new_cov
-    merged = {**new_cov, "result_source": "replay"}
-    for key in _REPLAY_COVERAGE_KEYS:
-        if key in old_cov:
-            merged[key] = old_cov[key]
-    if "match_context" in old_cov:
-        merged["match_context"] = old_cov["match_context"]
-    return merged
+    if old_cov.get("result_source") == "replay":
+        merged = {**new_cov, "result_source": "replay"}
+        for key in _REPLAY_COVERAGE_KEYS:
+            if key in old_cov:
+                merged[key] = old_cov[key]
+        if "match_context" in old_cov:
+            merged["match_context"] = old_cov["match_context"]
+        if old_cov.get("local_replay_unavailable"):
+            for key in _LOCAL_REPLAY_UNAVAILABLE_KEYS:
+                if key in old_cov:
+                    merged[key] = old_cov[key]
+        else:
+            for key in _LOCAL_REPLAY_UNAVAILABLE_KEYS:
+                merged.pop(key, None)
+        for key in _PENDING_TEAMMATE_KEYS:
+            merged.pop(key, None)
+        return merged
+    if new_cov.get("result_source") == "replay":
+        merged = {**new_cov}
+        for key in _PENDING_TEAMMATE_KEYS:
+            merged.pop(key, None)
+        return merged
+    # Preserve concluded local-replay-unavailable markers across Stage-1/Stage-2/post-game saves.
+    if old_cov.get("local_replay_unavailable"):
+        merged = {**new_cov}
+        for key in _LOCAL_REPLAY_UNAVAILABLE_KEYS:
+            if key in old_cov:
+                merged[key] = old_cov[key]
+        return merged
+    return new_cov
 
 
 def normalize_match_bucket(match_group: str) -> tuple[str | None, str | None]:
@@ -526,6 +569,10 @@ class _MatchRetryCoordinator:
                 skip_if_terminal=True,
             )
             if saved_doc is not None:
+                if (saved_doc.get("coverage") or {}).get("local_replay_unavailable") and (
+                    saved_doc.get("coverage") or {}
+                ).get("result_source") != "replay":
+                    await asyncio.to_thread(self._service.hydrate_teammate_replay_status, [saved_doc])
                 self._service.events.publish_to_account(
                     self.owner_account_id,
                     {"type": "radar.completed", "match": serialize_match_for_client(saved_doc)},
@@ -630,6 +677,10 @@ class RadarService:
                 or (existing.get("coverage") or {}).get("result_source") == "replay"
             )
             if is_protected:
+                if (existing.get("coverage") or {}).get("local_replay_unavailable") and (
+                    existing.get("coverage") or {}
+                ).get("result_source") != "replay":
+                    await asyncio.to_thread(self.hydrate_teammate_replay_status, [existing])
                 return serialize_match_for_client(existing)
 
         if owner_account_id in self._active_user_ingests:
@@ -905,7 +956,15 @@ class RadarService:
                     or (latest.get("coverage") or {}).get("result_source") == "replay"
                 ):
                     return latest, False
+                if latest is not None:
+                    match_doc["coverage"] = _preserve_replay_coverage(
+                        match_doc["coverage"], latest.get("coverage")
+                    )
             self.accounts.save_live_match(match_doc, tx=tx)
+        if (match_doc.get("coverage") or {}).get("local_replay_unavailable") and (
+            match_doc.get("coverage") or {}
+        ).get("result_source") != "replay":
+            await asyncio.to_thread(self.hydrate_teammate_replay_status, [match_doc])
         self.events.publish_to_account(
             owner_account_id, {"type": "radar.stage1", "match": serialize_match_for_client(match_doc)}
         )
@@ -1435,6 +1494,10 @@ class RadarService:
             if saved_doc is None:
                 return
 
+            if (saved_doc.get("coverage") or {}).get("local_replay_unavailable") and (
+                saved_doc.get("coverage") or {}
+            ).get("result_source") != "replay":
+                await asyncio.to_thread(self.hydrate_teammate_replay_status, [saved_doc])
             self.events.publish_to_account(
                 owner_account_id,
                 {"type": "radar.completed", "match": serialize_match_for_client(saved_doc)},
@@ -1865,6 +1928,15 @@ class RadarService:
                     doc_out["owner_account_id"],
                     {"type": "postgame.updated", "match": serialize_match_for_client(doc_out)},
                 )
+                # If a verified uploader fell back to owner-only (e.g. missing arena_unique_id),
+                # waiting friendly teammates won't receive squad_shared and should refresh wait state.
+                if is_verified_uploader:
+                    notifications = await asyncio.to_thread(
+                        self._compute_teammate_wait_notifications,
+                        doc_out,
+                    )
+                    for target_owner_id, payload in notifications:
+                        self.events.publish_to_account(target_owner_id, payload)
             attachment = {
                 "state": "applied" if changed else "already_applied",
                 "arena_unique_id": str(arena_unique_id) if arena_unique_id > 0 else None,
@@ -1933,6 +2005,7 @@ class RadarService:
                 continue
             by_owner.setdefault(doc["owner_account_id"], []).append(doc)
 
+        shared_match_ids: set[str] = set()
         for _sib_owner, owner_docs in by_owner.items():
             owner_docs.sort(key=lambda d: abs(int(d["started_at"]) - sibling_anchor))
             chosen_doc = owner_docs[0]
@@ -1959,10 +2032,24 @@ class RadarService:
                 continue
             saved_doc, changed = res
             if changed:
+                shared_match_ids.add(str(saved_doc["id"]))
                 self.events.publish_to_account(
                     saved_doc["owner_account_id"],
                     {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
                 )
+        if self_changed:
+            siblings_with_self = [
+                updated_self_doc if s.get("id") == updated_self_doc.get("id") else s
+                for s in siblings
+            ]
+            notifications = await asyncio.to_thread(
+                self._compute_teammate_wait_notifications,
+                updated_self_doc,
+                siblings=siblings_with_self,
+                skip_match_ids=shared_match_ids,
+            )
+            for target_owner_id, payload in notifications:
+                self.events.publish_to_account(target_owner_id, payload)
         attachment = {
             "state": "applied" if self_changed else "already_applied",
             "arena_unique_id": str(arena_unique_id) if arena_unique_id > 0 else None,
@@ -1971,6 +2058,352 @@ class RadarService:
             ),
         }
         return serialize_match_for_client(updated_self_doc), attachment
+
+    # ------------------------------------------------------------------
+    # Concluded local incomplete replay & friendly teammate replay status
+    # ------------------------------------------------------------------
+    def _owner_exclusive_ids_cached(
+        self,
+        owner_account_id: str,
+        realm: str,
+        cache: dict[tuple[str, str], set[int]],
+    ) -> set[int]:
+        ck = (owner_account_id, realm)
+        if ck not in cache:
+            acct = self.accounts.get_account_by_id(owner_account_id)
+            if acct is None or not acct.binding_owner_id:
+                cache[ck] = set()
+            else:
+                cache[ck] = set(self.repo.list_exclusive_account_ids(acct.binding_owner_id, realm))
+        return cache[ck]
+
+    def _friendly_sibling_matches(
+        self,
+        match_doc: dict[str, Any],
+        siblings: list[dict[str, Any]],
+        *,
+        exclusive_cache: dict[tuple[str, str], set[int]] | None = None,
+    ) -> list[tuple[dict[str, Any], str, bool]]:
+        """Return unambiguous closest sibling matches owned by verified friendly teammates.
+
+        Requires BOTH sides to hold an exclusive WG account binding for their `is_self` player
+        and to mutually agree that each other is a non-self friendly human in the same battle.
+        Returns `(sibling_doc, nickname, is_known_ally)` where `is_known_ally` is True only for
+        guildmates or same-clan teammates (preventing nickname disclosure for random allies).
+        """
+        owner_id = str(match_doc.get("owner_account_id") or "")
+        realm = str(match_doc.get("realm") or "")
+        started_at = int(match_doc.get("started_at") or 0)
+        if not owner_id or not realm:
+            return []
+
+        cache = exclusive_cache if exclusive_cache is not None else {}
+        self_p = next(
+            (p for p in (match_doc.get("players") or []) if p.get("is_self") and not p.get("is_bot")),
+            None,
+        )
+        if self_p is None:
+            return []
+        self_aid = int(self_p.get("account_id") or 0)
+        if self_aid <= 0 or self_aid not in self._owner_exclusive_ids_cached(owner_id, realm, cache):
+            return []
+        self_key = (str(self_p.get("nickname") or "").lower(), int(self_p.get("ship_id") or 0))
+        self_clan = str(self_p.get("clan_tag") or "").strip().upper()
+
+        rk = match_roster_key(match_doc)
+        friendly_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        for p in match_doc.get("players") or []:
+            if p.get("team") == "friendly" and not p.get("is_bot") and not p.get("is_self"):
+                friendly_by_key[(str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0))] = p
+        if not friendly_by_key:
+            return []
+
+        by_owner: dict[str, list[dict[str, Any]]] = {}
+        for sib in siblings:
+            if sib.get("id") == match_doc.get("id"):
+                continue
+            sib_owner = str(sib.get("owner_account_id") or "")
+            if not sib_owner or sib_owner == owner_id:
+                continue
+            if abs(int(sib.get("started_at") or 0) - started_at) > REPLAY_MATCH_TIME_WINDOW_SECONDS:
+                continue
+            if match_roster_key(sib) != rk:
+                continue
+            by_owner.setdefault(sib_owner, []).append(sib)
+
+        matched: list[tuple[dict[str, Any], str, bool]] = []
+        for sib_owner, owner_docs in by_owner.items():
+            owner_docs.sort(key=lambda d: abs(int(d.get("started_at") or 0) - started_at))
+            chosen = owner_docs[0]
+            if len(owner_docs) > 1:
+                d0 = abs(int(owner_docs[0].get("started_at") or 0) - started_at)
+                d1 = abs(int(owner_docs[1].get("started_at") or 0) - started_at)
+                if d1 <= d0 + 60:
+                    continue
+            sib_players = chosen.get("players") or []
+            sib_self = next(
+                (p for p in sib_players if p.get("is_self") and not p.get("is_bot")),
+                None,
+            )
+            if sib_self is None:
+                continue
+            sib_aid = int(sib_self.get("account_id") or 0)
+            if sib_aid <= 0 or sib_aid not in self._owner_exclusive_ids_cached(sib_owner, realm, cache):
+                continue
+            sib_key = (str(sib_self.get("nickname") or "").lower(), int(sib_self.get("ship_id") or 0))
+            my_row_for_sib = friendly_by_key.get(sib_key)
+            if my_row_for_sib is None:
+                continue
+            my_row_aid = int(my_row_for_sib.get("account_id") or 0)
+            if my_row_aid > 0 and my_row_aid != sib_aid:
+                continue
+            # Require mutual same-team agreement: the sibling's match must also list us as a
+            # non-self friendly player (defeats forged client `relation` labels).
+            sib_row_for_me = next(
+                (
+                    p
+                    for p in sib_players
+                    if p.get("team") == "friendly"
+                    and not p.get("is_bot")
+                    and not p.get("is_self")
+                    and (str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0)) == self_key
+                ),
+                None,
+            )
+            if sib_row_for_me is None:
+                continue
+            sib_row_aid = int(sib_row_for_me.get("account_id") or 0)
+            if sib_row_aid > 0 and sib_row_aid != self_aid:
+                continue
+
+            sib_clan = str(my_row_for_sib.get("clan_tag") or "").strip().upper()
+            is_known_ally = bool(my_row_for_sib.get("is_guildmate")) or bool(
+                self_clan and sib_clan and sib_clan == self_clan
+            )
+            matched.append((chosen, str(sib_self.get("nickname") or ""), is_known_ally))
+        return matched
+
+    def compute_pending_teammate_state(
+        self,
+        match_doc: dict[str, Any],
+        *,
+        siblings: list[dict[str, Any]] | None = None,
+        now: int | None = None,
+        exclusive_cache: dict[tuple[str, str], set[int]] | None = None,
+    ) -> dict[str, Any]:
+        """Compute pending friendly teammate replay count, known-ally names, and wait deadline."""
+        empty = {
+            "pending_teammate_replays": [],
+            "pending_teammate_count": 0,
+            "teammate_wait_until": None,
+        }
+        cov = match_doc.get("coverage") or {}
+        if cov.get("result_source") == "replay":
+            return empty
+        now_ts = int(now if now is not None else time.time())
+        started_at = int(match_doc.get("started_at") or 0)
+        if started_at <= 0 or now_ts - started_at > TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS:
+            return empty
+        if siblings is None:
+            siblings = self.accounts.list_recent_live_matches(
+                str(match_doc.get("realm") or ""),
+                since=started_at - REPLAY_MATCH_TIME_WINDOW_SECONDS,
+                until=started_at + REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            )
+        known_names: set[str] = set()
+        pending_count = 0
+        for sib, nick, is_known_ally in self._friendly_sibling_matches(
+            match_doc, siblings, exclusive_cache=exclusive_cache
+        ):
+            sib_cov = sib.get("coverage") or {}
+            if sib_cov.get("result_source") == "replay":
+                continue
+            if sib_cov.get("local_replay_unavailable"):
+                continue
+            pending_count += 1
+            if is_known_ally and nick:
+                known_names.add(nick)
+        return {
+            "pending_teammate_replays": sorted(known_names, key=str.lower),
+            "pending_teammate_count": pending_count,
+            "teammate_wait_until": (
+                started_at + TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS if pending_count > 0 else None
+            ),
+        }
+
+    def compute_pending_teammate_replays(
+        self,
+        match_doc: dict[str, Any],
+        *,
+        siblings: list[dict[str, Any]] | None = None,
+        now: int | None = None,
+    ) -> list[str]:
+        """Return known-ally nicknames of pending friendly teammates."""
+        return list(
+            self.compute_pending_teammate_state(match_doc, siblings=siblings, now=now)[
+                "pending_teammate_replays"
+            ]
+        )
+
+    def _compute_teammate_wait_notifications(
+        self,
+        doc: dict[str, Any],
+        *,
+        siblings: list[dict[str, Any]] | None = None,
+        now_ts: int | None = None,
+        skip_match_ids: set[str] | None = None,
+        exclusive_cache: dict[tuple[str, str], set[int]] | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Build lightweight `postgame.teammate_replay_status` WS payloads for waiting teammates."""
+        now_val = int(now_ts if now_ts is not None else time.time())
+        started_at = int(doc.get("started_at") or 0)
+        if started_at <= 0 or now_val - started_at > TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS:
+            return []
+        cache = exclusive_cache if exclusive_cache is not None else {}
+        if siblings is None:
+            siblings = self.accounts.list_recent_live_matches(
+                str(doc.get("realm") or ""),
+                since=started_at - REPLAY_MATCH_TIME_WINDOW_SECONDS,
+                until=started_at + REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            )
+            siblings = [doc if s.get("id") == doc.get("id") else s for s in siblings]
+        out: list[tuple[str, dict[str, Any]]] = []
+        for sib, _nick, _known in self._friendly_sibling_matches(
+            doc, siblings, exclusive_cache=cache
+        ):
+            sib_id = str(sib.get("id") or "")
+            if skip_match_ids and sib_id in skip_match_ids:
+                continue
+            sib_cov = sib.get("coverage") or {}
+            if sib_cov.get("result_source") == "replay" or not sib_cov.get("local_replay_unavailable"):
+                continue
+            state = self.compute_pending_teammate_state(
+                sib, siblings=siblings, now=now_val, exclusive_cache=cache
+            )
+            out.append(
+                (
+                    str(sib["owner_account_id"]),
+                    {
+                        "type": "postgame.teammate_replay_status",
+                        "match_id": sib_id,
+                        **state,
+                    },
+                )
+            )
+        return out
+
+    def hydrate_teammate_replay_status(self, matches: list[dict[str, Any]]) -> None:
+        """Attach fresh teammate wait fields for matches with concluded local replay."""
+        now_ts = int(time.time())
+        by_realm: dict[str, list[dict[str, Any]]] = {}
+        for m in matches:
+            cov = m.get("coverage") or {}
+            if cov.get("result_source") == "replay":
+                if any(k in cov for k in _PENDING_TEAMMATE_KEYS):
+                    cleaned = dict(cov)
+                    for key in _PENDING_TEAMMATE_KEYS:
+                        cleaned.pop(key, None)
+                    m["coverage"] = cleaned
+                continue
+            if not cov.get("local_replay_unavailable"):
+                continue
+            started_at = int(m.get("started_at") or 0)
+            if started_at <= 0 or now_ts - started_at > TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS:
+                m["coverage"] = {
+                    **cov,
+                    "pending_teammate_replays": [],
+                    "pending_teammate_count": 0,
+                    "teammate_wait_until": None,
+                }
+                continue
+            by_realm.setdefault(str(m.get("realm") or ""), []).append(m)
+
+        exclusive_cache: dict[tuple[str, str], set[int]] = {}
+        for realm_key, realm_matches in by_realm.items():
+            if not realm_key:
+                continue
+            min_ts = min(int(m.get("started_at") or 0) for m in realm_matches) - REPLAY_MATCH_TIME_WINDOW_SECONDS
+            max_ts = max(int(m.get("started_at") or 0) for m in realm_matches) + REPLAY_MATCH_TIME_WINDOW_SECONDS
+            siblings = self.accounts.list_recent_live_matches(realm_key, since=min_ts, until=max_ts)
+            for m in realm_matches:
+                state = self.compute_pending_teammate_state(
+                    m, siblings=siblings, now=now_ts, exclusive_cache=exclusive_cache
+                )
+                m["coverage"] = {**dict(m.get("coverage") or {}), **state}
+
+    async def mark_local_replay_unavailable(
+        self,
+        *,
+        match_id: str,
+        owner_account_id: str,
+        reason: str = "replay_incomplete_no_results",
+        file_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist that this owner's own replay file has no results block and refresh teammate wait state."""
+        safe_file = str(file_name or "").strip()[:180] or None
+
+        def _update_tx() -> tuple[dict[str, Any], bool]:
+            with self.accounts.db.transaction() as tx:
+                doc = self.accounts.get_live_match_for_owner(match_id, owner_account_id, tx=tx)
+                if doc is None:
+                    raise MatchNotFoundError("match_not_found")
+                cov = dict(doc.get("coverage") or {})
+                # If this owner's own replay (with personal earnings) is already attached, ignore.
+                # If a squadmate's shared replay attached (no own earnings), still persist the flag
+                # so the UI hides the personal credits/XP prompt.
+                if cov.get("result_source") == "replay" and _has_self_earnings(doc):
+                    return doc, False
+                changed = (
+                    not cov.get("local_replay_unavailable")
+                    or cov.get("local_replay_unavailable_reason") != reason
+                    or (safe_file is not None and cov.get("local_replay_file_name") != safe_file)
+                )
+                cov["local_replay_unavailable"] = True
+                cov["local_replay_unavailable_reason"] = reason
+                if safe_file is not None:
+                    cov["local_replay_file_name"] = safe_file
+                doc["coverage"] = cov
+                if changed:
+                    self.accounts.save_live_match(doc, tx=tx)
+                return doc, changed
+
+        doc, changed = await asyncio.to_thread(_update_tx)
+        if (doc.get("coverage") or {}).get("result_source") == "replay":
+            return serialize_match_for_client(doc)
+
+        def _hydrate_and_notify() -> list[tuple[str, dict[str, Any]]]:
+            now_ts = int(time.time())
+            started_at = int(doc.get("started_at") or 0)
+            exclusive_cache: dict[tuple[str, str], set[int]] = {}
+            if started_at <= 0 or now_ts - started_at > TEAMMATE_REPLAY_WAIT_WINDOW_SECONDS:
+                doc["coverage"] = {
+                    **dict(doc.get("coverage") or {}),
+                    "pending_teammate_replays": [],
+                    "pending_teammate_count": 0,
+                    "teammate_wait_until": None,
+                }
+                return []
+            siblings = self.accounts.list_recent_live_matches(
+                str(doc.get("realm") or ""),
+                since=started_at - REPLAY_MATCH_TIME_WINDOW_SECONDS,
+                until=started_at + REPLAY_MATCH_TIME_WINDOW_SECONDS,
+            )
+            siblings = [doc if s.get("id") == doc.get("id") else s for s in siblings]
+            state = self.compute_pending_teammate_state(
+                doc, siblings=siblings, now=now_ts, exclusive_cache=exclusive_cache
+            )
+            doc["coverage"] = {**dict(doc.get("coverage") or {}), **state}
+            if not changed:
+                return []
+            return self._compute_teammate_wait_notifications(
+                doc, siblings=siblings, now_ts=now_ts, exclusive_cache=exclusive_cache
+            )
+
+        notifications = await asyncio.to_thread(_hydrate_and_notify)
+        for target_owner_id, payload in notifications:
+            self.events.publish_to_account(target_owner_id, payload)
+
+        return serialize_match_for_client(doc)
 
     def _check_owner_rematch_ambiguity(
         self,
@@ -2286,7 +2719,10 @@ class RadarService:
                 match_doc["status"] = "post_pending"
                 # Preserve original ended_at; extend only the retry deadline for this bounded rescue window.
                 match_doc["deadline_at"] = now + 300
-                match_doc["coverage"] = _compute_coverage(match_doc["players"], unsupported_mode=False)
+                match_doc["coverage"] = _preserve_replay_coverage(
+                    _compute_coverage(match_doc["players"], unsupported_mode=False),
+                    match_doc.get("coverage"),
+                )
                 self.accounts.save_live_match(match_doc, tx=tx)
                 self.repo.dbm.postgame_queue.enqueue(
                     {
@@ -2318,6 +2754,8 @@ class RadarService:
                 return False
 
         if reopened_doc is not None:
+            if (reopened_doc.get("coverage") or {}).get("local_replay_unavailable"):
+                self.hydrate_teammate_replay_status([reopened_doc])
             self.events.publish_to_account(
                 reopened_doc["owner_account_id"],
                 {"type": "postgame.updated", "match": serialize_match_for_client(reopened_doc)},
@@ -2587,6 +3025,10 @@ class RadarService:
                 ]
                 if api_score_rows:
                     await asyncio.to_thread(upsert, api_score_rows)
+            if (saved_doc.get("coverage") or {}).get("local_replay_unavailable") and (
+                saved_doc.get("coverage") or {}
+            ).get("result_source") != "replay":
+                await asyncio.to_thread(self.hydrate_teammate_replay_status, [saved_doc])
             self.events.publish_to_account(
                 saved_doc["owner_account_id"],
                 {"type": "postgame.updated", "match": serialize_match_for_client(saved_doc)},
@@ -3004,6 +3446,14 @@ def apply_replay_results(
         cov["replay_source"] = old_cov["replay_source"]
     if arena_uid > 0:
         cov["replay_arena_unique_id"] = arena_uid
+    if (
+        old_cov.get("local_replay_unavailable")
+        and replay_source == "squad_shared"
+        and not _has_self_earnings(match_doc)
+    ):
+        for key in _LOCAL_REPLAY_UNAVAILABLE_KEYS:
+            if key in old_cov:
+                cov[key] = old_cov[key]
     match_doc["coverage"] = cov
     match_doc["summary"] = summarize_teams_and_briefing(players, lang=lang)
     return meaningful_change

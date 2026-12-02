@@ -496,6 +496,7 @@ fn extract_matched_file(
     header: &ParsedArenaInfo,
     roots: &[(PathBuf, u8)],
     query_roster: &[(String, u64)],
+    query_started_at: i64,
     diagnostics: ScanDiagnostics,
     opts: ScanOpts,
 ) -> ReplayScanOutcome {
@@ -510,13 +511,21 @@ fn extract_matched_file(
         };
     }
 
+    // Only treat an incomplete replay (no post-battle block) as terminal when its header
+    // timestamp falls within the tight narrow window of the target match. Wide-window matches
+    // (up to 6h) can pick up an earlier identical-roster rematch and must not permanently
+    // conclude the newer match.
+    let is_tight_time_match = query_started_at > 0
+        && header.started_at > 0
+        && (header.started_at - query_started_at).abs() <= NARROW_WINDOW_SECS;
+
     let cache_key = (file.path.clone(), file.size, file.mtime_ns);
     {
         let cache = STABLE_NO_RESULTS_CACHE.lock().unwrap();
         if cache.contains(&cache_key) {
             return ReplayScanOutcome::Failed {
                 reason: ScanReason::ReplayIncompleteNoResults,
-                terminal: true,
+                terminal: is_tight_time_match,
                 replay_path: Some(replay_path_str),
                 file_name: Some(file.file_name.clone()),
                 diagnostics,
@@ -562,7 +571,7 @@ fn extract_matched_file(
             cache.insert(cache_key);
             ReplayScanOutcome::Failed {
                 reason: ScanReason::ReplayIncompleteNoResults,
-                terminal: true,
+                terminal: is_tight_time_match,
                 replay_path: Some(replay_path_str),
                 file_name: Some(file.file_name.clone()),
                 diagnostics,
@@ -734,7 +743,15 @@ fn scan_replay_for_match_impl(
     }
 
     if let Some((matched_file, matched_hdr)) = deduped.into_iter().next() {
-        return extract_matched_file(&matched_file, &matched_hdr, &roots, &query_roster, diag, opts);
+        return extract_matched_file(
+            &matched_file,
+            &matched_hdr,
+            &roots,
+            &query_roster,
+            query.started_at,
+            diag,
+            opts,
+        );
     }
 
     if let Some(temp) = temp_match {
@@ -881,6 +898,7 @@ fn inspect_replay_for_match_impl(
         &hdr,
         &roots,
         &query_roster,
+        query.started_at,
         base_diag(vec![]),
         opts,
     )
@@ -1237,5 +1255,57 @@ mod tests {
         assert!(reject_unc_or_device_path(r"\\?\UNC\server\share\a.wowsreplay").is_err());
         assert!(reject_unc_or_device_path(r"\\server\share\a.wowsreplay").is_err());
         assert!(reject_unc_or_device_path(r"\\.\PhysicalDrive0").is_err());
+    }
+
+    #[test]
+    fn wide_window_incomplete_rematch_is_not_terminal() {
+        let dir = make_wows_dir();
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Earlier rematch happened 2 hours before the target match with the exact same roster.
+        let earlier_ts = now_ts - 2 * 3600;
+        let (earlier_meta, _) = sample_meta_and_query(earlier_ts);
+        let (_, newer_query) = sample_meta_and_query(now_ts);
+
+        let earlier_prefix = Local
+            .timestamp_opt(earlier_ts, 0)
+            .single()
+            .unwrap()
+            .format("%Y%m%d_%H%M%S");
+        let file = dir
+            .path()
+            .join("replays")
+            .join(format!("{earlier_prefix}_earlier_rematch.wowsreplay"));
+        fs::write(&file, build_synthetic_replay(&earlier_meta, None, 1)).unwrap();
+
+        // Both directory scan (wide fallback) and explicit inspection must NOT return terminal: true
+        // for an incomplete file outside the narrow time window.
+        let scanned = scan_replay_for_match_impl(dir.path(), &newer_query, fast_opts());
+        assert!(
+            matches!(
+                scanned,
+                ReplayScanOutcome::Failed {
+                    reason: ScanReason::ReplayIncompleteNoResults,
+                    terminal: false,
+                    ..
+                }
+            ),
+            "expected non-terminal incomplete rematch on scan, got {scanned:?}"
+        );
+
+        let inspected = inspect_replay_for_match_impl(&file.to_string_lossy(), &newer_query, fast_opts());
+        assert!(
+            matches!(
+                inspected,
+                ReplayScanOutcome::Failed {
+                    reason: ScanReason::ReplayIncompleteNoResults,
+                    terminal: false,
+                    ..
+                }
+            ),
+            "expected non-terminal incomplete rematch on explicit inspect, got {inspected:?}"
+        );
     }
 }
