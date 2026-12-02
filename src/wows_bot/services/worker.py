@@ -15,7 +15,7 @@ from wows_bot.services.events import EventBus
 from wows_bot.services.poller import PollerService, ShipsStatsLagError
 from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
-from wows_bot.services.stats_builder import enrich_battle_record_rating
+from wows_bot.services.stats_builder import enrich_battle_records_with_scores
 
 DeliverFn = Callable[[str, bytes, str], Awaitable[str | None]]
 LivenessFn = Callable[[], bool]
@@ -334,40 +334,16 @@ class WorkerRunner:
             if self.accounts_repo is not None
             else None
         )
-        for rec in group["records"]:
-            replay_score = None
-            if (
-                self.accounts_repo is not None
-                and int(rec.get("battles_delta") or 0) == 1
-                and rec.get("realm")
-                and rec.get("account_id")
-            ):
-                scores = self.accounts_repo.get_player_match_scores(
-                    str(rec["realm"]),
-                    int(rec["account_id"]),
-                    mode=str(rec.get("battle_type") or "pvp"),
-                    limit=30,
-                )
-                detected_at = int(rec.get("detected_at") or group.get("detected_at") or 0)
-                matches = [
-                    s
-                    for s in scores
-                    if s.get("signal_tier") == "replay_verified"
-                    and int(s["ship_id"]) == int(rec["ship_id"])
-                    and detected_at > 0
-                    and abs(int(s["played_at"]) - detected_at) <= 2700
-                ]
-                if len(matches) == 1:
-                    replay_score = matches[0]
-            rec.update(
-                enrich_battle_record_rating(
-                    rec,
-                    expected_map=expected_map,
-                    ships_meta=ships_meta,
-                    population_baselines=pop_baselines,
-                    replay_score=replay_score,
-                )
-            )
+        fallback_anchor = int(group.get("battle_time") or group.get("detected_at") or 0) or None
+        enrich_battle_records_with_scores(
+            group["records"],
+            repo=self.repo,
+            accounts_repo=self.accounts_repo,
+            expected_map=expected_map,
+            ships_meta=ships_meta,
+            population_baselines=pop_baselines,
+            fallback_anchor_time=fallback_anchor,
+        )
 
         # Render BEFORE claiming delivery slots so a Chromium failure NEVER strands a slot in 'sending'
         rendered_by_lang: dict[str, bytes] = {}

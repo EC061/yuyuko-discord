@@ -262,6 +262,13 @@ async def get_battle_feed(
     return {"items": groups, "next_cursor": next_cursor}
 
 
+def _enforce_stats_refresh_limit(account: AppAccount, container: ApiContainer, refresh: bool) -> None:
+    if refresh and not container.auth.rate_limiter.allow(
+        f"stats_ref:acc:{account.id}", limit=6, window_seconds=60
+    ):
+        raise HTTPException(status_code=429, detail="stats_refresh_cooldown", headers={"Retry-After": "60"})
+
+
 # ------------------------------------------------------------------
 # Core Stats Parity Endpoints (Backed by Shared QueryService)
 # ------------------------------------------------------------------
@@ -270,15 +277,17 @@ async def stats_overview(
     realm: str | None = Query(default=None),
     nickname: str | None = Query(default=None),
     lang: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
     fmt: str = Query(default="json", alias="format", pattern="^(json|png)$"),
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ):
+    _enforce_stats_refresh_limit(account, container, refresh)
     resolved_lang = _resolve_lang(account, container, lang)
     r, aid, nick = await _resolve_target(account, container, realm, nickname)
     try:
         view = await container.queries.get_player_overview(
-            r, aid, fallback_nickname=nick, lang=resolved_lang
+            r, aid, fallback_nickname=nick, lang=resolved_lang, force_refresh=refresh
         )
     except QueryNotFoundError as exc:
         raise HTTPException(status_code=404, detail=exc.code) from exc
@@ -305,14 +314,18 @@ async def stats_ship(
     realm: str | None = Query(default=None),
     nickname: str | None = Query(default=None),
     lang: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    _enforce_stats_refresh_limit(account, container, refresh)
     resolved_lang = _resolve_lang(account, container, lang)
     r, aid, nick = await _resolve_target(account, container, realm, nickname)
     try:
         ship = container.queries.resolve_ship(ship_query)
-        return await container.queries.get_ship_stats(r, aid, nick, ship, lang=resolved_lang)
+        return await container.queries.get_ship_stats(
+            r, aid, nick, ship, lang=resolved_lang, force_refresh=refresh
+        )
     except AmbiguousShipError as exc:
         raise HTTPException(
             status_code=409,
@@ -330,6 +343,8 @@ async def stats_ship(
                 ],
             },
         ) from exc
+    except HiddenProfileError as exc:
+        raise HTTPException(status_code=403, detail="hidden_profile") from exc
     except QueryNotFoundError as exc:
         raise HTTPException(status_code=404, detail=exc.code) from exc
     except WGApiError as exc:
@@ -343,15 +358,19 @@ async def stats_recent(
     realm: str | None = Query(default=None),
     nickname: str | None = Query(default=None),
     lang: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    _enforce_stats_refresh_limit(account, container, refresh)
     resolved_lang = _resolve_lang(account, container, lang)
     r, aid, nick = await _resolve_target(account, container, realm, nickname)
     try:
         view = await container.queries.get_recent_stats(
-            r, aid, nick, days=days, since_date=since_date, lang=resolved_lang
+            r, aid, nick, days=days, since_date=since_date, lang=resolved_lang, force_refresh=refresh
         )
+    except HiddenProfileError as exc:
+        raise HTTPException(status_code=403, detail="hidden_profile") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except WGApiError as exc:

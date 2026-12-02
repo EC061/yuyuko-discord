@@ -18,8 +18,18 @@ import {
   AlertCircle,
   HelpCircle,
   ShieldCheck,
+  RefreshCw,
 } from "lucide-react";
 import { apiRequest } from "../lib/bridge";
+import {
+  getViewCacheSessionGen,
+  isViewCacheStale,
+  readViewCache,
+  removeViewCache,
+  removeViewCacheByPrefix,
+  serverSecondsToMs,
+  writeViewCache,
+} from "../lib/viewCache";
 import { formatCompactNumber, formatTier, prColor, winRateColor } from "../lib/radarMath";
 import { SignalQualityBadge, describeExpectedSource, usePrFocus } from "./SignalQualityBadge";
 import {
@@ -41,6 +51,12 @@ interface Props {
   lang: Lang;
   tab: ParityTab;
   defaultRealm: Realm;
+  accountId?: string;
+}
+
+interface FeedCachePayload {
+  items: any[];
+  nextCursor: number | null;
 }
 
 type RecentMode = RecentRange["mode"];
@@ -316,7 +332,7 @@ function PrProvenanceBar({
   );
 }
 
-export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
+export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountId }) => {
   const zh = lang === "zh";
   const [prFocus] = usePrFocus();
   const [realm, setRealmState] = useState<Realm>(defaultRealm);
@@ -332,15 +348,30 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
   const [rollType, setRollType] = useState<string>("");
 
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [tabError, setTabError] = useState<TabError | null>(null);
-  const [tabData, setTabData] = useState<TabData | null>(null);
+  const [tabData, setTabData] = useState<TabData | null>(() => {
+    if (tab === "overview") {
+      const hit = readViewCache<any>(accountId, `overview:${lang}:bound`);
+      return hit ? { tab: "overview", payload: hit.data } : null;
+    }
+    if (tab === "recent") {
+      const hit = readViewCache<any>(accountId, `recent:${lang}:bound:preset:7`);
+      return hit ? { tab: "recent", payload: hit.data } : null;
+    }
+    return null;
+  });
   const data = tabData?.tab === tab ? tabData.payload : null;
   const error = tabError?.tab === tab ? tabError.message : null;
 
-  // Feed + Follows state
-  const [follows, setFollows] = useState<any[]>([]);
-  const [feedItems, setFeedItems] = useState<any[]>([]);
-  const [nextCursor, setNextCursor] = useState<number | null>(null);
+  // Feed + Follows state (hydrated synchronously from persistent cache)
+  const [follows, setFollows] = useState<any[]>(() => readViewCache<any[]>(accountId, "feed:follows")?.data ?? []);
+  const [feedItems, setFeedItems] = useState<any[]>(
+    () => readViewCache<FeedCachePayload>(accountId, `feed:items:${lang}`)?.data?.items ?? []
+  );
+  const [nextCursor, setNextCursor] = useState<number | null>(
+    () => readViewCache<FeedCachePayload>(accountId, `feed:items:${lang}`)?.data?.nextCursor ?? null
+  );
   const [followInput, setFollowInput] = useState("");
 
   /**
@@ -373,39 +404,105 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
   useEffect(() => {
     reqIdRef.current += 1;
     setLoading(false);
+    setRefreshing(false);
     setTabError(null);
     if (tab === "overview") {
-      void fetchOverview();
+      void fetchOverview(false);
     } else if (tab === "recent") {
-      void fetchRecent();
+      void fetchRecent(currentRecentRange(), false);
     } else if (tab === "feed") {
-      void loadFeedAndFollows();
+      void loadFeedAndFollows(undefined, false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab]);
+  }, [tab, lang, accountId]);
 
   /** Runs one guarded request for `forTab`; stale completions are dropped and `loading` can't get stuck. */
-  async function runGuarded(forTab: ParityTab, work: (isCurrent: () => boolean) => Promise<void>) {
+  async function runGuarded(
+    forTab: ParityTab,
+    work: (isCurrent: () => boolean) => Promise<void>,
+    options?: { background?: boolean }
+  ) {
     const id = ++reqIdRef.current;
     const isCurrent = () => reqIdRef.current === id;
-    setLoading(true);
-    setTabError(null);
+    const bg = Boolean(options?.background);
+    if (bg) {
+      setLoading(false);
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+      setTabError(null);
+    }
     try {
       await work(isCurrent);
     } catch (e: any) {
-      if (isCurrent()) setTabError({ tab: forTab, message: String(e?.message ?? e) });
+      if (isCurrent() && !bg) setTabError({ tab: forTab, message: String(e?.message ?? e) });
     } finally {
-      if (isCurrent()) setLoading(false);
+      if (isCurrent()) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }
 
-  async function fetchInto(forTab: ParityTab, path: string) {
-    await runGuarded(forTab, async (isCurrent) => {
-      const res = await apiRequest("GET", path);
-      if (!isCurrent()) return;
-      if (res.ok) setTabData({ tab: forTab, payload: res.body ?? null });
-      else setTabError({ tab: forTab, message: detailMessage(res.body, res.status) });
-    });
+  async function fetchInto(
+    forTab: ParityTab,
+    path: string,
+    cacheOpts?: {
+      cacheKey?: string;
+      forceRefresh?: boolean;
+      supportsServerRefresh?: boolean;
+    }
+  ) {
+    const cacheKey = cacheOpts?.cacheKey;
+    const forceRefresh = Boolean(cacheOpts?.forceRefresh);
+    const cached = cacheKey ? readViewCache<any>(accountId, cacheKey) : null;
+
+    if (cached && !forceRefresh) {
+      setTabData({ tab: forTab, payload: cached.data });
+      setTabError(null);
+      if (!isViewCacheStale(cached)) {
+        reqIdRef.current += 1;
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+    } else if (cached && forceRefresh) {
+      // Keep showing cached data while explicit refresh runs
+      setTabData({ tab: forTab, payload: cached.data });
+    }
+
+    const background = Boolean(cached && !forceRefresh);
+    let requestPath = path;
+    if (cacheOpts?.supportsServerRefresh && (forceRefresh || background)) {
+      requestPath += (requestPath.includes("?") ? "&" : "?") + "refresh=true";
+    }
+    const sessionGen = getViewCacheSessionGen();
+
+    await runGuarded(
+      forTab,
+      async (isCurrent) => {
+        const res = await apiRequest("GET", requestPath);
+        if (!isCurrent() || sessionGen !== getViewCacheSessionGen()) return;
+        if (res.ok) {
+          const payload = res.body ?? null;
+          setTabData({ tab: forTab, payload });
+          setTabError(null);
+          if (cacheKey && payload !== null) {
+            writeViewCache(accountId, cacheKey, payload, serverSecondsToMs(payload?.cached_at), sessionGen);
+          }
+        } else if (res.status === 401 || res.status === 403) {
+          // Lost access or profile became hidden: evict stored & displayed cache immediately.
+          if (cacheKey) removeViewCache(accountId, cacheKey);
+          setTabData(null);
+          setTabError({ tab: forTab, message: detailMessage(res.body, res.status) });
+        } else if (background && res.status === 429) {
+          // Background SWR hit rate limit: keep cached data quietly.
+        } else if (!background) {
+          setTabError({ tab: forTab, message: detailMessage(res.body, res.status) });
+        }
+      },
+      { background }
+    );
   }
 
   function targetParams(qs: URLSearchParams) {
@@ -415,17 +512,30 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
     }
   }
 
-  async function fetchOverview() {
-    const qs = new URLSearchParams({ lang });
-    targetParams(qs);
-    await fetchInto("overview", `/api/v1/stats/overview?${qs.toString()}`);
+  function targetCacheKey(): string {
+    const nick = nickname.trim().toLowerCase();
+    return nick ? `${realm}:${nick}` : "bound";
   }
 
-  async function fetchShip() {
+  async function fetchOverview(forceRefresh = false) {
+    const qs = new URLSearchParams({ lang });
+    targetParams(qs);
+    await fetchInto("overview", `/api/v1/stats/overview?${qs.toString()}`, {
+      cacheKey: `overview:${lang}:${targetCacheKey()}`,
+      forceRefresh,
+      supportsServerRefresh: true,
+    });
+  }
+
+  async function fetchShip(forceRefresh = false) {
     if (!shipQuery.trim()) return;
     const qs = new URLSearchParams({ ship_query: shipQuery.trim(), lang });
     targetParams(qs);
-    await fetchInto("ship", `/api/v1/stats/ship?${qs.toString()}`);
+    await fetchInto("ship", `/api/v1/stats/ship?${qs.toString()}`, {
+      cacheKey: `ship:${lang}:${targetCacheKey()}:${shipQuery.trim().toLowerCase()}`,
+      forceRefresh,
+      supportsServerRefresh: true,
+    });
   }
 
   function currentRecentRange(): RecentRange {
@@ -434,30 +544,47 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
     return { mode: "preset", days };
   }
 
-  async function fetchRecent(range: RecentRange = currentRecentRange()) {
+  function recentRangeCacheKey(range: RecentRange): string {
+    if (range.mode === "custom_date") return `since:${range.sinceDate}`;
+    if (range.mode === "custom_days") return `days:${range.days}`;
+    return `preset:${range.days}`;
+  }
+
+  async function fetchRecent(range: RecentRange = currentRecentRange(), forceRefresh = false) {
     const invalid = validateRecentRange(range);
     if (invalid) {
       reqIdRef.current += 1;
       setLoading(false);
+      setRefreshing(false);
       const t = RANGE_ERROR_TEXT[invalid];
       setTabError({ tab: "recent", message: zh ? t.zh : t.en });
       return;
     }
     const qs = new URLSearchParams({ ...buildRecentParams(range), lang });
     targetParams(qs);
-    await fetchInto("recent", `/api/v1/stats/recent?${qs.toString()}`);
+    await fetchInto("recent", `/api/v1/stats/recent?${qs.toString()}`, {
+      cacheKey: `recent:${lang}:${targetCacheKey()}:${recentRangeCacheKey(range)}`,
+      forceRefresh,
+      supportsServerRefresh: true,
+    });
   }
 
-  async function fetchRank() {
+  async function fetchRank(forceRefresh = false) {
     if (!shipQuery.trim()) return;
     const qs = new URLSearchParams({ realm, ship_query: shipQuery.trim(), lang });
-    await fetchInto("rank", `/api/v1/stats/ship-rank?${qs.toString()}`);
+    await fetchInto("rank", `/api/v1/stats/ship-rank?${qs.toString()}`, {
+      cacheKey: `rank:${lang}:${realm}:${shipQuery.trim().toLowerCase()}`,
+      forceRefresh,
+    });
   }
 
-  async function fetchClan() {
+  async function fetchClan(forceRefresh = false) {
     if (!clanTag.trim()) return;
     const qs = new URLSearchParams({ realm, tag: clanTag.trim() });
-    await fetchInto("clan", `/api/v1/stats/clan?${qs.toString()}`);
+    await fetchInto("clan", `/api/v1/stats/clan?${qs.toString()}`, {
+      cacheKey: `clan:${realm}:${clanTag.trim().toUpperCase()}`,
+      forceRefresh,
+    });
   }
 
   async function doRoll() {
@@ -467,23 +594,64 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
     await fetchInto("roll", `/api/v1/ships/roll?${qs.toString()}`);
   }
 
-  async function loadFeedAndFollows(cursor?: number) {
-    await runGuarded("feed", async (isCurrent) => {
-      const fRes = await apiRequest<any>("GET", "/api/v1/follows");
-      if (!isCurrent()) return;
-      if (fRes.ok) setFollows(Array.isArray(fRes.body?.follows) ? fRes.body.follows : []);
-      const qs = new URLSearchParams({ lang, limit: "15" });
-      if (cursor) qs.set("before_group_id", String(cursor));
-      const feedRes = await apiRequest<any>("GET", `/api/v1/feed?${qs.toString()}`);
-      if (!isCurrent()) return;
-      if (feedRes.ok) {
-        const items = Array.isArray(feedRes.body?.items) ? feedRes.body.items : [];
-        setFeedItems((prev) => (cursor ? [...prev, ...items] : items));
-        setNextCursor(feedRes.body?.next_cursor ?? null);
-      } else {
-        setTabError({ tab: "feed", message: detailMessage(feedRes.body, feedRes.status) });
+  async function loadFeedAndFollows(cursor?: number, forceRefresh = false) {
+    const feedCacheKey = `feed:items:${lang}`;
+    const cachedFollows = !cursor ? readViewCache<any[]>(accountId, "feed:follows") : null;
+    const cachedFeed = !cursor ? readViewCache<FeedCachePayload>(accountId, feedCacheKey) : null;
+
+    if (!cursor && !forceRefresh && cachedFeed) {
+      if (cachedFollows) setFollows(cachedFollows.data);
+      setFeedItems(cachedFeed.data.items);
+      setNextCursor(cachedFeed.data.nextCursor);
+      setTabError(null);
+      if (!isViewCacheStale(cachedFeed) && !isViewCacheStale(cachedFollows)) {
+        reqIdRef.current += 1;
+        setLoading(false);
+        setRefreshing(false);
+        return;
       }
-    });
+    }
+
+    const background = Boolean(!cursor && !forceRefresh && cachedFeed);
+    const sessionGen = getViewCacheSessionGen();
+    await runGuarded(
+      "feed",
+      async (isCurrent) => {
+        const fRes = await apiRequest<any>("GET", "/api/v1/follows");
+        if (!isCurrent() || sessionGen !== getViewCacheSessionGen()) return;
+        if (fRes.ok) {
+          const nextFollows = Array.isArray(fRes.body?.follows) ? fRes.body.follows : [];
+          setFollows(nextFollows);
+          writeViewCache(accountId, "feed:follows", nextFollows, undefined, sessionGen);
+        }
+        const qs = new URLSearchParams({ lang, limit: "15" });
+        if (cursor) qs.set("before_group_id", String(cursor));
+        const feedRes = await apiRequest<any>("GET", `/api/v1/feed?${qs.toString()}`);
+        if (!isCurrent() || sessionGen !== getViewCacheSessionGen()) return;
+        if (feedRes.ok) {
+          const items = Array.isArray(feedRes.body?.items) ? feedRes.body.items : [];
+          const nextCur = feedRes.body?.next_cursor ?? null;
+          setFeedItems((prev) => (cursor ? [...prev, ...items] : items));
+          setNextCursor(nextCur);
+          if (!cursor) {
+            writeViewCache<FeedCachePayload>(
+              accountId,
+              feedCacheKey,
+              { items, nextCursor: nextCur },
+              undefined,
+              sessionGen
+            );
+          }
+        } else if (feedRes.status === 401 || feedRes.status === 403) {
+          removeViewCache(accountId, feedCacheKey);
+          setFeedItems([]);
+          setTabError({ tab: "feed", message: detailMessage(feedRes.body, feedRes.status) });
+        } else if (!background) {
+          setTabError({ tab: "feed", message: detailMessage(feedRes.body, feedRes.status) });
+        }
+      },
+      { background }
+    );
   }
 
   async function handleAddFollow() {
@@ -499,24 +667,26 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
         setTabError({ tab: "feed", message: detailMessage(res.body, res.status) });
       }
     });
-    if (added) await loadFeedAndFollows();
+    if (added) await loadFeedAndFollows(undefined, true);
   }
 
   async function handleRemoveFollow(r: string, aid: number) {
+    removeViewCache(accountId, "feed:follows");
+    removeViewCacheByPrefix(accountId, "feed:items:");
     try {
       await apiRequest("DELETE", `/api/v1/follows/${r}/${aid}`);
     } catch {
       /* the reload below surfaces any persistent failure */
     }
     if (mountedRef.current && activeTabRef.current === "feed") {
-      await loadFeedAndFollows();
+      await loadFeedAndFollows(undefined, true);
     }
   }
 
   function pickPreset(d: number) {
     setRecentMode("preset");
     setDays(d);
-    void fetchRecent({ mode: "preset", days: d });
+    void fetchRecent({ mode: "preset", days: d }, false);
   }
 
   const TAB_META: Record<ParityTab, { icon: React.ReactNode; title: string; hint: string }> = {
@@ -651,14 +821,33 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
 
   return (
     <div className="h-full overflow-y-auto p-5 space-y-4" key={tab}>
-      <div className="flex items-center gap-3 animate-in" data-tauri-drag-region>
-        <div className="w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center">
-          {meta.icon}
+      <div className="flex items-center justify-between gap-3 animate-in" data-tauri-drag-region>
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
+            {meta.icon}
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-[17px] font-bold tracking-tight leading-tight">{meta.title}</h1>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">{meta.hint}</p>
+          </div>
         </div>
-        <div>
-          <h1 className="text-[17px] font-bold tracking-tight leading-tight">{meta.title}</h1>
-          <p className="text-xs text-[var(--text-muted)] mt-0.5">{meta.hint}</p>
-        </div>
+        {(tab === "overview" || tab === "ship" || tab === "recent" || tab === "feed") && (
+          <button
+            type="button"
+            disabled={loading || refreshing || (tab === "ship" && !shipQuery.trim())}
+            onClick={() => {
+              if (tab === "overview") void fetchOverview(true);
+              else if (tab === "ship") void fetchShip(true);
+              else if (tab === "recent") void fetchRecent(currentRecentRange(), true);
+              else if (tab === "feed") void loadFeedAndFollows(undefined, true);
+            }}
+            className="btn text-xs flex items-center gap-1.5 shrink-0"
+            title={zh ? "立即刷新最新数据" : "Refresh latest data"}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
+            {refreshing ? (zh ? "更新中..." : "Updating...") : zh ? "刷新" : "Refresh"}
+          </button>
+        )}
       </div>
 
       {/* Shared Query Bar */}
@@ -666,11 +855,11 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm }) => {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (tab === "overview") void fetchOverview();
-            else if (tab === "ship") void fetchShip();
-            else if (tab === "recent") void fetchRecent();
-            else if (tab === "rank") void fetchRank();
-            else if (tab === "clan") void fetchClan();
+            if (tab === "overview") void fetchOverview(false);
+            else if (tab === "ship") void fetchShip(false);
+            else if (tab === "recent") void fetchRecent(currentRecentRange(), false);
+            else if (tab === "rank") void fetchRank(false);
+            else if (tab === "clan") void fetchClan(false);
           }}
           noValidate
           className="card p-3 space-y-3"

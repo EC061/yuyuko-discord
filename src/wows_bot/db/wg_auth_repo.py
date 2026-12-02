@@ -705,9 +705,21 @@ class WgAuthRepository:
         payload_ct: str,
         ship_count: int,
         fetched_at: int | None = None,
-    ) -> WgSnapshotRow:
+        require_active_token_gen: int | None = None,
+    ) -> WgSnapshotRow | None:
         ts = int(fetched_at if fetched_at is not None else time.time())
         with self.db.transaction() as tx:
+            if require_active_token_gen is not None:
+                auth_rows = tx.query(
+                    """
+                    SELECT id FROM wg_authorizations
+                    WHERE id = ? AND realm = ? AND wg_account_id = ?
+                      AND status = 'active' AND token_gen = ?
+                    """,
+                    [authorization_id, realm, int(wg_account_id), int(require_active_token_gen)],
+                )
+                if not auth_rows:
+                    return None
             tx.execute(
                 """
                 INSERT INTO wg_private_snapshots (

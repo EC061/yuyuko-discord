@@ -1459,7 +1459,7 @@ def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
 
 def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
     out = normalize_results(_raw(), _constants())
-    assert out["normalization_version"] == NORMALIZATION_VERSION == 3
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 4
     by_id = {p["account_db_id"]: p for p in out["players"]}
 
     me = by_id[out["uploader_account_db_id"]]
@@ -1606,7 +1606,7 @@ def test_merge_backfills_v2_fields_into_v1_store() -> None:
     incoming = normalize_results(raw_b, _constants())
     merged = merge_results(existing, incoming)
 
-    assert merged["normalization_version"] == 3
+    assert merged["normalization_version"] == NORMALIZATION_VERSION
     assert merged["battle_context"] == v2["battle_context"]
     assert merged["uploader_account_db_ids"] == [1015, 1021]
     assert set(merged["private"]) == {"1015", "1021"}
@@ -1659,7 +1659,7 @@ def test_merge_upgrades_v2_asw_double_count_to_v3_without_conflict() -> None:
     v3_b = normalize_results(raw_b, consts)
 
     merged = merge_results(existing, v3_b)
-    assert merged["normalization_version"] == 3
+    assert merged["normalization_version"] == NORMALIZATION_VERSION
     assert merged["damage_mismatches"] == 0
     assert merged["uploader_account_db_ids"] == [1015, 1021]
     assert set(merged["private"]) == {"1015", "1021"}

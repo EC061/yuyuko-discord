@@ -134,8 +134,19 @@ class WgAuthService:
         self._pending_by_discord_confirm: dict[tuple[str, str], _WgPendingState] = {}
         self._bot_tickets: dict[str, _WgBotTicket] = {}
         self._port_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._bg_port_refreshes: set[tuple[str, int]] = set()
+        self._bg_tasks: set[asyncio.Task[None]] = set()
         self._login_sem = asyncio.Semaphore(4)
         self._reconciled_once = False
+
+    async def cancel_background_tasks(self) -> None:
+        tasks = [task for task in list(self._bg_tasks) if not task.done()]
+        for task in tasks:
+            task.cancel()
+        self._bg_tasks.clear()
+        self._bg_port_refreshes.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _new_lease_token(self) -> str:
         return f"{self._instance_id}:{uuid.uuid4().hex[:12]}"
@@ -1010,18 +1021,130 @@ class WgAuthService:
                 "fetched_at": 0,
             }
 
+        # Stale-while-revalidate: serve saved snapshot instantaneously and refresh in background
+        # when the cached snapshot is at least `cache_ttl` (5 min) old and caller did not force refresh.
+        if decrypted_snap is not None and snap is not None and not force_refresh:
+            self.repo.touch_last_used(row.id)
+            self._schedule_private_port_refresh(
+                row_id=row.id,
+                realm=realm,
+                wg_account_id=wg_account_id,
+            )
+            long_stale = (now - snap.fetched_at) >= max(cache_ttl * 6, 3600)
+            return decrypted_snap, {
+                "mode": "authorized",
+                "auth_status": self.serialize_authorization(row)["status"],
+                "stale": long_stale,
+                "refreshing": True,
+                "fetched_at": snap.fetched_at,
+                "cache_ttl_s": cache_ttl,
+                "auth_row": row,
+            }
+
+        return await self._fetch_and_save_private_port(
+            row=row,
+            realm=realm,
+            wg_account_id=wg_account_id,
+            force_refresh=force_refresh,
+            decrypted_snap=decrypted_snap,
+            snap=snap,
+            priority=PRIORITY_DISCORD,
+        )
+
+    def _schedule_private_port_refresh(
+        self,
+        *,
+        row_id: str,
+        realm: Realm,
+        wg_account_id: int,
+    ) -> None:
+        key = (realm, wg_account_id)
+        if key in self._bg_port_refreshes:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._bg_port_refreshes.add(key)
+
+        async def _runner() -> None:
+            try:
+                row = self.repo.get_by_id(row_id)
+                if (
+                    row is None
+                    or row.status != "active"
+                    or row.token_expires_at <= int(time.time())
+                    or row.origin != self.settings.wg_auth_origin
+                ):
+                    return
+                await self._fetch_and_save_private_port(
+                    row=row,
+                    realm=realm,
+                    wg_account_id=wg_account_id,
+                    force_refresh=False,
+                    decrypted_snap=None,
+                    snap=None,
+                    priority=PRIORITY_POLLER,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "Background private port refresh failed realm={} aid={}: {}",
+                    realm,
+                    wg_account_id,
+                    exc,
+                )
+            finally:
+                self._bg_port_refreshes.discard(key)
+
+        task = loop.create_task(_runner(), name=f"wg-port-refresh-{realm}-{wg_account_id}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _fetch_and_save_private_port(
+        self,
+        *,
+        row: WgAuthorizationRow,
+        realm: Realm,
+        wg_account_id: int,
+        force_refresh: bool,
+        decrypted_snap: dict[str, Any] | None,
+        snap: Any | None,
+        priority: int,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        cache_ttl = self.settings.wg_port_cache_seconds
+        if self.cipher is None:
+            return None, {"mode": "approximate", "auth_status": "undecryptable", "stale": False, "fetched_at": 0}
         if len(self._port_locks) > 500:
             for k in [k for k, lk in list(self._port_locks.items()) if not lk.locked()]:
                 self._port_locks.pop(k, None)
         lock = self._port_locks.setdefault((realm, wg_account_id), asyncio.Lock())
         async with lock:
-            # Re-check cache after acquiring single-flight lock
-            snap2 = self.repo.get_snapshot(realm, wg_account_id)
+            # Re-verify authorization is still active and unchanged after acquiring lock
+            fresh_row = self.repo.get_by_id(row.id)
+            now_lock = int(time.time())
             if (
-                not force_refresh
-                and snap2 is not None
-                and snap2.authorization_id == row.id
-                and (int(time.time()) - snap2.fetched_at) < cache_ttl
+                fresh_row is None
+                or fresh_row.status != "active"
+                or fresh_row.token_expires_at <= now_lock
+                or fresh_row.origin != self.settings.wg_auth_origin
+            ):
+                return None, {
+                    "mode": "approximate",
+                    "auth_status": self.serialize_authorization(fresh_row)["status"] if fresh_row else "revoked",
+                    "stale": False,
+                    "fetched_at": 0,
+                }
+
+            # Re-check cache after acquiring single-flight lock (avoid duplicate WG call if another
+            # in-flight fetch just landed a fresh snapshot while we waited on the lock).
+            snap2 = self.repo.get_snapshot(realm, wg_account_id)
+            fresh_window = 5 if force_refresh else cache_ttl
+            if (
+                snap2 is not None
+                and snap2.authorization_id == fresh_row.id
+                and (now_lock - snap2.fetched_at) < fresh_window
                 and self.cipher.has_kid(snap2.payload_kid)
             ):
                 try:
@@ -1030,19 +1153,18 @@ class WgAuthService:
                         snap2.payload_ct,
                         aad=snapshot_aad(snap2.authorization_id, realm, wg_account_id),
                     )
-                    self.repo.touch_last_used(row.id)
+                    self.repo.touch_last_used(fresh_row.id)
                     return cached_obj, {
                         "mode": "authorized",
-                        "auth_status": self.serialize_authorization(row)["status"],
+                        "auth_status": self.serialize_authorization(fresh_row)["status"],
                         "stale": False,
                         "fetched_at": snap2.fetched_at,
                         "cache_ttl_s": cache_ttl,
-                        "auth_row": row,
+                        "auth_row": fresh_row,
                     }
                 except TokenUndecryptableError:
                     pass
 
-            fresh_row = self.repo.get_by_id(row.id) or row
             payload_obj: dict[str, Any] | None = None
             for attempt in range(2):
                 try:
@@ -1055,7 +1177,7 @@ class WgAuthService:
                         realm,
                         wg_account_id,
                         raw_token,
-                        priority=PRIORITY_DISCORD,
+                        priority=priority,
                     )
                     priv = (acct_info or {}).get("private")
                     if not isinstance(priv, dict):
@@ -1076,7 +1198,11 @@ class WgAuthService:
                     if exc.code == 407 and exc.wg_message == "INVALID_ACCESS_TOKEN" and attempt == 0:
                         # Might have just been prolonged concurrently -> re-read row once
                         reread = self.repo.get_by_id(fresh_row.id)
-                        if reread is not None and reread.token_gen != fresh_row.token_gen:
+                        if (
+                            reread is not None
+                            and reread.status == "active"
+                            and reread.token_gen != fresh_row.token_gen
+                        ):
                             fresh_row = reread
                             continue
                     logger.warning(
@@ -1101,7 +1227,16 @@ class WgAuthService:
                     payload_kid=s_kid,
                     payload_ct=s_ct,
                     ship_count=len(payload_obj["port"]),
+                    require_active_token_gen=fresh_row.token_gen,
                 )
+                if saved_snap is None:
+                    # Authorization was revoked or rotated while WG fetch was in flight — never resurrect snapshot.
+                    return None, {
+                        "mode": "approximate",
+                        "auth_status": "revoked",
+                        "stale": False,
+                        "fetched_at": 0,
+                    }
                 self.repo.touch_last_used(fresh_row.id)
                 return payload_obj, {
                     "mode": "authorized",

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   FolderOpen,
   Link2,
@@ -28,6 +28,14 @@ import {
   setServerUrl,
   startDiscordOAuth,
 } from "../lib/bridge";
+import {
+  bumpViewCacheSessionGen,
+  clearAccountViewCache,
+  getViewCacheSessionGen,
+  isViewCacheStale,
+  readViewCache,
+  writeViewCache,
+} from "../lib/viewCache";
 import type { AppAccount, CurrencyCode, Lang, Realm, WowsBinding, WowsPathStatus } from "../types";
 import type { WgAuthorizationItem } from "../types/festive";
 
@@ -78,20 +86,33 @@ export const SettingsView: React.FC<Props> = ({
   const [prFocus, setPrFocusMode] = usePrFocus();
   const [bindRealm, setBindRealm] = useState<Realm>("na");
   const [bindNick, setBindNick] = useState("");
-  const [wgAuths, setWgAuths] = useState<WgAuthorizationItem[]>([]);
+  const [wgAuths, setWgAuths] = useState<WgAuthorizationItem[]>(
+    () => readViewCache<WgAuthorizationItem[]>(account.id, "festive:wg-auth")?.data ?? []
+  );
   const [wgModalOpen, setWgModalOpen] = useState(false);
+  const prevWgAuthSeqRef = useRef(wgAuthEventSeq);
 
-  async function loadWgAuths() {
+  async function loadWgAuths(force = false) {
+    const cached = readViewCache<WgAuthorizationItem[]>(account.id, "festive:wg-auth");
+    if (cached) setWgAuths(cached.data);
+    if (!force && cached && !isViewCacheStale(cached)) return;
+    const sessionGen = getViewCacheSessionGen();
     try {
       const res = await apiRequest<{ enabled: boolean; accounts: WgAuthorizationItem[] }>("GET", "/api/v1/wg-auth/accounts");
-      if (res.ok && res.body?.accounts) setWgAuths(res.body.accounts);
+      if (sessionGen !== getViewCacheSessionGen()) return;
+      if (res.ok && res.body?.accounts) {
+        setWgAuths(res.body.accounts);
+        writeViewCache(account.id, "festive:wg-auth", res.body.accounts, undefined, sessionGen);
+      }
     } catch {
       /* ignore transient network error */
     }
   }
 
   useEffect(() => {
-    void loadWgAuths();
+    const seqChanged = prevWgAuthSeqRef.current !== wgAuthEventSeq;
+    prevWgAuthSeqRef.current = wgAuthEventSeq;
+    void loadWgAuths(seqChanged);
   }, [account.id, wgAuthEventSeq]);
   const [addEmail, setAddEmail] = useState("");
   const [addPass, setAddPass] = useState("");
@@ -109,6 +130,8 @@ export const SettingsView: React.FC<Props> = ({
     const res = await apiRequest("POST", "/api/v1/bindings", { realm: bindRealm, nickname: bindNick.trim() });
     if (res.ok) {
       setBindNick("");
+      bumpViewCacheSessionGen();
+      clearAccountViewCache(account.id);
       setMsg(zh ? "WoWS 账号绑定成功（已与 Discord 同步）" : "WoWS account bound (synced with Discord)");
       await onRefreshAccount();
     } else {
@@ -121,6 +144,8 @@ export const SettingsView: React.FC<Props> = ({
     setErr(null);
     try {
       await startDiscordOAuth("link");
+      bumpViewCacheSessionGen();
+      clearAccountViewCache(account.id);
       setMsg(zh ? "Discord 绑定并合并数据成功！" : "Discord linked & data merged!");
       await onRefreshAccount();
     } catch (e: any) {
@@ -133,6 +158,8 @@ export const SettingsView: React.FC<Props> = ({
     setErr(null);
     const res = await apiRequest("POST", "/api/v1/auth/unlink-discord");
     if (res.ok) {
+      bumpViewCacheSessionGen();
+      clearAccountViewCache(account.id);
       setMsg(zh ? "已解绑 Discord（Bot 数据仍保留在原 Discord ID 下）" : "Discord unlinked (bot data remains on Discord ID)");
       await onRefreshAccount();
     } else {
@@ -476,7 +503,9 @@ export const SettingsView: React.FC<Props> = ({
             authorizations={wgAuths}
             onClose={() => setWgModalOpen(false)}
             onAuthorized={async () => {
-              await loadWgAuths();
+              bumpViewCacheSessionGen();
+              clearAccountViewCache(account.id);
+              await loadWgAuths(true);
               await onRefreshAccount();
             }}
           />

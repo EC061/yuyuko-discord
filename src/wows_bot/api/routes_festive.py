@@ -29,13 +29,24 @@ def _owner_keys(account: AppAccount) -> tuple[str, str | None]:
     return primary, fallback
 
 
-async def _safe_clan_tag(container: ApiContainer, realm: Realm, account_id: int) -> str | None:
-    try:
-        clan = await container.queries.wg.get_account_clan(realm, account_id)
-        if isinstance(clan, dict) and clan.get("tag"):
-            return str(clan["tag"])
-    except WGApiError:
+def _cached_clan_tag(
+    container: ApiContainer,
+    realm: Realm,
+    account_id: int,
+    *,
+    force_refresh: bool = False,
+) -> str | None:
+    """Read clan tag from lightweight SQLite cache only; PortResolver fetches live clan when needed."""
+    if force_refresh:
         return None
+    clan_getter = getattr(container.repo, "get_account_stats_cache_clan", None)
+    if callable(clan_getter):
+        found, clan = clan_getter(realm, account_id)
+        if found:
+            return str(clan["tag"]) if isinstance(clan, dict) and clan.get("tag") else None
+    tracked = container.repo.get_tracked_account(realm, account_id)
+    if tracked is not None and (tracked.clan_tag is not None or tracked.baseline_seeded):
+        return str(tracked.clan_tag) if tracked.clan_tag else None
     return None
 
 
@@ -45,6 +56,8 @@ async def _resolve_festive_target(
     realm_param: str | None,
     nickname_param: str | None,
     account_id_param: int | None,
+    *,
+    force_refresh: bool = False,
 ) -> tuple[Realm, int, str, str | None, bool]:
     """Return (realm, wg_account_id, nickname, clan_tag, is_caller_owned)."""
     primary, fallback = _owner_keys(account)
@@ -60,7 +73,7 @@ async def _resolve_festive_target(
         bindings = container.repo.list_bindings(primary)
         matched_b = next((b for b in bindings if b.realm == realm and b.account_id == account_id_param), None)
         nick = matched_b.nickname if matched_b else f"Player_{account_id_param}"
-        clan_tag = await _safe_clan_tag(container, realm, account_id_param)
+        clan_tag = _cached_clan_tag(container, realm, account_id_param, force_refresh=force_refresh)
         return realm, account_id_param, nick, clan_tag, is_owned
 
     if realm_param and nickname_param:
@@ -77,7 +90,7 @@ async def _resolve_festive_target(
             container.wg_auth is not None
             and container.wg_auth.repo.get_for_owner(primary, realm, aid, fallback_owner_key=fallback) is not None
         )
-        clan_tag = await _safe_clan_tag(container, realm, aid)
+        clan_tag = _cached_clan_tag(container, realm, aid, force_refresh=force_refresh)
         return realm, aid, nick, clan_tag, is_owned
 
     binding = container.repo.get_default_binding(primary)
@@ -87,16 +100,16 @@ async def _resolve_festive_target(
             auths = container.wg_auth.repo.list_for_owner(primary, fallback_owner_key=fallback)
             if auths:
                 a0 = auths[0]
-                clan_tag = await _safe_clan_tag(container, a0.realm, a0.wg_account_id)
+                clan_tag = _cached_clan_tag(container, a0.realm, a0.wg_account_id, force_refresh=force_refresh)
                 return a0.realm, a0.wg_account_id, a0.nickname, clan_tag, True
         raise HTTPException(status_code=404, detail="no_bound_wows_account")
 
-    clan_tag = await _safe_clan_tag(container, binding.realm, binding.account_id)
     is_owned = bool(
         container.wg_auth is not None
         and container.wg_auth.repo.get_for_owner(primary, binding.realm, binding.account_id, fallback_owner_key=fallback)
         is not None
     )
+    clan_tag = _cached_clan_tag(container, binding.realm, binding.account_id, force_refresh=force_refresh)
     return binding.realm, binding.account_id, binding.nickname, clan_tag, is_owned
 
 
@@ -186,7 +199,7 @@ async def festive_snapshot(
 
     svc = _require_festive(container)
     t_realm, t_aid, t_nick, t_clan, is_owned = await _resolve_festive_target(
-        account, container, realm, nickname, account_id
+        account, container, realm, nickname, account_id, force_refresh=refresh
     )
     primary, fallback = _owner_keys(account)
     try:
@@ -200,7 +213,7 @@ async def festive_snapshot(
             caller_fallback_owner_key=fallback if is_owned else None,
             allow_private=is_owned,
             include_wallet=is_owned,
-            force_refresh=refresh and is_owned,
+            force_refresh=refresh,
             clan_coal_pct=clan_coal_pct,
             clan_steel_pct=clan_steel_pct,
             clan_rp_pct=clan_rp_pct,
