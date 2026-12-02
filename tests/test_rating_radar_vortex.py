@@ -1638,3 +1638,651 @@ async def test_radar_stage2_retry_debouncer_coalesces_recoveries(
     finally:
         await wg.aclose()
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_radar_stage1_name_504_does_not_mark_hidden_and_recovers_in_stage2_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Stage-1A /account/list/ fails with 504, public players stay retrying (NEVER hidden) and recover."""
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "stage1_name_504")
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+
+    # Simulate 504 on Stage-1A batch AND Stage-2 initial batch, then succeed on per-player retry!
+    name_calls = 0
+
+    async def _flaky_search_batch(realm: str, nicknames: list[str], *, priority: int = 0) -> dict[str, dict[str, object]]:
+        nonlocal name_calls
+        name_calls += 1
+        if name_calls <= 2:
+            raise WGApiError("WG API error (504) on na:/account/list/: SOURCE_NOT_AVAILABLE", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+        directory = {
+            "kabo0m939": {"account_id": 1001, "nickname": "KABo0m939"},
+            "realhidden": {"account_id": 1002, "nickname": "RealHidden"},
+        }
+        return {n.lower(): directory[n.lower()] for n in nicknames if n.lower() in directory}
+
+    started = int(time.time()) - 60
+
+    async def _fake_info_batch(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object]]:
+        table = {
+            1001: {
+                "account_id": 1001,
+                "nickname": "KABo0m939",
+                "hidden_profile": False,
+                "last_battle_time": started - 3600,
+                "statistics": {"pvp": {"battles": 4308, "wins": 2174}},
+            },
+            1002: {
+                "account_id": 1002,
+                "nickname": "RealHidden",
+                "hidden_profile": True,
+                "last_battle_time": 0,
+                "statistics": None,
+            },
+        }
+        return {aid: table[aid] for aid in aids if aid in table}
+
+    async def _fake_clan_batch(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object] | None]:
+        clans = {1001: {"tag": "HAI"}, 1002: {"tag": "OFART"}}
+        return {aid: clans.get(aid) for aid in aids}
+
+    async def _fake_ships(realm: str, aid: int, **kwargs: object) -> list[dict[str, object]]:
+        assert aid == 1001  # Never called for genuinely hidden player 1002!
+        return _make_ship_payload(4178523856, battles=60)
+
+    monkeypatch.setattr(wg, "search_accounts_exact_batch", _flaky_search_batch)
+    monkeypatch.setattr(wg, "get_accounts_info_batch", _fake_info_batch)
+    monkeypatch.setattr(wg, "get_accounts_clan_batch", _fake_clan_batch)
+    monkeypatch.setattr(wg, "get_account_ships_stats", _fake_ships)
+
+    try:
+        stage1_doc = await radar.ingest_live_match(
+            owner_account_id=owner.id,
+            realm="na",
+            map_name="spaces/15_NE_north",
+            map_display_name="North",
+            match_group="pvp",
+            game_logic="Domination",
+            started_at=started,
+            vehicles=[
+                {"name": "KABo0m939", "ship_id": 4178523856, "relation": 0},
+                {"name": "RealHidden", "ship_id": 4178524144, "relation": 2},
+                {"name": "GhostNotFound", "ship_id": 4178524144, "relation": 2},
+            ],
+            lang="zh",
+        )
+
+        # Immediately after Stage-1 504: ZERO players falsely stamped hidden_profile!
+        s1_by_name = {p["nickname"]: p for p in stage1_doc["players"]}
+        assert s1_by_name["KABo0m939"]["hidden_profile"] is False
+        assert s1_by_name["KABo0m939"]["stats_status"] == "retrying"
+        assert s1_by_name["KABo0m939"]["post_status"] == "pending"
+        assert stage1_doc["summary"]["friendly"]["hidden_count"] == 0
+        assert "我方隐藏马：无" in stage1_doc["summary"]["briefing_zh"]
+
+        # Let Stage 2 + exponential-backoff per-player retries finish
+        while radar._bg_tasks:
+            await asyncio.gather(*list(radar._bg_tasks))
+
+        saved = accounts.get_live_match_internal(stage1_doc["id"])
+        assert saved is not None
+        by_name = {p["nickname"]: p for p in saved["players"]}
+
+        # Public player fully recovered with account_id, clan, account stats, ship stats, and pre_ship_snapshot!
+        kab = by_name["KABo0m939"]
+        assert kab["hidden_profile"] is False
+        assert kab["account_id"] == 1001
+        assert kab["clan_tag"] == "HAI"
+        assert kab["account_battles"] == 4308
+        assert kab["account_wr"] == round((2174 / 4308) * 100.0, 2)
+        assert kab["stats_status"] == "ok"
+        assert kab["predicted_rating"] is not None
+        assert kab["pre_ship_snapshot"] is not None
+        assert kab["post_status"] == "pending"
+
+        # Genuinely hidden player accurately detected from WG /account/info/
+        hid = by_name["RealHidden"]
+        assert hid["hidden_profile"] is True
+        assert hid["account_id"] == 1002
+        assert hid["clan_tag"] == "OFART"
+        assert hid["predicted_tier"] == "hidden"
+        assert hid["post_status"] == "hidden"
+
+        # Truly non-existent nickname marked unavailable/unresolved — NEVER falsely hidden!
+        ghost = by_name["GhostNotFound"]
+        assert ghost["hidden_profile"] is False
+        assert ghost["account_id"] is None
+        assert ghost["stats_status"] == "unavailable"
+        assert ghost["post_status"] == "unresolved"
+
+        # Team summary counts only the 1 truly hidden enemy, never the unavailable player
+        assert saved["summary"]["friendly"]["hidden_count"] == 0
+        assert saved["summary"]["enemy"]["hidden_count"] == 1
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_radar_stage1b_independent_clan_and_info_504_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage-1B /clans/accountinfo/ 504 never drops /account/info/, and /account/info/ 504 recovers in Stage 2."""
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "stage1_name_504")
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+    started = int(time.time()) - 60
+
+    info_calls = 0
+    clan_calls = 0
+
+    async def _search_ok(realm: str, nicknames: list[str], *, priority: int = 0) -> dict[str, dict[str, object]]:
+        return {"alpha": {"account_id": 2001, "nickname": "Alpha"}}
+
+    async def _flaky_info(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object]]:
+        nonlocal info_calls
+        info_calls += 1
+        if info_calls == 1:
+            raise WGApiError("WG API error (504) on na:/account/info/: SOURCE_NOT_AVAILABLE", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+        return {
+            2001: {
+                "account_id": 2001,
+                "nickname": "Alpha",
+                "hidden_profile": False,
+                "last_battle_time": started - 1200,
+                "statistics": {"pvp": {"battles": 3000, "wins": 1650}},
+            }
+        }
+
+    async def _flaky_clan(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object] | None]:
+        nonlocal clan_calls
+        clan_calls += 1
+        if clan_calls == 1:
+            raise WGApiError("WG API error (504) on na:/clans/accountinfo/: SOURCE_NOT_AVAILABLE", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+        return {2001: {"tag": "SQ8"}}
+
+    async def _fake_ships(realm: str, aid: int, **kwargs: object) -> list[dict[str, object]]:
+        return _make_ship_payload(4178523856, battles=50)
+
+    monkeypatch.setattr(wg, "search_accounts_exact_batch", _search_ok)
+    monkeypatch.setattr(wg, "get_accounts_info_batch", _flaky_info)
+    monkeypatch.setattr(wg, "get_accounts_clan_batch", _flaky_clan)
+    monkeypatch.setattr(wg, "get_account_ships_stats", _fake_ships)
+
+    try:
+        stage1_doc = await radar.ingest_live_match(
+            owner_account_id=owner.id,
+            realm="na",
+            map_name="spaces/15_NE_north",
+            map_display_name="North",
+            match_group="pvp",
+            game_logic="Domination",
+            started_at=started,
+            vehicles=[{"name": "Alpha", "ship_id": 4178523856, "relation": 0}],
+            lang="zh",
+        )
+        assert stage1_doc["players"][0]["hidden_profile"] is False
+        assert stage1_doc["players"][0]["account_battles"] is None
+
+        while radar._bg_tasks:
+            await asyncio.gather(*list(radar._bg_tasks))
+
+        saved = accounts.get_live_match_internal(stage1_doc["id"])
+        assert saved is not None
+        p = saved["players"][0]
+        assert p["hidden_profile"] is False
+        assert p["account_battles"] == 3000
+        assert p["account_wr"] == 55.0
+        assert p["clan_tag"] == "SQ8"
+        assert p["stats_status"] == "ok"
+        assert p["predicted_rating"] is not None
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_search_accounts_exact_batch_bisects_validation_errors_and_raises_504(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One malformed nickname (402/407) is isolated via bisection; 504 still raises WGApiError for retry."""
+    from wows_bot.clients import wg_api as wg_api_mod
+    from wows_bot.clients.wg_api import WGApiClient, WGApiError
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(wg_api_mod.asyncio, "sleep", _no_sleep)
+    wg = WGApiClient("test_app_key", rate_per_sec=200.0)
+    try:
+        with respx.mock(assert_all_called=False) as mock:
+            def _handle(request: httpx.Request) -> httpx.Response:
+                search = request.url.params.get("search", "")
+                names = search.split(",")
+                if "x" in names:
+                    return httpx.Response(
+                        200,
+                        json={"status": "error", "error": {"code": 407, "message": "NOT_ENOUGH_SEARCH_LENGTH"}},
+                    )
+                directory = {
+                    "ValidOne": {"account_id": 101, "nickname": "ValidOne"},
+                    "ValidTwo": {"account_id": 102, "nickname": "ValidTwo"},
+                }
+                return httpx.Response(
+                    200,
+                    json={"status": "ok", "data": [directory[n] for n in names if n in directory]},
+                )
+
+            mock.get("https://api.worldofwarships.com/wows/account/list/").mock(side_effect=_handle)
+            res = await wg.search_accounts_exact_batch("na", ["ValidOne", "x", "ValidTwo"])
+            assert set(res.keys()) == {"validone", "validtwo"}
+            assert res["validone"]["account_id"] == 101
+            assert res["validtwo"]["account_id"] == 102
+
+        # Transient 504 SOURCE_NOT_AVAILABLE must still raise WGApiError (never silently return {})
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"status": "error", "error": {"code": 504, "message": "SOURCE_NOT_AVAILABLE"}},
+                )
+            )
+            with pytest.raises(WGApiError):
+                await wg.search_accounts_exact_batch("na", ["ValidOne", "ValidTwo"])
+
+        # Request-wide auth/IP/disabled-method errors MUST raise immediately on 1 request (zero bisection!)
+        for err_code, err_msg in (
+            (407, "INVALID_APPLICATION_ID"),
+            (407, "INVALID_IP_ADDRESS"),
+            (407, "APPLICATION_IS_BLOCKED"),
+            (404, "METHOD_DISABLED"),
+        ):
+            with respx.mock(assert_all_called=True) as mock:
+                route = mock.get("https://api.worldofwarships.com/wows/account/list/").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={"status": "error", "error": {"code": err_code, "message": err_msg}},
+                    )
+                )
+                with pytest.raises(WGApiError):
+                    await wg.search_accounts_exact_batch("na", ["ValidOne", "ValidTwo", "ValidThree", "ValidFour"])
+                assert route.call_count == 1
+    finally:
+        await wg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_radar_sustained_504_outage_stays_batched_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 12-player sustained /account/list/ 504 outage stays batched (O(waves), never N*waves) and settles to unavailable."""
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "sustained_504")
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+
+    search_calls = 0
+
+    async def _always_504(realm: str, nicknames: list[str], *, priority: int = 0) -> dict[str, dict[str, object]]:
+        nonlocal search_calls
+        search_calls += 1
+        raise WGApiError("WG API error (504) on na:/account/list/: SOURCE_NOT_AVAILABLE", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+
+    monkeypatch.setattr(wg, "search_accounts_exact_batch", _always_504)
+
+    try:
+        vehicles = [
+            {"name": f"Player_{i:02d}", "ship_id": 4178523856, "relation": 0 if i == 0 else (1 if i < 6 else 2)}
+            for i in range(12)
+        ]
+        started = int(time.time()) - 60
+        doc = await radar.ingest_live_match(
+            owner_account_id=owner.id,
+            realm="na",
+            map_name="spaces/15_NE_north",
+            map_display_name="North",
+            match_group="pvp",
+            game_logic="Domination",
+            started_at=started,
+            vehicles=vehicles,
+            lang="zh",
+        )
+        while radar._bg_tasks:
+            await asyncio.gather(*list(radar._bg_tasks))
+
+        # 1 Stage-1A + 1 Stage-2 Pass-1 + ~6 backoff waves = <= 9 batched calls (NOT 12 * 7 = 84+)!
+        assert search_calls <= 9
+        saved = accounts.get_live_match_internal(doc["id"])
+        assert saved is not None
+        assert all(p["hidden_profile"] is False for p in saved["players"])
+        assert all(p["stats_status"] == "unavailable" for p in saved["players"])
+        assert all(p["post_status"] == "unresolved" for p in saved["players"])
+        assert saved["summary"]["friendly"]["hidden_count"] == 0
+        assert saved["summary"]["enemy"]["hidden_count"] == 0
+        assert "我方隐藏马：无" in saved["summary"]["briefing_zh"]
+        # Unobserved players still contribute to the 5.0 imputed prior
+        assert saved["summary"]["friendly"]["imputed_predicted_rating"] == 5.0
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_radar_info_outage_does_not_block_ships_clan_only_recovers_and_missing_info_stays_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/account/info/ 504 doesn't block /ships/stats/; clan-only 504 recovers on retry; {aid: None} stays unavailable."""
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "info_and_clan_iso")
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+    started = int(time.time()) - 60
+
+    # --- Case A: /account/info/ fails in Stage-1B & Pass-1, succeeds on retry wave; /ships/stats/ works immediately ---
+    info_calls_a = 0
+    clan_calls_a = 0
+
+    async def _search_a(realm: str, nicknames: list[str], *, priority: int = 0) -> dict[str, dict[str, object]]:
+        return {
+            "infoout": {"account_id": 3001, "nickname": "InfoOut"},
+            "clanout": {"account_id": 3002, "nickname": "ClanOut"},
+            "goneacct": {"account_id": 3003, "nickname": "GoneAcct"},
+        }
+
+    async def _info_a(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object]]:
+        nonlocal info_calls_a
+        info_calls_a += 1
+        if info_calls_a <= 2:
+            raise WGApiError("504", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+        return {
+            3001: {
+                "account_id": 3001,
+                "nickname": "InfoOut",
+                "hidden_profile": False,
+                "last_battle_time": started - 3600,
+                "statistics": {"pvp": {"battles": 2500, "wins": 1350}},
+            },
+            3002: {
+                "account_id": 3002,
+                "nickname": "ClanOut",
+                "hidden_profile": False,
+                "last_battle_time": started - 3600,
+                "statistics": {"pvp": {"battles": 1800, "wins": 900}},
+            },
+            # 3003 intentionally absent -> WG returned null for deleted account
+        }
+
+    async def _clan_a(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object] | None]:
+        nonlocal clan_calls_a
+        clan_calls_a += 1
+        if clan_calls_a <= 2:
+            raise WGApiError("504", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+        return {3001: {"tag": "ALPHA"}, 3002: {"tag": "BETA"}, 3003: None}
+
+    async def _ships_a(realm: str, aid: int, **kwargs: object) -> list[dict[str, object]]:
+        return _make_ship_payload(4178523856, battles=45)
+
+    monkeypatch.setattr(wg, "search_accounts_exact_batch", _search_a)
+    monkeypatch.setattr(wg, "get_accounts_info_batch", _info_a)
+    monkeypatch.setattr(wg, "get_accounts_clan_batch", _clan_a)
+    monkeypatch.setattr(wg, "get_account_ships_stats", _ships_a)
+
+    try:
+        doc = await radar.ingest_live_match(
+            owner_account_id=owner.id,
+            realm="na",
+            map_name="spaces/15_NE_north",
+            map_display_name="North",
+            match_group="pvp",
+            game_logic="Domination",
+            started_at=started,
+            vehicles=[
+                {"name": "InfoOut", "ship_id": 4178523856, "relation": 0},
+                {"name": "ClanOut", "ship_id": 4178523856, "relation": 1},
+            ],
+            lang="zh",
+        )
+        while radar._bg_tasks:
+            await asyncio.gather(*list(radar._bg_tasks))
+
+        saved = accounts.get_live_match_internal(doc["id"])
+        assert saved is not None
+        by_name = {p["nickname"]: p for p in saved["players"]}
+        assert by_name["InfoOut"]["stats_status"] == "ok"
+        assert by_name["InfoOut"]["predicted_rating"] is not None
+        assert by_name["InfoOut"]["pre_ship_snapshot"] is not None
+        assert by_name["InfoOut"]["account_battles"] == 2500
+        assert by_name["InfoOut"]["clan_tag"] == "ALPHA"
+        assert by_name["ClanOut"]["clan_tag"] == "BETA"
+
+        # --- Case B: /account/info/ succeeds in Stage-1B with {3003: None}, /clans/accountinfo/ fails twice then recovers ---
+        clan_calls_b = 0
+
+        async def _info_b(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object]]:
+            return {
+                3002: {
+                    "account_id": 3002,
+                    "nickname": "ClanOut",
+                    "hidden_profile": False,
+                    "last_battle_time": started - 3600,
+                    "statistics": {"pvp": {"battles": 1800, "wins": 900}},
+                }
+                # 3003 missing -> info_not_found
+            }
+
+        async def _clan_b(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object] | None]:
+            nonlocal clan_calls_b
+            clan_calls_b += 1
+            if clan_calls_b <= 2:
+                raise WGApiError("504", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+            return {3002: {"tag": "CLANOK"}}
+
+        monkeypatch.setattr(wg, "get_accounts_info_batch", _info_b)
+        monkeypatch.setattr(wg, "get_accounts_clan_batch", _clan_b)
+
+        doc_b = await radar.ingest_live_match(
+            owner_account_id=owner.id,
+            realm="na",
+            map_name="spaces/15_NE_north",
+            map_display_name="North",
+            match_group="pvp",
+            game_logic="Domination",
+            started_at=started - 600,
+            vehicles=[
+                {"name": "ClanOut", "ship_id": 4178523856, "relation": 0},
+                {"name": "GoneAcct", "ship_id": 4178524144, "relation": 2},
+            ],
+            lang="zh",
+        )
+        # Immediately after Stage 1B: ClanOut's /account/info/ was NOT discarded by clan 504!
+        s1_b = {p["nickname"]: p for p in doc_b["players"]}
+        assert s1_b["ClanOut"]["account_battles"] == 1800
+        assert s1_b["GoneAcct"]["stats_status"] == "unavailable"
+        assert s1_b["GoneAcct"]["hidden_profile"] is False
+
+        while radar._bg_tasks:
+            await asyncio.gather(*list(radar._bg_tasks))
+
+        saved_b = accounts.get_live_match_internal(doc_b["id"])
+        assert saved_b is not None
+        by_name_b = {p["nickname"]: p for p in saved_b["players"]}
+        # Clan tag recovered via batched retry even though /account/info/ & /ships/stats/ succeeded in Pass 1!
+        assert by_name_b["ClanOut"]["clan_tag"] == "CLANOK"
+        # Missing /account/info/ entry stayed unavailable/unresolved (NOT overwritten to ok/pending!)
+        assert by_name_b["GoneAcct"]["stats_status"] == "unavailable"
+        assert by_name_b["GoneAcct"]["post_status"] == "unresolved"
+        assert by_name_b["GoneAcct"]["hidden_profile"] is False
+    finally:
+        await wg.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_radar_late_recovery_baseline_guard_terminal_cleanup_and_wg_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Late recovery after battle recorded skips pre_ship_snapshot; terminal match clears retrying; disabled WG marks unavailable."""
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.services import radar as radar_mod
+
+    dbm, repo, accounts, wg, events, radar, owner = _seed_retry_env(tmp_path, "late_and_terminal")
+    monkeypatch.setattr(radar_mod.random, "uniform", lambda _a, _b: 1.0)
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+    started = int(time.time()) - 120
+
+    try:
+        # 1. Late recovery where last_battle_time already advanced >= started_at - 60:
+        #    display stats load (stats_status="ok") but pre_ship_snapshot is None and post_status="unresolved".
+        name_calls = 0
+
+        async def _late_search(realm: str, nicknames: list[str], *, priority: int = 0) -> dict[str, dict[str, object]]:
+            nonlocal name_calls
+            name_calls += 1
+            if name_calls <= 2:
+                raise WGApiError("504", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+            return {"latecap": {"account_id": 4001, "nickname": "LateCap"}}
+
+        async def _late_info(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object]]:
+            return {
+                4001: {
+                    "account_id": 4001,
+                    "nickname": "LateCap",
+                    "hidden_profile": False,
+                    "last_battle_time": started + 30,  # Current battle already entered WG counters!
+                    "statistics": {"pvp": {"battles": 1200, "wins": 600}},
+                }
+            }
+
+        async def _late_clan(realm: str, aids: list[int], **kwargs: object) -> dict[int, dict[str, object] | None]:
+            return {4001: None}
+
+        async def _late_ships(realm: str, aid: int, **kwargs: object) -> list[dict[str, object]]:
+            return _make_ship_payload(4178523856, battles=30)
+
+        monkeypatch.setattr(wg, "search_accounts_exact_batch", _late_search)
+        monkeypatch.setattr(wg, "get_accounts_info_batch", _late_info)
+        monkeypatch.setattr(wg, "get_accounts_clan_batch", _late_clan)
+        monkeypatch.setattr(wg, "get_account_ships_stats", _late_ships)
+
+        doc1 = await radar.ingest_live_match(
+            owner_account_id=owner.id,
+            realm="na",
+            map_name="spaces/15_NE_north",
+            map_display_name="North",
+            match_group="pvp",
+            game_logic="Domination",
+            started_at=started,
+            vehicles=[{"name": "LateCap", "ship_id": 4178523856, "relation": 0}],
+            lang="zh",
+        )
+        while radar._bg_tasks:
+            await asyncio.gather(*list(radar._bg_tasks))
+
+        saved1 = accounts.get_live_match_internal(doc1["id"])
+        assert saved1 is not None
+        p1 = saved1["players"][0]
+        assert p1["stats_status"] == "ok"
+        assert p1["predicted_rating"] is not None
+        assert p1["pre_ship_snapshot"] is None
+        assert p1["post_status"] == "unresolved"
+
+        # 2. Match becoming terminal while retrying suppresses stale radar.player_resolved and clears 'retrying'
+        retry_gate = asyncio.Event()
+        wake_gate = asyncio.Event()
+
+        async def _gated_search(realm: str, nicknames: list[str], *, priority: int = 0) -> dict[str, dict[str, object]]:
+            raise WGApiError("504", code=504, wg_message="SOURCE_NOT_AVAILABLE")
+
+        async def _gated_sleep(_seconds: float) -> None:
+            retry_gate.set()
+            await wake_gate.wait()
+
+        monkeypatch.setattr(wg, "search_accounts_exact_batch", _gated_search)
+        monkeypatch.setattr(radar, "_sleep", _gated_sleep)
+
+        async with events.subscribe(owner.id) as sub:
+            doc2 = await radar.ingest_live_match(
+                owner_account_id=owner.id,
+                realm="na",
+                map_name="spaces/15_NE_north",
+                map_display_name="North",
+                match_group="pvp",
+                game_logic="Domination",
+                started_at=started - 900,
+                vehicles=[{"name": "TermCap", "ship_id": 4178523856, "relation": 0}],
+                lang="zh",
+            )
+            await asyncio.wait_for(retry_gate.wait(), timeout=2.0)
+            # Drain events from Pass 1, then mark match completed (simulating replay attachment)
+            while not sub.empty():
+                sub.get_nowait()
+            cur2 = accounts.get_live_match_internal(doc2["id"])
+            assert cur2 is not None
+            cur2["status"] = "completed"
+            radar_mod._finalize_retrying_players_if_terminal(cur2)
+            accounts.save_live_match(cur2)
+
+            wake_gate.set()
+            while radar._bg_tasks:
+                await asyncio.gather(*list(radar._bg_tasks))
+
+            late_events: list[dict[str, object]] = []
+            while not sub.empty():
+                late_events.append(sub.get_nowait())
+            assert [e for e in late_events if e.get("type") == "radar.player_resolved"] == []
+
+        saved2 = accounts.get_live_match_internal(doc2["id"])
+        assert saved2 is not None
+        assert saved2["players"][0]["stats_status"] == "unavailable"
+        assert saved2["players"][0]["stats_retry_at"] is None
+
+        # 3. With WG application_id disabled, human rows get stats_status="unavailable" (never stuck loading!)
+        monkeypatch.setattr(wg, "application_id", "")
+        monkeypatch.setattr(radar, "_sleep", _fast_sleep)
+        doc3 = await radar.ingest_live_match(
+            owner_account_id=owner.id,
+            realm="na",
+            map_name="spaces/15_NE_north",
+            map_display_name="North",
+            match_group="pvp",
+            game_logic="Domination",
+            started_at=started - 1800,
+            vehicles=[{"name": "NoKeyCap", "ship_id": 4178523856, "relation": 0}],
+            lang="zh",
+        )
+        while radar._bg_tasks:
+            await asyncio.gather(*list(radar._bg_tasks))
+        saved3 = accounts.get_live_match_internal(doc3["id"])
+        assert saved3 is not None
+        assert saved3["players"][0]["stats_status"] == "unavailable"
+        assert saved3["players"][0]["hidden_profile"] is False
+    finally:
+        await wg.aclose()
+        dbm.close()

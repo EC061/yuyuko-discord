@@ -502,9 +502,43 @@ export const App: React.FC = () => {
         } else if (ev.type === "radar.player_resolved") {
           setActiveMatch((cur) => {
             if (!cur || cur.id !== ev.match_id) return cur;
-            const nextPlayers = cur.players.map((p) =>
-              p.team === ev.player.team && p.nickname === ev.player.nickname ? ev.player : p
-            );
+            const evNickLow = ev.player.nickname.toLowerCase();
+            const nextPlayers = cur.players.map((p) => {
+              const samePlayer =
+                p.team === ev.player.team &&
+                p.nickname.toLowerCase() === evNickLow &&
+                (ev.player.ship_id == null || p.ship_id === ev.player.ship_id);
+              if (!samePlayer) return p;
+              // Never let a late Stage-2 pre-match event overwrite already-attached replay / post-game fields.
+              if (p.post_source) {
+                return {
+                  ...p,
+                  account_id: ev.player.account_id ?? p.account_id,
+                  clan_tag: ev.player.clan_tag || p.clan_tag,
+                  is_guildmate: ev.player.is_guildmate || p.is_guildmate,
+                  hidden_profile: p.hidden_profile || ev.player.hidden_profile,
+                  last_battle_time: ev.player.last_battle_time || p.last_battle_time,
+                  last_battle_days: ev.player.last_battle_days ?? p.last_battle_days,
+                  account_battles: ev.player.account_battles ?? p.account_battles,
+                  account_wr: ev.player.account_wr ?? p.account_wr,
+                  account_pr: ev.player.account_pr ?? p.account_pr,
+                  account_ship_norm_pr: ev.player.account_ship_norm_pr ?? p.account_ship_norm_pr,
+                  weighted_wr: ev.player.weighted_wr ?? p.weighted_wr,
+                  stats_status: ev.player.stats_status === "retrying" ? "unavailable" : ev.player.stats_status,
+                  stats_retry_at: null,
+                  ship_battles: ev.player.ship_battles ?? p.ship_battles,
+                  ship_wr: ev.player.ship_wr ?? p.ship_wr,
+                  ship_avg_damage: ev.player.ship_avg_damage ?? p.ship_avg_damage,
+                  ship_pr: ev.player.ship_pr ?? p.ship_pr,
+                  predicted_rating: ev.player.predicted_rating ?? p.predicted_rating,
+                  predicted_tier: ev.player.predicted_tier ?? p.predicted_tier,
+                  predicted_color: ev.player.predicted_color ?? p.predicted_color,
+                  predicted_confidence: ev.player.predicted_confidence ?? p.predicted_confidence,
+                  predicted_breakdown: ev.player.predicted_breakdown ?? p.predicted_breakdown,
+                };
+              }
+              return ev.player;
+            });
             return { ...cur, players: nextPlayers };
           });
         }

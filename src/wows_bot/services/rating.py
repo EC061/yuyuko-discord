@@ -351,13 +351,21 @@ def predict_player_rating(
     recent_battles: int = 0,
 ) -> dict[str, Any]:
     """Predict a player's 0.0-10.0 performance in this ship based on historic data."""
-    if hidden_profile or account_battles <= 0:
+    if hidden_profile:
         return {
             "predicted_rating": None,
             "tier_key": "hidden",
             "color": "#64748b",
             "confidence": "hidden",
             "breakdown": {"reason": "hidden_or_no_battles"},
+        }
+    if account_battles <= 0:
+        return {
+            "predicted_rating": None,
+            "tier_key": "unrated",
+            "color": "#64748b",
+            "confidence": "none",
+            "breakdown": {"reason": "no_pvp_battles"},
         }
 
     expected, expected_source = resolve_expected_values_detailed(
@@ -951,15 +959,16 @@ def summarize_teams_and_briefing(
     def _team_agg(team: str) -> dict[str, Any]:
         roster = [p for p in players if p.get("team") == team]
         observed = [p for p in roster if not p.get("hidden_profile") and p.get("predicted_rating") is not None]
-        hidden_cnt = len(roster) - len(observed)
+        hidden_cnt = sum(1 for p in roster if p.get("hidden_profile"))
+        unobserved_cnt = len(roster) - len(observed)
 
         obs_wr = [float(p["account_wr"]) for p in observed if p.get("account_wr") is not None]
         obs_wwr = [float(p["weighted_wr"]) for p in observed if p.get("weighted_wr") is not None]
         obs_battles = [int(p["account_battles"]) for p in observed if p.get("account_battles") is not None]
         obs_pred = [float(p["predicted_rating"]) for p in observed]
 
-        # Imputed mean includes hidden players at 5.0 prior (explicitly disclosed!)
-        imputed_pred = [*obs_pred, *([5.0] * hidden_cnt)]
+        # Imputed mean includes hidden/unobserved players at 5.0 prior (explicitly disclosed!)
+        imputed_pred = [*obs_pred, *([5.0] * unobserved_cnt)]
 
         actual_exact = [
             float(p["actual_rating"])
@@ -1006,9 +1015,9 @@ def summarize_teams_and_briefing(
             if p.get("team") != team:
                 continue
             ship_label = str(p.get("ship_name_zh" if lang == "zh" else "ship_name_en") or p.get("ship_name") or "未知舰艇")
-            if p.get("hidden_profile") or p.get("predicted_rating") is None:
+            if p.get("hidden_profile"):
                 hidden.append(ship_label)
-            else:
+            elif p.get("predicted_rating") is not None:
                 r = float(p["predicted_rating"])
                 if r >= 7.0:
                     strong.append(ship_label)
