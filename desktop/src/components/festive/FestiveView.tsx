@@ -185,9 +185,12 @@ export const FestiveView: React.FC<Props> = ({
   const applySnapshot = useCallback(
     (s: FestiveSnapshotResponse, isDefaultTarget: boolean, expectedSessionGen?: number) => {
       setSnapshot(s);
-      // When the server marks a snapshot stale (e.g. expired WG token), use savedAt instead of
-      // the days-old fetched_at so tab switches don't trigger perpetual revalidation loops.
-      const fetchedMs = s.target?.stale ? undefined : serverSecondsToMs(s.target?.fetched_at);
+      // When the server marks a snapshot stale (e.g. expired WG token, and NOT an active SWR refresh),
+      // use savedAt instead of the old fetched_at so tab switches don't trigger perpetual revalidation loops.
+      const fetchedMs =
+        s.target?.stale && !s.target?.refreshing
+          ? undefined
+          : serverSecondsToMs(s.target?.fetched_at);
       writeViewCache(
         accountId,
         snapshotCacheKey(s.target.realm, s.target.account_id),
@@ -314,13 +317,14 @@ export const FestiveView: React.FC<Props> = ({
           // If the server served an older (>=5m) active snapshot while kicking off server-side
           // background SWR, schedule one short non-refresh follow-up poll to pick up the fresh copy.
           const respFetchedMs = serverSecondsToMs(snapRes.body?.target?.fetched_at);
-          if (
+          const shouldFollowUp =
             !forceRefresh &&
             !options?.isFollowUp &&
-            !snapRes.body?.target?.stale &&
-            respFetchedMs !== undefined &&
-            Date.now() - respFetchedMs >= VIEW_CACHE_REFRESH_MS
-          ) {
+            (Boolean(snapRes.body?.target?.refreshing) ||
+              (!snapRes.body?.target?.stale &&
+                respFetchedMs !== undefined &&
+                Date.now() - respFetchedMs >= VIEW_CACHE_REFRESH_MS));
+          if (shouldFollowUp) {
             followUpTimerRef.current = setTimeout(() => {
               followUpTimerRef.current = null;
               if (sessionGen !== getViewCacheSessionGen()) return;
@@ -477,9 +481,13 @@ export const FestiveView: React.FC<Props> = ({
                   : "Loading Port Auth..."
                 : snapshot?.target.mode === "authorized"
                   ? snapshot.target.stale
-                    ? zh
-                      ? "缓存快照 · 需重新授权"
-                      : "Stale Snapshot · Re-Auth"
+                    ? snapshot.target.auth_status === "active" || snapshot.target.auth_status === "expiring"
+                      ? zh
+                        ? "缓存快照 · 上游暂不可用"
+                        : "Cached · WG Unavailable"
+                      : zh
+                        ? "缓存快照 · 需重新授权"
+                        : "Stale Snapshot · Re-Auth"
                     : zh
                       ? "已授权港口 · 永久保活"
                       : "Port Verified · Keep-Alive"
@@ -556,18 +564,37 @@ export const FestiveView: React.FC<Props> = ({
         </div>
       )}
 
-      {snapshot?.target.stale && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs flex items-center justify-between gap-2">
-          <span>
-            {zh
-              ? "当前展示为上次缓存的加密港口快照（WG 授权已失效或上游暂时不可用），重新授权即可恢复实时同步。"
-              : "Showing preserved encrypted port snapshot (WG auth expired or temporarily unreachable). Re-authorize to resume live sync."}
-          </span>
-          <button type="button" onClick={() => setAuthModalOpen(true)} className="btn btn-primary text-[11px] py-1 px-2.5">
-            {zh ? "重新授权" : "Re-authorize"}
-          </button>
-        </div>
-      )}
+      {snapshot?.target.stale && (() => {
+        const authActive =
+          snapshot.target.auth_status === "active" || snapshot.target.auth_status === "expiring";
+        return (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+            <span>
+              {authActive
+                ? zh
+                  ? "当前展示为上次缓存的加密港口快照（WG 上游暂时不可用），稍后点击同步港口即可刷新。"
+                  : "Showing preserved encrypted port snapshot (WG API temporarily unreachable). Click Sync Port shortly to retry."
+                : zh
+                  ? "当前展示为上次缓存的加密港口快照（WG 授权已失效或为只读来源），重新授权即可恢复实时同步。"
+                  : "Showing preserved encrypted port snapshot (WG auth expired or read-only). Re-authorize to resume live sync."}
+            </span>
+            {authActive ? (
+              <button
+                type="button"
+                disabled={loading || refreshing}
+                onClick={() => void loadData(true, snapshot.target.realm, snapshot.target.account_id)}
+                className="btn btn-primary text-[11px] py-1 px-2.5"
+              >
+                {zh ? "重试同步" : "Retry Sync"}
+              </button>
+            ) : (
+              <button type="button" onClick={() => setAuthModalOpen(true)} className="btn btn-primary text-[11px] py-1 px-2.5">
+                {zh ? "重新授权" : "Re-authorize"}
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {refreshWarning && (
         <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs flex items-center justify-between gap-2">

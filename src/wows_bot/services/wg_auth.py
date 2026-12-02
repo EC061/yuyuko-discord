@@ -1014,6 +1014,8 @@ class WgAuthService:
 
         # Stale-while-revalidate: serve saved snapshot instantaneously and refresh in background
         # when the cached snapshot is at least `cache_ttl` (5 min) old and caller did not force refresh.
+        # Keep `stale=False` here because the authorization is active and a fresh fetch is in flight;
+        # reserve `stale=True` strictly for expired/invalid/cross-origin auth or failed upstream fetches.
         if decrypted_snap is not None and snap is not None and not force_refresh:
             self.repo.touch_last_used(row.id)
             self._schedule_private_port_refresh(
@@ -1021,11 +1023,10 @@ class WgAuthService:
                 realm=realm,
                 wg_account_id=wg_account_id,
             )
-            long_stale = (now - snap.fetched_at) >= max(cache_ttl * 6, 3600)
             return decrypted_snap, {
                 "mode": "authorized",
                 "auth_status": self.serialize_authorization(row)["status"],
-                "stale": long_stale,
+                "stale": False,
                 "refreshing": True,
                 "fetched_at": snap.fetched_at,
                 "cache_ttl_s": cache_ttl,

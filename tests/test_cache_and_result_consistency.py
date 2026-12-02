@@ -248,11 +248,12 @@ async def test_festive_authed_port_instant_and_5min_swr(tmp_path: Path) -> None:
         assert snap["private_wallet"]["gold"] == 2500
         assert [s["ship_id"] for s in snap["sold_tech_tree_ships"]] == [1003]
 
-        # Age private snapshot past 5 minutes: MUST return cached snapshot immediately and refresh in background!
+        # Age private snapshot past 1 hour (2h old): MUST still return stale=False + refreshing=True
+        # on an active authorization (never falsely prompting re-auth!) and refresh in background!
         with dbm.db.transaction() as tx:
             tx.execute(
                 "UPDATE wg_private_snapshots SET fetched_at = ? WHERE realm = 'na' AND wg_account_id = ?",
-                [now - 310, aid],
+                [now - 7200, aid],
             )
         refreshed_evt = asyncio.Event()
 
@@ -277,6 +278,7 @@ async def test_festive_authed_port_instant_and_5min_swr(tmp_path: Path) -> None:
         # Returned instantaneously with cached 2500 gold (not blocked on slow WG fetch)
         assert snap_swr["target"]["mode"] == "authorized"
         assert snap_swr["target"]["stale"] is False
+        assert snap_swr["target"]["refreshing"] is True
         assert snap_swr["private_wallet"]["gold"] == 2500
 
         await asyncio.wait_for(refreshed_evt.wait(), timeout=2.0)
@@ -291,6 +293,8 @@ async def test_festive_authed_port_instant_and_5min_swr(tmp_path: Path) -> None:
             include_wallet=True,
             force_refresh=False,
         )
+        assert snap_after["target"]["stale"] is False
+        assert snap_after["target"]["refreshing"] is False
         assert snap_after["private_wallet"]["gold"] == 9999
         await wg_auth.cancel_background_tasks()
         await festive.cancel_background_tasks()

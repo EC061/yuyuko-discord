@@ -296,4 +296,124 @@ describe("FestiveView persistent 5-minute SWR cache", () => {
     expect(screen.getByText(/AuthedCap/)).toBeTruthy();
     expect(apiMock).toHaveBeenCalledTimes(2);
   });
+
+  it("picks up refreshed snapshot via follow-up poll when server returns refreshing=true without showing false re-auth warning", async () => {
+    vi.useFakeTimers();
+    try {
+      const oldSec = Math.floor((Date.now() - 2 * 3600_000) / 1000);
+      const freshSec = Math.floor(Date.now() / 1000);
+      const swrSnap: any = makeSnapshot(1234, oldSec);
+      swrSnap.target.stale = false;
+      swrSnap.target.refreshing = true;
+      const freshSnap: any = makeSnapshot(5678, freshSec);
+      freshSnap.target.nickname = "FreshPortCap";
+      freshSnap.target.stale = false;
+      freshSnap.target.refreshing = false;
+
+      let snapCalls = 0;
+      apiMock.mockImplementation((_m, path: string) => {
+        if (path === "/api/v1/festive/snapshot") {
+          snapCalls += 1;
+          return Promise.resolve({
+            status: 200,
+            ok: true,
+            body: snapCalls === 1 ? swrSnap : freshSnap,
+          }) as any;
+        }
+        if (path === "/api/v1/wg-auth/accounts") {
+          return Promise.resolve({ status: 200, ok: true, body: { enabled: true, accounts: [] } }) as any;
+        }
+        throw new Error(`unexpected ${path}`);
+      });
+
+      render(
+        <FestiveView
+          lang="zh"
+          currency="USD"
+          onChangeCurrency={() => {}}
+          defaultRealm="na"
+          bindings={[]}
+          wgAuthEventSeq={0}
+          accountId="acc-swr"
+        />
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText(/AuthedCap/)).toBeTruthy();
+      expect(screen.queryByText(/需重新授权/)).toBeNull();
+      expect(screen.getByText(/已授权港口/)).toBeTruthy();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2600);
+      });
+
+      expect(snapCalls).toBe(2);
+      expect(screen.getByText(/FreshPortCap/)).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("distinguishes expired auth re-auth warning from active-auth transient upstream failure", async () => {
+    const oldSec = Math.floor((Date.now() - 86_400_000) / 1000);
+    const activeUpstreamDown = makeSnapshot(1234, oldSec);
+    activeUpstreamDown.target.stale = true;
+    activeUpstreamDown.target.auth_status = "active";
+
+    apiMock.mockImplementation((_m, path: string) => {
+      if (path === "/api/v1/festive/snapshot") {
+        return Promise.resolve({ status: 200, ok: true, body: activeUpstreamDown }) as any;
+      }
+      if (path === "/api/v1/wg-auth/accounts") {
+        return Promise.resolve({ status: 200, ok: true, body: { enabled: true, accounts: [] } }) as any;
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+
+    const { unmount } = render(
+      <FestiveView
+        lang="zh"
+        currency="USD"
+        onChangeCurrency={() => {}}
+        defaultRealm="na"
+        bindings={[]}
+        wgAuthEventSeq={0}
+        accountId="acc-up-down"
+      />
+    );
+    expect(await screen.findByText(/缓存快照 · 上游暂不可用/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "重试同步" })).toBeTruthy();
+    expect(screen.queryByText(/需重新授权/)).toBeNull();
+    unmount();
+
+    const expiredSnap = makeSnapshot(1234, oldSec);
+    expiredSnap.target.stale = true;
+    expiredSnap.target.auth_status = "expired";
+    apiMock.mockImplementation((_m, path: string) => {
+      if (path === "/api/v1/festive/snapshot") {
+        return Promise.resolve({ status: 200, ok: true, body: expiredSnap }) as any;
+      }
+      if (path === "/api/v1/wg-auth/accounts") {
+        return Promise.resolve({ status: 200, ok: true, body: { enabled: true, accounts: [] } }) as any;
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+
+    render(
+      <FestiveView
+        lang="zh"
+        currency="USD"
+        onChangeCurrency={() => {}}
+        defaultRealm="na"
+        bindings={[]}
+        wgAuthEventSeq={0}
+        accountId="acc-expired"
+      />
+    );
+    expect(await screen.findByText(/缓存快照 · 需重新授权/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "重新授权" })).toBeTruthy();
+  });
 });

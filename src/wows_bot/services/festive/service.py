@@ -237,6 +237,7 @@ class FestiveService:
                 "mode": port.mode,
                 "auth_status": port.auth_status,
                 "stale": port.stale,
+                "refreshing": port.refreshing,
                 "fetched_at": port.fetched_at,
                 "cache_ttl_s": port.cache_ttl_s,
                 "hidden_profile": port.hidden_profile,
