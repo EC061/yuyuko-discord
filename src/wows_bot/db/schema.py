@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -559,6 +559,22 @@ MIGRATION_V8_SQL: tuple[str, ...] = (
     """,
 )
 
+MIGRATION_V9_SQL: tuple[str, ...] = (
+    # Persistent WG public account + ship stats + clan cache for instant stale-while-revalidate responses
+    """
+    CREATE TABLE IF NOT EXISTS wg_account_stats_cache (
+        realm TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        account_info_json TEXT NOT NULL,
+        ships_stats_json TEXT NOT NULL,
+        clan_json TEXT,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (realm, account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wg_account_stats_cache_fetched ON wg_account_stats_cache(fetched_at)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -568,6 +584,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     6: MIGRATION_V6_SQL,
     7: MIGRATION_V7_SQL,
     8: MIGRATION_V8_SQL,
+    9: MIGRATION_V9_SQL,
 }
 
 

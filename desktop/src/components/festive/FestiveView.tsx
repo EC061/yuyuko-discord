@@ -12,6 +12,17 @@ import {
   Snowflake,
 } from "lucide-react";
 import { apiRequest } from "../../lib/bridge";
+import {
+  bumpViewCacheSessionGen,
+  clearAccountViewCache,
+  getViewCacheSessionGen,
+  isViewCacheStale,
+  readViewCache,
+  removeViewCache,
+  serverSecondsToMs,
+  VIEW_CACHE_REFRESH_MS,
+  writeViewCache,
+} from "../../lib/viewCache";
 import type { CurrencyCode, Lang, Realm, WowsBinding } from "../../types";
 import type {
   FestiveSnapshotResponse,
@@ -32,7 +43,15 @@ interface Props {
   defaultRealm: Realm;
   bindings: WowsBinding[];
   wgAuthEventSeq: number;
+  accountId?: string;
   onRefreshAccount?: () => Promise<void>;
+}
+
+const WG_AUTH_CACHE_KEY = "festive:wg-auth";
+const DEFAULT_SNAPSHOT_CACHE_KEY = "festive:snapshot:default";
+
+function snapshotCacheKey(realm?: Realm, aid?: number): string {
+  return realm && aid ? `festive:snapshot:${realm}:${aid}` : DEFAULT_SNAPSHOT_CACHE_KEY;
 }
 
 const DEFAULT_PERSISTED_STATE: PersistedFestiveState = {
@@ -111,86 +130,230 @@ export const FestiveView: React.FC<Props> = ({
   defaultRealm,
   bindings,
   wgAuthEventSeq,
+  accountId,
   onRefreshAccount,
 }) => {
   const zh = lang === "zh";
+  const initialHydrateRef = useRef<{
+    snap: FestiveSnapshotResponse | null;
+    auths: WgAuthorizationItem[];
+    persistedKey: string | null;
+  } | null>(null);
+  if (initialHydrateRef.current === null) {
+    const snap = readViewCache<FestiveSnapshotResponse>(accountId, DEFAULT_SNAPSHOT_CACHE_KEY)?.data ?? null;
+    const auths = readViewCache<WgAuthorizationItem[]>(accountId, WG_AUTH_CACHE_KEY)?.data ?? [];
+    const persistedKey = snap
+      ? storageKeyFor(snap.target.realm, snap.target.account_id, snap.season.season_id)
+      : null;
+    initialHydrateRef.current = { snap, auths, persistedKey };
+  }
+
   const [subTab, setSubTab] = useState<FestiveSubTab>("snowflakes");
   const [planSimMode, setPlanSimMode] = useState<PlanSimMode>("plan");
-  const [snapshot, setSnapshot] = useState<FestiveSnapshotResponse | null>(null);
-  const [authorizations, setAuthorizations] = useState<WgAuthorizationItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [snapshot, setSnapshot] = useState<FestiveSnapshotResponse | null>(() => initialHydrateRef.current!.snap);
+  const [authorizations, setAuthorizations] = useState<WgAuthorizationItem[]>(() => initialHydrateRef.current!.auths);
+  const [loading, setLoading] = useState(() => !initialHydrateRef.current!.snap);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
-  const [state, setState] = useState<PersistedFestiveState>(DEFAULT_PERSISTED_STATE);
-  const activeKeyRef = useRef<string | null>(null);
-  const snapshotRef = useRef<FestiveSnapshotResponse | null>(null);
+  const [state, setState] = useState<PersistedFestiveState>(() =>
+    initialHydrateRef.current!.persistedKey
+      ? loadPersistedState(initialHydrateRef.current!.persistedKey)
+      : DEFAULT_PERSISTED_STATE
+  );
+  const activeKeyRef = useRef<string | null>(initialHydrateRef.current.persistedKey);
+  const snapshotRef = useRef<FestiveSnapshotResponse | null>(snapshot);
   snapshotRef.current = snapshot;
   const captureRef = useRef<HTMLDivElement | null>(null);
   const reqIdRef = useRef(0);
+  const prevWgAuthSeqRef = useRef(wgAuthEventSeq);
+  const followUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const loadData = useCallback(async (forceRefresh = false, targetRealm?: Realm, targetAid?: number) => {
-    const reqId = ++reqIdRef.current;
-    setLoading(true);
-    setError(null);
-    setRefreshWarning(null);
-    try {
-      const qs = new URLSearchParams();
-      if (forceRefresh) qs.set("refresh", "true");
-      if (targetRealm && targetAid) {
-        qs.set("realm", targetRealm);
-        qs.set("account_id", String(targetAid));
+  useEffect(() => {
+    return () => {
+      if (followUpTimerRef.current !== null) {
+        clearTimeout(followUpTimerRef.current);
+        followUpTimerRef.current = null;
       }
-      const [snapRes, authRes] = await Promise.all([
-        apiRequest<FestiveSnapshotResponse>("GET", `/api/v1/festive/snapshot${qs.toString() ? `?${qs}` : ""}`),
-        apiRequest<{ enabled: boolean; accounts: WgAuthorizationItem[] }>("GET", "/api/v1/wg-auth/accounts"),
-      ]);
-      if (reqId !== reqIdRef.current) return;
+    };
+  }, []);
 
-      if (authRes.ok && authRes.body?.accounts) {
-        setAuthorizations(authRes.body.accounts);
+  const applySnapshot = useCallback(
+    (s: FestiveSnapshotResponse, isDefaultTarget: boolean, expectedSessionGen?: number) => {
+      setSnapshot(s);
+      // When the server marks a snapshot stale (e.g. expired WG token), use savedAt instead of
+      // the days-old fetched_at so tab switches don't trigger perpetual revalidation loops.
+      const fetchedMs = s.target?.stale ? undefined : serverSecondsToMs(s.target?.fetched_at);
+      writeViewCache(
+        accountId,
+        snapshotCacheKey(s.target.realm, s.target.account_id),
+        s,
+        fetchedMs,
+        expectedSessionGen
+      );
+      if (isDefaultTarget) {
+        writeViewCache(accountId, DEFAULT_SNAPSHOT_CACHE_KEY, s, fetchedMs, expectedSessionGen);
       }
-      if (!snapRes.ok) {
-        const detail = (snapRes.body as any)?.detail || `Error ${snapRes.status}`;
-        if (snapshotRef.current && (snapRes.status === 429 || forceRefresh)) {
-          setRefreshWarning(
-            detail === "port_refresh_cooldown"
-              ? zh
-                ? "港口同步冷却中（每 60 秒 1 次），已保留当前快照。"
-                : "Port refresh cooldown (1 per 60s); keeping current snapshot."
-              : String(detail)
-          );
-        } else {
-          setError(String(detail));
-          setSnapshot(null);
-        }
-      } else {
-        const s = snapRes.body;
-        setSnapshot(s);
-        const key = storageKeyFor(s.target.realm, s.target.account_id, s.season.season_id);
+      const key = storageKeyFor(s.target.realm, s.target.account_id, s.season.season_id);
+      if (activeKeyRef.current !== key) {
+        activeKeyRef.current = key;
+        setState(loadPersistedState(key));
+      }
+    },
+    [accountId]
+  );
+
+  const loadData = useCallback(
+    async (
+      forceRefresh = false,
+      targetRealm?: Realm,
+      targetAid?: number,
+      options?: { bypassLocalCache?: boolean; silentBackground?: boolean; isFollowUp?: boolean }
+    ) => {
+      if (followUpTimerRef.current !== null) {
+        clearTimeout(followUpTimerRef.current);
+        followUpTimerRef.current = null;
+      }
+      const isDefaultTarget = !targetRealm || !targetAid;
+      const cacheKey = snapshotCacheKey(targetRealm, targetAid);
+      const cachedSnap = readViewCache<FestiveSnapshotResponse>(accountId, cacheKey);
+      const cachedAuth = readViewCache<WgAuthorizationItem[]>(accountId, WG_AUTH_CACHE_KEY);
+
+      let servedFromCache = false;
+      if (!forceRefresh && !options?.bypassLocalCache && cachedSnap) {
+        servedFromCache = true;
+        setSnapshot(cachedSnap.data);
+        setError(null);
+        const key = storageKeyFor(
+          cachedSnap.data.target.realm,
+          cachedSnap.data.target.account_id,
+          cachedSnap.data.season.season_id
+        );
         if (activeKeyRef.current !== key) {
           activeKeyRef.current = key;
           setState(loadPersistedState(key));
         }
+        if (cachedAuth) {
+          setAuthorizations(cachedAuth.data);
+        }
+        const snapStale = isViewCacheStale(cachedSnap);
+        const authStale = isViewCacheStale(cachedAuth);
+        if (!snapStale && !authStale) {
+          setLoading(false);
+          setRefreshing(false);
+          return;
+        }
       }
-    } catch (e: any) {
-      if (reqId !== reqIdRef.current) return;
-      const msg = e?.message || String(e);
-      if (snapshotRef.current) {
-        setRefreshWarning(msg);
+
+      const isBackground = Boolean(options?.silentBackground || servedFromCache);
+      const reqId = ++reqIdRef.current;
+      const sessionGen = getViewCacheSessionGen();
+      if (isBackground || snapshotRef.current) {
+        setLoading(false);
+        setRefreshing(true);
       } else {
-        setError(msg);
+        setLoading(true);
       }
-    } finally {
-      if (reqId === reqIdRef.current) setLoading(false);
-    }
-  }, [zh]);
+      if (!isBackground) {
+        setError(null);
+        setRefreshWarning(null);
+      }
+
+      try {
+        const qs = new URLSearchParams();
+        // Only send `refresh=true` on explicit user Sync Port clicks so automatic SWR never
+        // consumes the 60s manual port refresh cooldown (server performs its own SWR when >=5m old).
+        if (forceRefresh) qs.set("refresh", "true");
+        if (targetRealm && targetAid) {
+          qs.set("realm", targetRealm);
+          qs.set("account_id", String(targetAid));
+        }
+        const [snapRes, authRes] = await Promise.all([
+          apiRequest<FestiveSnapshotResponse>("GET", `/api/v1/festive/snapshot${qs.toString() ? `?${qs}` : ""}`),
+          apiRequest<{ enabled: boolean; accounts: WgAuthorizationItem[] }>("GET", "/api/v1/wg-auth/accounts"),
+        ]);
+        if (reqId !== reqIdRef.current || sessionGen !== getViewCacheSessionGen()) return;
+
+        if (authRes.ok && authRes.body?.accounts) {
+          setAuthorizations(authRes.body.accounts);
+          writeViewCache(accountId, WG_AUTH_CACHE_KEY, authRes.body.accounts, undefined, sessionGen);
+        }
+        if (!snapRes.ok) {
+          const detail = (snapRes.body as any)?.detail || `Error ${snapRes.status}`;
+          if (snapRes.status === 401 || snapRes.status === 403) {
+            removeViewCache(accountId, cacheKey);
+            if (isDefaultTarget) removeViewCache(accountId, DEFAULT_SNAPSHOT_CACHE_KEY);
+            setSnapshot(null);
+            setError(String(detail));
+            return;
+          }
+          if (isBackground && snapRes.status === 429) {
+            // Silent background revalidation hit rate limit: keep cached snapshot quietly.
+            return;
+          }
+          if (snapshotRef.current && (snapRes.status === 429 || forceRefresh || isBackground)) {
+            setRefreshWarning(
+              detail === "port_refresh_cooldown"
+                ? zh
+                  ? "港口同步冷却中（每 60 秒 1 次），已保留当前快照。"
+                  : "Port refresh cooldown (1 per 60s); keeping current snapshot."
+                : String(detail)
+            );
+          } else {
+            setError(String(detail));
+            setSnapshot(null);
+          }
+        } else {
+          setError(null);
+          setRefreshWarning(null);
+          applySnapshot(snapRes.body, isDefaultTarget, sessionGen);
+          // If the server served an older (>=5m) active snapshot while kicking off server-side
+          // background SWR, schedule one short non-refresh follow-up poll to pick up the fresh copy.
+          const respFetchedMs = serverSecondsToMs(snapRes.body?.target?.fetched_at);
+          if (
+            !forceRefresh &&
+            !options?.isFollowUp &&
+            !snapRes.body?.target?.stale &&
+            respFetchedMs !== undefined &&
+            Date.now() - respFetchedMs >= VIEW_CACHE_REFRESH_MS
+          ) {
+            followUpTimerRef.current = setTimeout(() => {
+              followUpTimerRef.current = null;
+              if (sessionGen !== getViewCacheSessionGen()) return;
+              void loadData(false, targetRealm, targetAid, {
+                bypassLocalCache: true,
+                silentBackground: true,
+                isFollowUp: true,
+              });
+            }, 2500);
+          }
+        }
+      } catch (e: any) {
+        if (reqId !== reqIdRef.current || sessionGen !== getViewCacheSessionGen()) return;
+        const msg = e?.message || String(e);
+        if (snapshotRef.current) {
+          if (!isBackground) setRefreshWarning(msg);
+        } else {
+          setError(msg);
+        }
+      } finally {
+        if (reqId === reqIdRef.current && sessionGen === getViewCacheSessionGen()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [accountId, applySnapshot, zh]
+  );
 
   useEffect(() => {
-    void loadData(false);
+    const authSeqChanged = prevWgAuthSeqRef.current !== wgAuthEventSeq;
+    prevWgAuthSeqRef.current = wgAuthEventSeq;
+    void loadData(false, undefined, undefined, { bypassLocalCache: authSeqChanged });
   }, [loadData, wgAuthEventSeq]);
 
   const updateState = useCallback((patch: Partial<PersistedFestiveState>) => {
@@ -296,37 +459,45 @@ export const FestiveView: React.FC<Props> = ({
               className={`btn text-xs flex items-center gap-1.5 ${
                 snapshot?.target.mode === "authorized" && !snapshot.target.stale
                   ? "text-[var(--friendly)]"
-                  : "text-[var(--warning)]"
+                  : !snapshot && loading
+                    ? "text-[var(--text-muted)]"
+                    : "text-[var(--warning)]"
               }`}
             >
               {snapshot?.target.mode === "authorized" ? (
                 <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : !snapshot && loading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <ShieldCheck className="w-3.5 h-3.5" />
               )}
-              {snapshot?.target.mode === "authorized"
-                ? snapshot.target.stale
-                  ? zh
-                    ? "缓存快照 · 需重新授权"
-                    : "Stale Snapshot · Re-Auth"
+              {!snapshot && loading
+                ? zh
+                  ? "读取港口授权..."
+                  : "Loading Port Auth..."
+                : snapshot?.target.mode === "authorized"
+                  ? snapshot.target.stale
+                    ? zh
+                      ? "缓存快照 · 需重新授权"
+                      : "Stale Snapshot · Re-Auth"
+                    : zh
+                      ? "已授权港口 · 永久保活"
+                      : "Port Verified · Keep-Alive"
                   : zh
-                    ? "已授权港口 · 永久保活"
-                    : "Port Verified · Keep-Alive"
-                : zh
-                  ? "未授权估算 · 点击授权港口"
-                  : "Estimate Mode · Authorize Port"}
+                    ? "未授权估算 · 点击授权港口"
+                    : "Estimate Mode · Authorize Port"}
             </button>
 
             <button
               type="button"
-              disabled={loading}
+              disabled={loading || refreshing}
               onClick={() =>
                 void loadData(true, snapshot?.target.realm, snapshot?.target.account_id)
               }
               className="btn text-xs flex items-center gap-1"
               title={zh ? "同步最新港口数据" : "Sync Port"}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
               {zh ? "同步港口" : "Sync Port"}
             </button>
 
@@ -509,8 +680,10 @@ export const FestiveView: React.FC<Props> = ({
         authorizations={authorizations}
         onClose={() => setAuthModalOpen(false)}
         onAuthorized={async () => {
+          bumpViewCacheSessionGen();
+          clearAccountViewCache(accountId);
           if (onRefreshAccount) await onRefreshAccount();
-          await loadData(false);
+          await loadData(false, undefined, undefined, { bypassLocalCache: true });
         }}
         onSyncPort={async (r, aid) => {
           await loadData(true, r, aid);

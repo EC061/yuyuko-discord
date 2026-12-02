@@ -120,6 +120,9 @@ class PollerService:
                         nickname=nickname,
                         hidden_profile=True,
                     )
+                deleter = getattr(self.repo, "delete_account_stats_cache", None)
+                if callable(deleter):
+                    await asyncio.to_thread(deleter, realm, aid)
                 continue
 
             needs_seed = not tracked.baseline_seeded
@@ -227,10 +230,14 @@ class PollerService:
                 self.repo.update_tracked_account_poll_state(
                     realm=realm, account_id=account_id, hidden_profile=True
                 )
+                deleter = getattr(self.repo, "delete_account_stats_cache", None)
+                if callable(deleter):
+                    await asyncio.to_thread(deleter, realm, account_id)
                 return []
             nickname = str(info.get("nickname") or tracked.nickname)
             last_battle_time = int(info.get("last_battle_time") or 0)
 
+        fetch_started_at = int(time.time())
         clan = await self.wg.get_account_clan(realm, account_id, priority=PRIORITY_POLLER)
         clan_id = int(clan["clan_id"]) if clan and clan.get("clan_id") else tracked.clan_id
         clan_tag = str(clan["tag"]) if clan and clan.get("tag") else tracked.clan_tag
@@ -260,6 +267,19 @@ class PollerService:
                 mark_seeded=True,
                 daily_snapshot_date=today_str,
             )
+            cache_updater = getattr(self.repo, "update_account_stats_cache_ships", None)
+            if callable(cache_updater):
+                await asyncio.to_thread(
+                    cache_updater,
+                    realm,
+                    account_id,
+                    ships_stats=raw_ships,
+                    clan=clan,
+                    update_clan=clan is not None,
+                    last_battle_time=last_battle_time,
+                    nickname=nickname,
+                    fetched_at=fetch_started_at,
+                )
             logger.info("Seeded baseline snapshot for {}:{} ({})", realm, account_id, nickname)
             return []
 
@@ -294,6 +314,20 @@ class PollerService:
                 raise ShipsStatsLagError(
                     f"WG ships/stats lagging behind last_battle_time for {realm}:{account_id}"
                 )
+
+        cache_updater = getattr(self.repo, "update_account_stats_cache_ships", None)
+        if callable(cache_updater):
+            await asyncio.to_thread(
+                cache_updater,
+                realm,
+                account_id,
+                ships_stats=raw_ships,
+                clan=clan,
+                update_clan=clan is not None,
+                last_battle_time=last_battle_time,
+                nickname=nickname,
+                fetched_at=fetch_started_at,
+            )
 
         outcomes = await asyncio.to_thread(
             self.repo.commit_player_poll_and_coalesce,

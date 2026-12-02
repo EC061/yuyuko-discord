@@ -313,6 +313,9 @@ async def run_app(settings: Settings) -> None:
                 await cur.close()
         if worker is not None:
             await worker.stop()
+        await wg_auth.cancel_background_tasks()
+        await queries.cancel_background_tasks()
+        await festive.cancel_background_tasks()
         await renderer.close()
         await auth.aclose()
         await wg.aclose()

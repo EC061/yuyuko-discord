@@ -90,10 +90,12 @@ RAW_XP_TOLERANCE = 2
 #     potential includes air/depth-charge aggro, battle_context.
 # v3: ASW airstrike damage_adbomb / damage_dbomb_airsupport deduplicated and categorized under
 #     depth_charge; received_damage_adbomb / received_damage_dbomb_airsupport deduplicated via alias.
-NORMALIZATION_VERSION = 3
+# v4: Fixed falsy team_id == 0 check in _verify_xp_multiplier; xp_verified recomputed cleanly.
+NORMALIZATION_VERSION = 4
 
 # Public per-player fields first extracted in v2; merge_results() backfills them into v1 rows.
 V2_PLAYER_BACKFILL_FIELDS = (
+    "raw_xp",
     "dropped_capture_points",
     "cp_capture_points",
     "cp_dropped_points",
@@ -712,12 +714,30 @@ def _verify_xp_multiplier(
         raw_xp = int(p.get("raw_xp") or 0)
         if xp == 0 and (p.get("is_afk") or p.get("is_leaver")):
             continue
-        is_winner = int(p.get("team_id") or -1) == int(winner_team_id)
+        raw_team_id = p.get("team_id")
+        is_winner = raw_team_id is not None and int(raw_team_id) == int(winner_team_id)
         expected_xp = raw_xp * 1.5 if is_winner else float(raw_xp)
         slack = max(3.0, expected_xp * 0.03)
         if abs(xp - expected_xp) > slack:
             mismatches += 1
     return mismatches <= max(1, int(len(with_raw) * 0.15))
+
+
+def verify_results_xp_multiplier(results: dict[str, Any]) -> bool | None:
+    """Resolve `xp_verified` for normalized replay results, healing older v2/v3 team-0 rows at read time."""
+    players = results.get("players") or []
+    with_raw = [p for p in players if p.get("raw_xp") is not None and int(p.get("raw_xp") or 0) > 0]
+    if len(with_raw) >= 4 and (_version(results) < 4 or "xp_verified" not in results):
+        battle_ctx = results.get("battle_context")
+        game_mode = battle_ctx.get("game_mode") if isinstance(battle_ctx, dict) else None
+        return _verify_xp_multiplier(
+            players,
+            winner_team_id=results.get("winner_team_id"),
+            game_mode=game_mode,
+        )
+    if "xp_verified" in results:
+        return bool(results["xp_verified"])
+    return None
 
 
 def canonical_public_fingerprint(normalized: dict[str, Any]) -> str:
@@ -867,4 +887,6 @@ def _backfill_newer_normalization(
         merged["damage_mismatches"] = incoming["damage_mismatches"]
     if not merged.get("battle_context") and incoming.get("battle_context"):
         merged["battle_context"] = incoming["battle_context"]
+    if "xp_verified" in incoming:
+        merged["xp_verified"] = incoming["xp_verified"]
     merged["normalization_version"] = new_ver

@@ -43,6 +43,7 @@ from wows_bot.services.replay_results import (
     normalize_results,
     parse_build,
     roster_key,
+    verify_results_xp_multiplier,
 )
 from wows_bot.services.stats_builder import extract_mode_bucket, summarize_ship_normalized_pr
 
@@ -2256,8 +2257,9 @@ def apply_replay_results(
         if match_xp_context is not None
         else compute_match_xp_context(replay_players, ships_meta=ships_meta, duration_sec=duration_sec)
     )
-    if "xp_verified" in results:
-        context["xp_verified"] = bool(results["xp_verified"])
+    xp_verified = verify_results_xp_multiplier(results)
+    if xp_verified is not None:
+        context["xp_verified"] = xp_verified
     baselines = rating_baselines or {}
     arena_uid = int(results.get("arena_unique_id") or 0)
     score_identity = {}

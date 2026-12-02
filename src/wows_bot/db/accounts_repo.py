@@ -1792,6 +1792,7 @@ class AccountsRepository:
         mode: str | None = None,
         model_version: str = "v2",
         since_ts: int | None = None,
+        until_ts: int | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         filters = ["realm = ?", "account_id = ?", "model_version = ?"]
@@ -1802,6 +1803,9 @@ class AccountsRepository:
         if since_ts is not None:
             filters.append("played_at >= ?")
             params.append(since_ts)
+        if until_ts is not None:
+            filters.append("played_at <= ?")
+            params.append(until_ts)
         return self.db.query(
             f"""
             WITH ranked AS (

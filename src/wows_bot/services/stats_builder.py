@@ -237,12 +237,298 @@ def _ship_norm_fields(result: ShipNormalizedPRResult) -> dict[str, Any]:
     }
 
 
+def apply_match_score_to_battle_record(record: dict[str, Any], score: dict[str, Any]) -> None:
+    """Overlay an authoritative Post-Game score (replay or radar) onto a battle record."""
+    impact_pr = score.get("actual_impact_pr")
+    rating_v2 = score.get("actual_rating_v2")
+    if impact_pr is None or rating_v2 is None:
+        return
+    signal_tier = str(score.get("signal_tier") or "api_exact")
+    updates: dict[str, Any] = {
+        "signal_tier": signal_tier,
+        "impact_pr": int(impact_pr),
+        "impact_pr_color": classify_pr(float(impact_pr)).color,
+        "impact_rating": float(rating_v2),
+        "impact_rating_color": classify_rating(float(rating_v2))[1],
+    }
+    base_xp = score.get("actual_base_xp")
+    is_replay_row = signal_tier == "replay_verified" or int(score.get("arena_unique_id") or 0) > 0
+    if base_xp is not None and is_replay_row:
+        updates["base_xp"] = int(base_xp)
+    record.update(updates)
+
+
+MATCH_SCORE_TIGHT_WINDOW_SECONDS = 300
+MATCH_SCORE_PAST_WINDOW_SECONDS = 1800
+MATCH_SCORE_FUTURE_WINDOW_SECONDS = 300
+
+
+def score_row_key(row: dict[str, Any]) -> tuple[str, int]:
+    """Stable identifier for 1-to-1 consumption of a `radar_player_match_scores` row."""
+    return (str(row.get("roster_key") or ""), int(row.get("arena_unique_id") or 0))
+
+
+def _classic_pr_agrees(record: dict[str, Any], row: dict[str, Any]) -> bool:
+    rec_classic = record.get("classic_pr")
+    row_classic = row.get("actual_classic_pr")
+    if rec_classic is None or row_classic is None:
+        return True
+    rec_val = float(rec_classic)
+    row_val = float(row_classic)
+    tol = max(40.0, abs(rec_val) * 0.04)
+    return abs(rec_val - row_val) <= tol
+
+
+def select_matching_battle_score(
+    record: dict[str, Any],
+    scores: list[dict[str, Any]],
+    *,
+    anchor_time: int | None = None,
+    tight_window: int = MATCH_SCORE_TIGHT_WINDOW_SECONDS,
+    max_past_window: int = MATCH_SCORE_PAST_WINDOW_SECONDS,
+    max_future_window: int = MATCH_SCORE_FUTURE_WINDOW_SECONDS,
+    min_played_at: int | None = None,
+    max_played_at: int | None = None,
+    excluded_score_keys: set[tuple[str, int]] | None = None,
+) -> dict[str, Any] | None:
+    """Find the unambiguous authoritative Post-Game score for a single-battle record.
+
+    Prefers replay-backed rows (`signal_tier == 'replay_verified'` or `arena_unique_id > 0`)
+    over WG API radar rows, checking a tight ±5 min window before falling back to a wider
+    corroborated match-duration window so battle-start vs WG `last_battle_time` offsets
+    still match without contaminating consecutive same-ship battles.
+    """
+    if int(record.get("battles_delta") or 0) != 1:
+        return None
+    ref_time = int(anchor_time if anchor_time is not None else (record.get("battle_time") or 0))
+    if ref_time <= 0:
+        return None
+    battle_type = str(record.get("battle_type") or "pvp")
+    mode = "pvp" if battle_type.startswith("pvp") else battle_type
+    ship_id = int(record.get("ship_id") or 0)
+
+    def _pick_from(candidates: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, bool]:
+        replay_rows = [
+            row
+            for row in candidates
+            if row.get("signal_tier") == "replay_verified" or int(row.get("arena_unique_id") or 0) > 0
+        ]
+        api_rows = [
+            row
+            for row in candidates
+            if row.get("signal_tier") == "api_exact" and int(row.get("arena_unique_id") or 0) == 0
+        ]
+        if replay_rows and api_rows:
+            # Never let a distant replay (>90s) preempt an exact-time radar API row (<=60s)
+            # from a different short consecutive battle.
+            closest_replay_dt = min(abs(int(r["played_at"]) - ref_time) for r in replay_rows)
+            close_api = [r for r in api_rows if abs(int(r["played_at"]) - ref_time) <= 60]
+            if closest_replay_dt > 90 and len(close_api) == 1:
+                return close_api[0], True
+        if replay_rows:
+            return (replay_rows[0], True) if len(replay_rows) == 1 else (None, True)
+        if len(api_rows) == 1:
+            return api_rows[0], True
+        return None, bool(api_rows)
+
+    eligible: list[dict[str, Any]] = []
+    for row in scores:
+        if int(row.get("ship_id") or 0) != ship_id or str(row.get("mode") or "") != mode:
+            continue
+        if row.get("actual_impact_pr") is None or row.get("actual_rating_v2") is None:
+            continue
+        if excluded_score_keys is not None and score_row_key(row) in excluded_score_keys:
+            continue
+        played_at = int(row["played_at"])
+        if min_played_at is not None and played_at < min_played_at:
+            continue
+        if max_played_at is not None and played_at > max_played_at:
+            continue
+        if not _classic_pr_agrees(record, row):
+            continue
+        eligible.append(row)
+    if not eligible:
+        return None
+
+    tight = [row for row in eligible if abs(int(row["played_at"]) - ref_time) <= tight_window]
+    if tight:
+        picked, decided = _pick_from(tight)
+        if decided:
+            return picked
+
+    # Wide-window fallback (battle-start vs battle-end offset) requires numeric classic_pr
+    # corroboration so an unmatched consecutive same-ship game cannot steal an earlier score.
+    wide = [
+        row
+        for row in eligible
+        if (ref_time - max_past_window) <= int(row["played_at"]) <= (ref_time + max_future_window)
+        and record.get("classic_pr") is not None
+        and row.get("actual_classic_pr") is not None
+    ]
+    if wide:
+        picked, _ = _pick_from(wide)
+        return picked
+    return None
+
+
+def enrich_battle_records_with_scores(
+    records: list[dict[str, Any]],
+    *,
+    repo: Any,
+    accounts_repo: Any | None,
+    expected_map: dict[int, ExpectedShipValues],
+    ships_meta: dict[int, ShipMeta],
+    population_baselines: dict[int, dict[str, float]] | None = None,
+    fallback_anchor_time: int | None = None,
+) -> None:
+    """Enrich battle records with Rating v2 and attach authoritative Post-Game scores identically
+    for Battle Feed and Discord auto-post.
+
+    Enforces:
+    - Identical privacy checks (hidden profiles never read/expose match scores),
+    - Identical `[since_ts, until_ts]` lookup window around the batch's battle times,
+    - `classic_pr` computation BEFORE score selection so wide-window corroboration works,
+    - Previous-battle boundary clamping + 1-to-1 score consumption across consecutive games.
+    """
+    for record in records:
+        enrich_battle_record_rating(
+            record,
+            expected_map=expected_map,
+            ships_meta=ships_meta,
+            population_baselines=population_baselines,
+        )
+
+    if accounts_repo is None:
+        return
+
+    single_records: list[tuple[int, dict[str, Any], int]] = []
+    windows_by_account: dict[tuple[str, int], tuple[int, int]] = {}
+    for idx, record in enumerate(records):
+        if int(record.get("battles_delta") or 0) != 1:
+            continue
+        realm = record.get("realm")
+        account_id = record.get("account_id")
+        if not realm or not account_id:
+            continue
+        anchor_ts = int(
+            record.get("battle_time")
+            or record.get("detected_at")
+            or fallback_anchor_time
+            or 0
+        )
+        if anchor_ts <= 0:
+            continue
+        key = (str(realm), int(account_id))
+        lo = anchor_ts - MATCH_SCORE_PAST_WINDOW_SECONDS
+        hi = anchor_ts + MATCH_SCORE_FUTURE_WINDOW_SECONDS
+        prev = windows_by_account.get(key)
+        windows_by_account[key] = (lo, hi) if prev is None else (min(prev[0], lo), max(prev[1], hi))
+        single_records.append((idx, record, anchor_ts))
+
+    if not single_records:
+        return
+
+    scores_by_account: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for (realm, account_id), (since_ts, until_ts) in windows_by_account.items():
+        tracked_getter = getattr(repo, "get_tracked_account", None)
+        tracked = tracked_getter(realm, account_id) if callable(tracked_getter) else None
+        if tracked and tracked.hidden_profile:
+            purge = getattr(accounts_repo, "delete_player_match_scores", None)
+            if callable(purge):
+                purge(realm, account_id)
+            scores_by_account[(realm, account_id)] = []
+            continue
+        scores_by_account[(realm, account_id)] = accounts_repo.get_player_match_scores(
+            realm,
+            account_id,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            limit=200,
+        )
+
+    # Group single-battle records by (realm, account_id, ship_id, mode) to clamp against
+    # neighboring same-ship battles in the batch (and the immediately preceding DB battle).
+    grouped_times: dict[tuple[str, int, int, str], list[int]] = {}
+    for _, record, anchor_ts in single_records:
+        bt = str(record.get("battle_type") or "pvp")
+        mode = "pvp" if bt.startswith("pvp") else bt
+        gkey = (str(record["realm"]), int(record["account_id"]), int(record["ship_id"]), mode)
+        grouped_times.setdefault(gkey, []).append(anchor_ts)
+    for times in grouped_times.values():
+        times.sort()
+
+    prev_bt_getter = getattr(repo, "get_previous_ship_battle_time", None)
+
+    def _bounds_for(record: dict[str, Any], anchor_ts: int) -> tuple[int | None, int | None]:
+        realm = str(record["realm"])
+        aid = int(record["account_id"])
+        sid = int(record["ship_id"])
+        bt = str(record.get("battle_type") or "pvp")
+        mode = "pvp" if bt.startswith("pvp") else bt
+        times = grouped_times.get((realm, aid, sid, mode), [])
+        prev_bt: int | None = None
+        next_bt: int | None = None
+        for t in times:
+            if t < anchor_ts:
+                prev_bt = t
+            elif t > anchor_ts and next_bt is None:
+                next_bt = t
+        if prev_bt is None and callable(prev_bt_getter):
+            prev_bt = prev_bt_getter(realm, aid, sid, before_battle_time=anchor_ts)
+        min_ts = (prev_bt + 1) if (prev_bt is not None and anchor_ts - prev_bt > 60) else None
+        max_ts = (next_bt - 1) if (next_bt is not None and next_bt - anchor_ts > 60) else None
+        return min_ts, max_ts
+
+    # Two-pass 1-to-1 assignment per (realm, account_id): pick closest matches first so an
+    # unmatched consecutive battle can never steal an adjacent battle's score row.
+    by_account_records: dict[tuple[str, int], list[tuple[dict[str, Any], int]]] = {}
+    for _, record, anchor_ts in single_records:
+        by_account_records.setdefault((str(record["realm"]), int(record["account_id"])), []).append(
+            (record, anchor_ts)
+        )
+
+    for acct_key, acct_recs in by_account_records.items():
+        scores = scores_by_account.get(acct_key, [])
+        if not scores:
+            continue
+        used_keys: set[tuple[str, int]] = set()
+        # Process records that have a closer candidate score first.
+        pending = list(acct_recs)
+        while pending:
+            best_idx: int | None = None
+            best_score: dict[str, Any] | None = None
+            best_dist: int | None = None
+            for i, (rec, anchor_ts) in enumerate(pending):
+                min_ts, max_ts = _bounds_for(rec, anchor_ts)
+                cand = select_matching_battle_score(
+                    rec,
+                    scores,
+                    anchor_time=anchor_ts,
+                    min_played_at=min_ts,
+                    max_played_at=max_ts,
+                    excluded_score_keys=used_keys,
+                )
+                if cand is None:
+                    continue
+                dist = abs(int(cand["played_at"]) - anchor_ts)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best_idx = i
+                    best_score = cand
+            if best_idx is None or best_score is None:
+                break
+            matched_rec, _ = pending.pop(best_idx)
+            used_keys.add(score_row_key(best_score))
+            apply_match_score_to_battle_record(matched_rec, best_score)
+
+
 def enrich_battle_record_rating(
     record: dict[str, Any],
     *,
     expected_map: dict[int, ExpectedShipValues],
     ships_meta: dict[int, ShipMeta],
     population_baselines: dict[int, dict[str, float]] | None = None,
+    replay_score: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     sid = int(record["ship_id"])
     meta = ships_meta.get(sid)
@@ -280,6 +566,8 @@ def enrich_battle_record_rating(
         expected_source=rated["expected_source"],
         potential_delta=int(record.get("potential_delta") or 0),
     )
+    if replay_score is not None and battles == 1:
+        apply_match_score_to_battle_record(record, replay_score)
     return record
 
 

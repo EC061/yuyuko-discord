@@ -9,7 +9,9 @@ from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from wows_bot.clients.wg_api import PRIORITY_DISCORD, WGApiClient
+from loguru import logger
+
+from wows_bot.clients.wg_api import PRIORITY_DISCORD, PRIORITY_POLLER, WGApiClient, WGApiError
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Language, Realm
 from wows_bot.db.accounts_repo import AccountsRepository
@@ -17,16 +19,23 @@ from wows_bot.db.repository import Repository, ShipMeta
 from wows_bot.services.pr import calculate_pr_single_ship, classify_pr
 from wows_bot.services.rating import classify_rating, compute_career_impact_pr, pr_to_rating
 from wows_bot.services.stats_builder import (
+    MATCH_SCORE_FUTURE_WINDOW_SECONDS,
+    MATCH_SCORE_PAST_WINDOW_SECONDS,
+    MATCH_SCORE_TIGHT_WINDOW_SECONDS,
     build_player_overview,
     build_recent_stats_view,
     build_ship_stats,
     compact_ship_snapshot,
-    enrich_battle_record_rating,
+    enrich_battle_records_with_scores,
 )
 
-RECENT_LIVE_TTL_SECONDS = 60.0
+ACCOUNT_STATS_CACHE_TTL_SECONDS = 300
+ACCOUNT_STATS_CACHE_MAX_AGE_SECONDS = 6 * 3600
+RECENT_LIVE_TTL_SECONDS = 300.0
 RECENT_LIVE_MAX_ENTRIES = 256
-REPLAY_RECORD_WINDOW_SECONDS = 180
+REPLAY_RECORD_WINDOW_SECONDS = MATCH_SCORE_PAST_WINDOW_SECONDS
+REPLAY_RECORD_TIGHT_WINDOW_SECONDS = MATCH_SCORE_TIGHT_WINDOW_SECONDS
+REPLAY_RECORD_FORWARD_TOLERANCE_SECONDS = MATCH_SCORE_FUTURE_WINDOW_SECONDS
 
 
 class QueryNotFoundError(LookupError):
@@ -67,13 +76,222 @@ class QueryService:
         self.wg = wg
         self.yuyuko_rank = yuyuko_rank
         self.accounts = accounts_repo if accounts_repo is not None else AccountsRepository(repo.dbm)
-        # Short-lived cache of live WG data for the recent-stats view, so switching 1/3/7/30-day
-        # ranges is instant while a just-finished battle still shows up within a minute.
+        # Short-lived in-memory cache of live WG data for the recent-stats view.
         self._recent_live: OrderedDict[
             tuple[str, int], tuple[float, list[dict[str, Any]], dict[str, Any] | None]
         ] = OrderedDict()
         # Concurrent cold-cache requests for the same account share one WG fetch.
         self._recent_inflight: dict[tuple[str, int], asyncio.Task[Any]] = {}
+        self._bundle_inflight: dict[tuple[str, int], tuple[asyncio.Task[Any], int]] = {}
+        self._bg_bundle_refreshes: set[tuple[str, int]] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    async def cancel_background_tasks(self) -> None:
+        tasks: list[asyncio.Task[Any]] = []
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+        for task, _ in list(self._bundle_inflight.values()):
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+        for task in list(self._recent_inflight.values()):
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+        self._bg_tasks.clear()
+        self._bg_bundle_refreshes.clear()
+        self._bundle_inflight.clear()
+        self._recent_inflight.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _get_cached_bundle(self, realm: Realm, account_id: int) -> dict[str, Any] | None:
+        getter = getattr(self.repo, "get_account_stats_cache", None)
+        if not callable(getter):
+            return None
+        cached = getter(realm, account_id)
+        return cached if isinstance(cached, dict) and "fetched_at" in cached else None
+
+    async def _get_cached_bundle_async(self, realm: Realm, account_id: int) -> dict[str, Any] | None:
+        getter = getattr(self.repo, "get_account_stats_cache", None)
+        if not callable(getter):
+            return None
+        cached = await asyncio.to_thread(getter, realm, account_id)
+        return cached if isinstance(cached, dict) and "fetched_at" in cached else None
+
+    async def _purge_hidden_caches(self, realm: Realm, account_id: int) -> None:
+        self._recent_live.pop((realm, int(account_id)), None)
+        deleter = getattr(self.repo, "delete_account_stats_cache", None)
+        if callable(deleter):
+            await asyncio.to_thread(deleter, realm, account_id)
+
+    async def _check_known_hidden(
+        self,
+        realm: Realm,
+        account_id: int,
+        cached: dict[str, Any] | None,
+        *,
+        fallback_nickname: str = "",
+        force_refresh: bool = False,
+    ) -> None:
+        if cached is not None and isinstance(cached.get("account_info"), dict) and cached["account_info"].get("hidden_profile"):
+            nick = str(cached["account_info"].get("nickname") or fallback_nickname)
+            await self._purge_hidden_caches(realm, account_id)
+            if not force_refresh:
+                raise HiddenProfileError(nick)
+        if not force_refresh:
+            tracked = self.repo.get_tracked_account(realm, account_id)
+            if tracked is not None and tracked.hidden_profile:
+                await self._purge_hidden_caches(realm, account_id)
+                raise HiddenProfileError(tracked.nickname or fallback_nickname)
+
+    def _schedule_bundle_refresh(self, realm: Realm, account_id: int) -> None:
+        key = (realm, int(account_id))
+        if key in self._bg_bundle_refreshes or key in self._bundle_inflight:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._bg_bundle_refreshes.add(key)
+
+        async def _runner() -> None:
+            try:
+                await self._fetch_and_cache_bundle(realm, account_id, priority=PRIORITY_POLLER)
+            except asyncio.CancelledError:
+                raise
+            except (QueryNotFoundError, HiddenProfileError, WGApiError) as exc:
+                logger.debug("Background account stats refresh skipped {}:{}: {}", realm, account_id, exc)
+            except Exception as exc:
+                logger.debug("Background account stats refresh error {}:{}: {}", realm, account_id, exc)
+            finally:
+                self._bg_bundle_refreshes.discard(key)
+
+        task = loop.create_task(_runner(), name=f"acct-stats-refresh-{realm}-{account_id}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _fetch_and_cache_bundle(
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        priority: int,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None, int]:
+        key = (realm, int(account_id))
+        existing = self._bundle_inflight.get(key)
+        task: asyncio.Task[Any] | None = None
+        if existing is not None:
+            existing_task, existing_prio = existing
+            # Never force a high-priority manual refresh to wait behind a low-priority background fetch.
+            if not (force_refresh and existing_prio > priority):
+                task = existing_task
+        if task is None:
+            task = asyncio.ensure_future(self._do_fetch_and_cache_bundle(realm, account_id, priority=priority))
+            self._bundle_inflight[key] = (task, priority)
+
+            def _cleanup(_t: asyncio.Task[Any]) -> None:
+                cur = self._bundle_inflight.get(key)
+                if cur is not None and cur[0] is _t:
+                    self._bundle_inflight.pop(key, None)
+                self._consume_task_exception(_t)
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
+    async def _do_fetch_and_cache_bundle(
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        priority: int,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None, int]:
+        fetch_started_at = int(time.time())
+        batch = await self.wg.get_accounts_info_batch(realm, [account_id], priority=priority)
+        acc_info = batch.get(account_id)
+        if not acc_info:
+            raise QueryNotFoundError("player_not_found")
+        nick = str(acc_info.get("nickname") or "")
+        if acc_info.get("hidden_profile"):
+            await self._purge_hidden_caches(realm, account_id)
+            tracked = self.repo.get_tracked_account(realm, account_id)
+            if tracked is not None and not tracked.hidden_profile:
+                self.repo.update_tracked_account_poll_state(
+                    realm=realm, account_id=account_id, nickname=nick or tracked.nickname, hidden_profile=True
+                )
+            raise HiddenProfileError(nick)
+
+        ships_stats, clan = await asyncio.gather(
+            self.wg.get_account_ships_stats(realm, account_id, priority=priority),
+            self.wg.get_account_clan(realm, account_id, priority=priority),
+        )
+        now_ts = fetch_started_at
+        upsert = getattr(self.repo, "upsert_account_stats_cache", None)
+        if callable(upsert):
+            now_ts = await asyncio.to_thread(
+                upsert,
+                realm,
+                account_id,
+                account_info=acc_info,
+                ships_stats=ships_stats,
+                clan=clan,
+                fetched_at=fetch_started_at,
+            )
+        # Clear tracked hidden flag if player just un-hid their profile
+        tracked = self.repo.get_tracked_account(realm, account_id)
+        if tracked is not None and tracked.hidden_profile:
+            self.repo.update_tracked_account_poll_state(
+                realm=realm, account_id=account_id, nickname=nick or tracked.nickname, hidden_profile=False
+            )
+        # Keep in-memory recent cache in sync too
+        key = (realm, int(account_id))
+        self._recent_live[key] = (time.monotonic() + RECENT_LIVE_TTL_SECONDS, ships_stats, clan)
+        self._recent_live.move_to_end(key)
+        while len(self._recent_live) > RECENT_LIVE_MAX_ENTRIES:
+            self._recent_live.popitem(last=False)
+        return acc_info, ships_stats, clan, now_ts
+
+    async def _get_account_bundle(
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        priority: int,
+        fallback_nickname: str = "",
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None, int]:
+        cached = await self._get_cached_bundle_async(realm, account_id)
+        await self._check_known_hidden(
+            realm, account_id, cached, fallback_nickname=fallback_nickname, force_refresh=force_refresh
+        )
+        if cached is not None and not force_refresh:
+            fetched_at = int(cached["fetched_at"])
+            age = int(time.time()) - fetched_at
+            if age < ACCOUNT_STATS_CACHE_MAX_AGE_SECONDS:
+                if age >= ACCOUNT_STATS_CACHE_TTL_SECONDS:
+                    self._schedule_bundle_refresh(realm, account_id)
+                return cached["account_info"], cached["ships_stats"], cached["clan"], fetched_at
+        try:
+            return await self._fetch_and_cache_bundle(
+                realm, account_id, priority=priority, force_refresh=force_refresh
+            )
+        except WGApiError:
+            if cached is not None and not (cached.get("account_info") or {}).get("hidden_profile"):
+                return (
+                    cached["account_info"],
+                    cached["ships_stats"],
+                    cached["clan"],
+                    int(cached["fetched_at"]),
+                )
+            raise
 
     async def search_player(
         self,
@@ -117,19 +335,22 @@ class QueryService:
         fallback_nickname: str = "",
         lang: Language = "zh",
         priority: int = PRIORITY_DISCORD,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        batch = await self.wg.get_accounts_info_batch(realm, [account_id], priority=priority)
-        acc_info = batch.get(account_id)
-        if not acc_info:
-            raise QueryNotFoundError("player_not_found")
-        nick = str(acc_info.get("nickname") or fallback_nickname)
+        try:
+            acc_info, ships_stats, clan, fetched_at = await self._get_account_bundle(
+                realm,
+                account_id,
+                priority=priority,
+                fallback_nickname=fallback_nickname,
+                force_refresh=force_refresh,
+            )
+        except HiddenProfileError as exc:
+            raise HiddenProfileError(exc.nickname or fallback_nickname) from exc
         if acc_info.get("hidden_profile"):
-            raise HiddenProfileError(nick)
+            await self._purge_hidden_caches(realm, account_id)
+            raise HiddenProfileError(str(acc_info.get("nickname") or fallback_nickname))
 
-        ships_stats, clan = await asyncio.gather(
-            self.wg.get_account_ships_stats(realm, account_id, priority=priority),
-            self.wg.get_account_clan(realm, account_id, priority=priority),
-        )
         ships_meta = self.repo.get_ships_map()
         expected_map = self.repo.get_pr_expected_map()
         view = build_player_overview(
@@ -142,6 +363,7 @@ class QueryService:
             lang=lang,
             baseline_meta=self.repo.get_pr_baseline_meta(),
         )
+        view["cached_at"] = fetched_at
         self._attach_replay_impact(view, realm, account_id, view["pvp"]["ship_norm_pr"])
         return view
 
@@ -154,14 +376,72 @@ class QueryService:
         *,
         lang: Language = "zh",
         priority: int = PRIORITY_DISCORD,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        entries = await self.wg.get_account_ships_stats(
-            realm, account_id, ship_id=ship.ship_id, priority=priority
+        entry: dict[str, Any] | None = None
+        clan: dict[str, Any] | None = None
+        fetched_at = int(time.time())
+
+        cached = await self._get_cached_bundle_async(realm, account_id)
+        await self._check_known_hidden(
+            realm, account_id, cached, fallback_nickname=nickname, force_refresh=force_refresh
         )
-        if not entries:
-            raise QueryNotFoundError("ship_not_found")
-        entry = entries[0]
-        clan = await self.wg.get_account_clan(realm, account_id, priority=priority)
+        if cached is not None and not force_refresh:
+            fetched_at = int(cached["fetched_at"])
+            age = int(time.time()) - fetched_at
+            if age < ACCOUNT_STATS_CACHE_MAX_AGE_SECONDS:
+                is_stale = age >= ACCOUNT_STATS_CACHE_TTL_SECONDS
+                entry = next(
+                    (r for r in cached["ships_stats"] if int(r.get("ship_id") or 0) == ship.ship_id),
+                    None,
+                )
+                clan = cached["clan"]
+                if entry is not None:
+                    if is_stale:
+                        self._schedule_bundle_refresh(realm, account_id)
+                elif not is_stale:
+                    raise QueryNotFoundError("ship_not_found")
+                # If entry is missing and cache is stale (>= 5m), fall through to live WG refresh
+
+        if entry is None:
+            refreshed_bundle = False
+            try:
+                _, fresh_ships, fresh_clan, fetched_at = await self._fetch_and_cache_bundle(
+                    realm, account_id, priority=priority, force_refresh=force_refresh
+                )
+                refreshed_bundle = True
+                clan = fresh_clan
+                entry = next(
+                    (r for r in fresh_ships if int(r.get("ship_id") or 0) == ship.ship_id),
+                    None,
+                )
+                if entry is None:
+                    raise QueryNotFoundError("ship_not_found")
+            except QueryNotFoundError as exc:
+                if refreshed_bundle:
+                    raise
+                # Fallback when account_info batch returns empty (e.g. narrow unit-test mocks)
+                entries = await self.wg.get_account_ships_stats(
+                    realm, account_id, ship_id=ship.ship_id, priority=priority
+                )
+                if not entries:
+                    raise QueryNotFoundError("ship_not_found") from exc
+                entry = entries[0]
+                clan = await self.wg.get_account_clan(realm, account_id, priority=priority)
+                fetched_at = int(time.time())
+            except WGApiError:
+                if cached is not None and not (cached.get("account_info") or {}).get("hidden_profile"):
+                    entry = next(
+                        (r for r in cached["ships_stats"] if int(r.get("ship_id") or 0) == ship.ship_id),
+                        None,
+                    )
+                    clan = cached["clan"]
+                    fetched_at = int(cached["fetched_at"])
+                    if entry is None:
+                        raise QueryNotFoundError("ship_not_found") from None
+                else:
+                    raise
+
         expected_map = self.repo.get_pr_expected_map()
         view = {
             "realm": realm,
@@ -173,6 +453,7 @@ class QueryService:
             "ship_tier": ship.tier,
             "ship_type": ship.ship_type,
             "ship_icon": ship.icon_medium,
+            "cached_at": fetched_at,
             **build_ship_stats(
                 entry=entry,
                 ship=ship,
@@ -195,6 +476,7 @@ class QueryService:
         since_date: str | None = None,
         lang: Language = "zh",
         priority: int = PRIORITY_DISCORD,
+        force_refresh: bool = False,
     ) -> dict[str, Any] | None:
         today_utc = datetime.now(tz=UTC).date()
         if since_date:
@@ -218,7 +500,41 @@ class QueryService:
         if baseline is None:
             return None
 
-        raw_ships, clan = await self._recent_live_data(realm, account_id, priority)
+        cached = await self._get_cached_bundle_async(realm, account_id)
+        await self._check_known_hidden(
+            realm, account_id, cached, fallback_nickname=nickname, force_refresh=force_refresh
+        )
+        fetched_at = int(time.time())
+        use_cached = (
+            cached is not None
+            and not force_refresh
+            and (int(time.time()) - int(cached["fetched_at"])) < ACCOUNT_STATS_CACHE_MAX_AGE_SECONDS
+        )
+        if use_cached and cached is not None:
+            raw_ships = cached["ships_stats"]
+            clan = cached["clan"]
+            fetched_at = int(cached["fetched_at"])
+            if (int(time.time()) - fetched_at) >= ACCOUNT_STATS_CACHE_TTL_SECONDS:
+                self._schedule_bundle_refresh(realm, account_id)
+        else:
+            try:
+                _, raw_ships, clan, fetched_at = await self._fetch_and_cache_bundle(
+                    realm, account_id, priority=priority, force_refresh=force_refresh
+                )
+            except HiddenProfileError as exc:
+                await self._purge_hidden_caches(realm, account_id)
+                raise HiddenProfileError(exc.nickname or nickname) from exc
+            except QueryNotFoundError:
+                raw_ships, clan = await self._recent_live_data(realm, account_id, priority)
+                fetched_at = int(time.time())
+            except WGApiError:
+                if cached is not None and not (cached.get("account_info") or {}).get("hidden_profile"):
+                    raw_ships = cached["ships_stats"]
+                    clan = cached["clan"]
+                    fetched_at = int(cached["fetched_at"])
+                else:
+                    raise
+
         cur_snaps = {int(e["ship_id"]): compact_ship_snapshot(e) for e in raw_ships if e.get("ship_id")}
         ships_meta = self.repo.get_ships_map()
         expected_map = self.repo.get_pr_expected_map()
@@ -237,6 +553,7 @@ class QueryService:
             baseline_meta=self.repo.get_pr_baseline_meta(),
         )
         if view is not None:
+            view["cached_at"] = fetched_at
             since_ts = int(datetime.fromisoformat(view["since_date"]).replace(tzinfo=UTC).timestamp())
             self._attach_replay_impact(
                 view, realm, account_id, view["summary"]["ship_norm_pr"], since_ts=since_ts
@@ -298,7 +615,13 @@ class QueryService:
         if task is None:
             task = asyncio.ensure_future(self._fetch_recent_live(key, realm, account_id, priority))
             self._recent_inflight[key] = task
-            task.add_done_callback(lambda _t: self._recent_inflight.pop(key, None))
+
+            def _cleanup(_t: asyncio.Task[Any]) -> None:
+                if self._recent_inflight.get(key) is _t:
+                    self._recent_inflight.pop(key, None)
+                self._consume_task_exception(_t)
+
+            task.add_done_callback(_cleanup)
         return await asyncio.shield(task)
 
     async def _fetch_recent_live(
@@ -327,40 +650,14 @@ class QueryService:
         expected_map = self.repo.get_pr_expected_map()
         ships_meta = self.repo.get_ships_map()
         population = self.accounts.get_ship_population_baselines(list({r["ship_id"] for r in records}))
-        earliest: dict[tuple[Realm, int], int] = {}
-        for record in records:
-            if record["battles_delta"] == 1:
-                key = (record["realm"], record["account_id"])
-                start = record["battle_time"] - REPLAY_RECORD_WINDOW_SECONDS
-                earliest[key] = min(earliest.get(key, start), start)
-        scores_by_account = {
-            key: self._public_match_scores(*key, since_ts=start) for key, start in earliest.items()
-        }
-        for record in records:
-            enrich_battle_record_rating(
-                record, expected_map=expected_map, ships_meta=ships_meta, population_baselines=population,
-            )
-            if record["battles_delta"] != 1:
-                continue
-            mode = "pvp" if record["battle_type"].startswith("pvp") else record["battle_type"]
-            matches = [
-                row for row in scores_by_account[(record["realm"], record["account_id"])]
-                if row["ship_id"] == record["ship_id"] and row["mode"] == mode
-                and row["signal_tier"] == "replay_verified"
-                and row["actual_impact_pr"] is not None and row["actual_rating_v2"] is not None
-                and abs(row["played_at"] - record["battle_time"]) <= REPLAY_RECORD_WINDOW_SECONDS
-            ]
-            if len(matches) != 1:
-                continue
-            score = matches[0]
-            record.update(
-                signal_tier="replay_verified",
-                base_xp=score["actual_base_xp"],
-                impact_pr=score["actual_impact_pr"],
-                impact_pr_color=classify_pr(score["actual_impact_pr"]).color,
-                impact_rating=score["actual_rating_v2"],
-                impact_rating_color=classify_rating(score["actual_rating_v2"])[1],
-            )
+        enrich_battle_records_with_scores(
+            records,
+            repo=self.repo,
+            accounts_repo=self.accounts,
+            expected_map=expected_map,
+            ships_meta=ships_meta,
+            population_baselines=population,
+        )
 
     async def get_ship_rank(
         self,

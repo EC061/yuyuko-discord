@@ -8,6 +8,7 @@ vi.mock("../lib/bridge", () => ({
 }));
 
 import { apiRequest } from "../lib/bridge";
+import { VIEW_CACHE_REFRESH_MS, writeViewCache } from "../lib/viewCache";
 import { ParityViews } from "./ParityViews";
 
 const apiMock = vi.mocked(apiRequest);
@@ -59,6 +60,7 @@ function searchButton() {
 
 beforeEach(() => {
   apiMock.mockReset();
+  window.localStorage.clear();
 });
 
 afterEach(() => {
@@ -285,5 +287,147 @@ describe("ParityViews tab isolation", () => {
     fireEvent.click(searchButton());
     await screen.findByTestId("rank-result");
     expect(screen.getByText("PR (Yuyuko)")).toBeTruthy();
+  });
+
+  it("serves fresh (<5m) cached overview & recent instantaneously with zero API calls across tab switches", async () => {
+    apiMock.mockImplementation(async (_m, path: string) => {
+      if (path.startsWith("/api/v1/stats/overview")) return ok(OVERVIEW_PAYLOAD) as any;
+      if (path.startsWith("/api/v1/stats/recent")) return ok(RECENT_PAYLOAD) as any;
+      throw new Error(`unexpected ${path}`);
+    });
+
+    const { rerender } = render(<ParityViews lang="en" tab="overview" defaultRealm="na" accountId="u-cache" />);
+    await screen.findByTestId("overview-result");
+    expect(apiMock).toHaveBeenCalledTimes(1);
+
+    rerender(<ParityViews lang="en" tab="recent" defaultRealm="na" accountId="u-cache" />);
+    await screen.findByTestId("recent-result");
+    expect(apiMock).toHaveBeenCalledTimes(2);
+
+    // Switching back to overview or recent within 5 minutes serves cached info instantaneously with 0 new requests
+    rerender(<ParityViews lang="en" tab="overview" defaultRealm="na" accountId="u-cache" />);
+    expect(screen.getByTestId("overview-result")).toBeTruthy();
+    expect(apiMock).toHaveBeenCalledTimes(2);
+
+    rerender(<ParityViews lang="en" tab="recent" defaultRealm="na" accountId="u-cache" />);
+    expect(screen.getByTestId("recent-result")).toBeTruthy();
+    expect(apiMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("serves >=5m-old cached overview instantaneously and refreshes in background with refresh=true", async () => {
+    const staleMs = Date.now() - VIEW_CACHE_REFRESH_MS - 5_000;
+    window.localStorage.setItem(
+      "wsp.viewcache.v1.u-swr.overview:en:bound",
+      JSON.stringify({ data: { ...OVERVIEW_PAYLOAD, nickname: "CachedAlpha" }, fetchedAt: staleMs, savedAt: staleMs })
+    );
+
+    const pending = deferred<any>();
+    apiMock.mockImplementation((_m, path: string) => {
+      if (path.startsWith("/api/v1/stats/overview")) return pending.promise;
+      throw new Error(`unexpected ${path}`);
+    });
+
+    render(<ParityViews lang="en" tab="overview" defaultRealm="na" accountId="u-swr" />);
+    // Cached content appears immediately while refresh runs in background
+    expect(screen.getByText("CachedAlpha")).toBeTruthy();
+    await waitFor(() => {
+      expect(apiMock).toHaveBeenCalledWith("GET", "/api/v1/stats/overview?lang=en&refresh=true");
+    });
+
+    await act(async () => {
+      pending.resolve(ok({ ...OVERVIEW_PAYLOAD, nickname: "FreshAlpha", cached_at: Math.floor(Date.now() / 1000) }));
+      await pending.promise;
+    });
+    expect(await screen.findByText("FreshAlpha")).toBeTruthy();
+  });
+
+  it("evicts cached overview and clears display when background refresh returns 403 hidden_profile", async () => {
+    const staleMs = Date.now() - VIEW_CACHE_REFRESH_MS - 5_000;
+    window.localStorage.setItem(
+      "wsp.viewcache.v1.u-hid.overview:en:bound",
+      JSON.stringify({ data: { ...OVERVIEW_PAYLOAD, nickname: "SoonHidden" }, fetchedAt: staleMs, savedAt: staleMs })
+    );
+
+    apiMock.mockImplementation(async (_m, path: string) => {
+      if (path.startsWith("/api/v1/stats/overview")) {
+        return { status: 403, ok: false, body: { detail: "hidden_profile" } } as any;
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+
+    render(<ParityViews lang="en" tab="overview" defaultRealm="na" accountId="u-hid" />);
+    await waitFor(() => {
+      expect(screen.queryByText("SoonHidden")).toBeNull();
+    });
+    expect(screen.getByText(/hidden_profile/)).toBeTruthy();
+    expect(window.localStorage.getItem("wsp.viewcache.v1.u-hid.overview:en:bound")).toBeNull();
+  });
+
+  it("uses 5-minute cache for repeat Ship searches and exposes Refresh for forced live fetch", async () => {
+    const SHIP_PAYLOAD = {
+      realm: "na",
+      account_id: 1001,
+      nickname: "Cap",
+      clan_tag: "SQ8",
+      ship_id: 4179605456,
+      ship_name: "Satsuma",
+      ship_tier: 11,
+      ship_type: "Battleship",
+      ship_icon: "",
+      cached_at: Math.floor(Date.now() / 1000),
+      pvp: {
+        battles: 20,
+        win_rate: 60.0,
+        avg_damage: 150000,
+        avg_frags: 1.5,
+        avg_xp: 2000,
+        survival_rate: 55.0,
+        kd: 3.3,
+        main_accuracy: 32.0,
+        pr: 1700,
+        pr_int: 1700,
+        pr_label: "Great",
+        pr_color: "#22c55e",
+        ship_norm_pr: 1700,
+        impact_pr: 1700,
+        impact_rating: 7.5,
+        impact_rating_color: "#22c55e",
+        max_damage: 250000,
+        max_frags: 5,
+        max_xp: 3100,
+      },
+      pr_provenance: {
+        source: "wows_numbers",
+        fetched_at: Math.floor(Date.now() / 1000),
+        is_fallback: false,
+        total_ships: 1,
+        exact_ships: 1,
+        fallback_ships: 0,
+        unrated_ships: 0,
+        covered_battles: 20,
+        total_battles: 20,
+      },
+    };
+    apiMock.mockImplementation(async (_m, path: string) => {
+      if (path.startsWith("/api/v1/stats/ship")) return ok(SHIP_PAYLOAD) as any;
+      throw new Error(`unexpected ${path}`);
+    });
+
+    render(<ParityViews lang="en" tab="ship" defaultRealm="na" accountId="u-ship" />);
+    fireEvent.change(screen.getByPlaceholderText(/Ship name/), { target: { value: "Satsuma" } });
+    fireEvent.click(searchButton());
+    await screen.findByText(/Satsuma/);
+    expect(apiMock).toHaveBeenCalledTimes(1);
+    expect(apiMock).toHaveBeenCalledWith("GET", "/api/v1/stats/ship?ship_query=Satsuma&lang=en");
+
+    // Repeat Search within 5m serves cache with 0 additional API calls
+    fireEvent.click(searchButton());
+    expect(apiMock).toHaveBeenCalledTimes(1);
+
+    // Explicit Refresh button forces ?refresh=true
+    fireEvent.click(screen.getByRole("button", { name: /^Refresh$/ }));
+    await waitFor(() => {
+      expect(apiMock).toHaveBeenCalledWith("GET", "/api/v1/stats/ship?ship_query=Satsuma&lang=en&refresh=true");
+    });
   });
 });

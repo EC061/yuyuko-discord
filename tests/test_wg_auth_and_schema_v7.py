@@ -174,9 +174,9 @@ def test_schema_v6_to_v7_migration(tmp_path: Path) -> None:
 
     dbm = DatabaseManager(db_path).open()
     try:
-        assert SCHEMA_VERSION == 8
+        assert SCHEMA_VERSION == 9
         ver_rows = dbm.db.query("PRAGMA user_version")
-        assert int(ver_rows[0]["user_version"]) == 8
+        assert int(ver_rows[0]["user_version"]) == 9
         tables = {
             r["name"]
             for r in dbm.db.query("SELECT name FROM sqlite_master WHERE type='table'")
@@ -186,6 +186,7 @@ def test_schema_v6_to_v7_migration(tmp_path: Path) -> None:
             "wg_private_snapshots",
             "encyclopedia_ship_tags",
             "user_festive_preferences",
+            "wg_account_stats_cache",
         }.issubset(tables)
         repo = Repository(dbm)
         b = repo.get_default_binding("555000")

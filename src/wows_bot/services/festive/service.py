@@ -43,6 +43,9 @@ class FestiveService:
     def get_catalog(self, season_id: str | None = None) -> dict[str, Any]:
         return self.catalogs.get_season(season_id)
 
+    async def cancel_background_tasks(self) -> None:
+        await self.resolver.cancel_background_tasks()
+
     async def build_snapshot(
         self,
         *,

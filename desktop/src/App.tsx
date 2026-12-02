@@ -38,6 +38,12 @@ import {
 } from "./lib/themes";
 import { useAppUpdater } from "./lib/updater";
 import {
+  bumpViewCacheSessionGen,
+  clearAccountViewCache,
+  clearAllViewCaches,
+  removeViewCacheByPrefix,
+} from "./lib/viewCache";
+import {
   loadAutoScanReplayPref,
   mergeMatchPreferReplay,
   projectMatchIntoHistory,
@@ -241,6 +247,8 @@ export const App: React.FC = () => {
     const me = await apiRequest<AuthMeResponse>("GET", "/api/v1/auth/me");
     if (!me.ok || !me.body?.account) {
       if (me.status === 401) {
+        bumpViewCacheSessionGen();
+        clearAllViewCaches();
         setAccount(null);
       }
       return;
@@ -371,9 +379,12 @@ export const App: React.FC = () => {
   }, [account?.is_approved, watcherActive, pathStatus.valid, matchHistory]);
 
   const handleLogout = useCallback(async () => {
+    bumpViewCacheSessionGen();
+    clearAllViewCaches();
     void stopWowsWatcher();
     await logoutSession();
     clearCurrencyCache();
+    clearAccountViewCache(account?.id);
     setCurrency("USD");
     setAccount(null);
     setActiveMatch(null);
@@ -386,8 +397,10 @@ export const App: React.FC = () => {
     liveMatchIdRef.current = null;
     startupCatchUpDoneRef.current = false;
     replayAttachRef.current.resetAll();
-  }, []);
+  }, [account?.id]);
 
+  const accountIdRef = useRef<string | undefined>(account?.id);
+  accountIdRef.current = account?.id;
   const latestIngestRef = useRef(ingestArena);
   latestIngestRef.current = ingestArena;
   const latestLangRef = useRef(lang);
@@ -423,11 +436,22 @@ export const App: React.FC = () => {
           return;
         }
         if (ev.type === "wg_auth.linked" || ev.type === "wg_auth.expired") {
+          bumpViewCacheSessionGen();
+          clearAccountViewCache(accountIdRef.current);
           setWgAuthEventSeq((n) => n + 1);
           void latestReloadRef.current();
           return;
         }
+        if ((ev as { type?: string }).type === "feed.new_match") {
+          removeViewCacheByPrefix(accountIdRef.current, "feed:items:");
+          return;
+        }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
+          if (ev.type === "postgame.updated" && ev.match.status !== "live") {
+            removeViewCacheByPrefix(accountIdRef.current, "feed:items:");
+            removeViewCacheByPrefix(accountIdRef.current, "overview:");
+            removeViewCacheByPrefix(accountIdRef.current, "recent:");
+          }
           const prevMatchForId =
             activeMatchRef.current && activeMatchRef.current.id === ev.match.id ? activeMatchRef.current : null;
           setActiveMatch((cur) => {
@@ -931,6 +955,7 @@ export const App: React.FC = () => {
                 defaultRealm={realm}
                 bindings={bindings}
                 wgAuthEventSeq={wgAuthEventSeq}
+                accountId={account.id}
                 onRefreshAccount={loadAccountAndHistory}
               />
             </div>
@@ -941,7 +966,7 @@ export const App: React.FC = () => {
             tab === "feed" ||
             tab === "rank" ||
             tab === "clan" ||
-            tab === "roll") && <ParityViews lang={lang} tab={tab} defaultRealm={realm} />}
+            tab === "roll") && <ParityViews lang={lang} tab={tab} defaultRealm={realm} accountId={account.id} />}
           {tab === "settings" && (
             <SettingsView
               lang={lang}
