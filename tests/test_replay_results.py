@@ -42,6 +42,7 @@ from wows_bot.services.replay_results import (
     BUNDLED_DIR,
     MAX_CONSTANTS_BYTES,
     MAX_FAILED_CACHE_ENTRIES,
+    MAX_PLAYER_HEALTH,
     NORMALIZATION_VERSION,
     V2_PLAYER_BACKFILL_FIELDS,
     ReplayConflictError,
@@ -1570,13 +1571,114 @@ def test_v2_bounds_reject_forged_values(field: str, value: Any, error: str) -> N
         normalize_results(raw, _constants())
 
 
-def test_remained_hp_above_max_health_is_rejected() -> None:
-    raw = _raw()
+def test_remained_hp_buffed_overkill_and_strict_bounds() -> None:
     idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
-    row = raw["playersPublicInfo"][_row_key(raw, 1008)]
-    row[idx["remained_hp"]] = row[idx["max_health"]] + 1
-    with pytest.raises(ReplayResultsError, match="value_out_of_bounds:remained_hp"):
-        normalize_results(raw, _constants())
+
+    # 1. Above max_health (e.g. Arms Race HP buffs) is accepted and suppresses healed_hp_min
+    raw_buff = _raw()
+    row_buff = raw_buff["playersPublicInfo"][_row_key(raw_buff, 1008)]
+    buffed_hp = int(row_buff[idx["max_health"]]) + 15_000
+    row_buff[idx["remained_hp"]] = buffed_hp
+    out_buff = normalize_results(raw_buff, _constants())
+    p_buff = next(p for p in out_buff["players"] if p["account_db_id"] == 1008)
+    assert p_buff["remained_hp"] == buffed_hp
+    assert p_buff["healed_hp_min"] is None
+
+    # Exact MAX_PLAYER_HEALTH boundary is accepted (healed_hp_min suppressed since > max_health)
+    raw_max = _raw()
+    raw_max["playersPublicInfo"][_row_key(raw_max, 1008)][idx["remained_hp"]] = MAX_PLAYER_HEALTH
+    out_max = normalize_results(raw_max, _constants())
+    p_max = next(p for p in out_max["players"] if p["account_db_id"] == 1008)
+    assert p_max["remained_hp"] == MAX_PLAYER_HEALTH
+    assert p_max["healed_hp_min"] is None
+
+    # Fractional HP slightly above max_health (rounds down to max_health) still suppresses healed_hp_min
+    raw_frac = _raw()
+    row_frac = raw_frac["playersPublicInfo"][_row_key(raw_frac, 1008)]
+    max_hp_val = int(row_frac[idx["max_health"]])
+    row_frac[idx["remained_hp"]] = max_hp_val + 0.25
+    out_frac = normalize_results(raw_frac, _constants())
+    p_frac = next(p for p in out_frac["players"] if p["account_db_id"] == 1008)
+    assert p_frac["remained_hp"] == max_hp_val
+    assert p_frac["healed_hp_min"] is None
+
+    # 2. Negative overkill remained_hp is clamped to 0 and suppresses healed_hp_min
+    for neg_val in (-1, -1500, -0.4, -MAX_PLAYER_HEALTH):
+        raw_neg = _raw()
+        raw_neg["playersPublicInfo"][_row_key(raw_neg, 1008)][idx["remained_hp"]] = neg_val
+        out_neg = normalize_results(raw_neg, _constants())
+        p_neg = next(p for p in out_neg["players"] if p["account_db_id"] == 1008)
+        assert p_neg["remained_hp"] == 0
+        assert p_neg["healed_hp_min"] is None
+
+    # 3. Published null normalizes to 0 and preserves ordinary healing estimate
+    raw_null = _raw()
+    raw_null["playersPublicInfo"][_row_key(raw_null, 1008)][idx["remained_hp"]] = None
+    out_null = normalize_results(raw_null, _constants())
+    p_null = next(p for p in out_null["players"] if p["account_db_id"] == 1008)
+    assert p_null["remained_hp"] == 0
+    assert p_null["healed_hp_min"] is not None
+
+    # 4. Strict pre-rounding bounds & type checks reject out-of-range / malformed values
+    for bad_val, err in (
+        (MAX_PLAYER_HEALTH + 0.4, "value_out_of_bounds:remained_hp"),
+        (-MAX_PLAYER_HEALTH - 0.4, "value_out_of_bounds:remained_hp"),
+        (MAX_PLAYER_HEALTH + 1, "value_out_of_bounds:remained_hp"),
+        (-MAX_PLAYER_HEALTH - 1, "value_out_of_bounds:remained_hp"),
+        (True, "invalid_number:remained_hp"),
+        ("100", "invalid_number:remained_hp"),
+        (float("nan"), "non_finite_number:remained_hp"),
+        (float("inf"), "non_finite_number:remained_hp"),
+        (float("-inf"), "non_finite_number:remained_hp"),
+    ):
+        raw_bad = _raw()
+        raw_bad["playersPublicInfo"][_row_key(raw_bad, 1008)][idx["remained_hp"]] = bad_val
+        with pytest.raises(ReplayResultsError, match=err):
+            normalize_results(raw_bad, _constants())
+
+    # 5. Fingerprint & merge semantics: clamped negative matches genuine 0, preserves healed_hp_min=None in both orders
+    raw_zero = _raw()
+    raw_zero["playersPublicInfo"][_row_key(raw_zero, 1008)][idx["remained_hp"]] = 0
+    raw_neg_match = _raw()
+    raw_neg_match["accountDBID"] = 1021
+    raw_neg_match["playersPublicInfo"][_row_key(raw_neg_match, 1008)][idx["remained_hp"]] = -250
+    norm_zero = normalize_results(raw_zero, _constants())
+    norm_neg = normalize_results(raw_neg_match, _constants())
+    assert next(p for p in norm_zero["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is not None
+    assert next(p for p in norm_neg["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    merged_ok = merge_results(norm_zero, norm_neg)
+    assert merged_ok["uploader_account_db_ids"] == [1015, 1021]
+    assert next(p for p in merged_ok["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    merged_rev = merge_results(norm_neg, norm_zero)
+    assert merged_rev["uploader_account_db_ids"] == [1015, 1021]
+    assert next(p for p in merged_rev["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    # Same-version v5 merge still backfills other v5 fields (e.g. killer_weapon, received_module_crits)
+    sparse_v5 = copy.deepcopy(norm_neg)
+    rich_v5 = copy.deepcopy(norm_zero)
+    p_sparse = next(p for p in sparse_v5["players"] if p["account_db_id"] == 1008)
+    p_rich = next(p for p in rich_v5["players"] if p["account_db_id"] == 1008)
+    p_sparse["killer_weapon"] = None
+    p_sparse["received_module_crits"] = {}
+    p_rich["killer_weapon"] = "AP_SHELL"
+    p_rich["received_module_crits"] = {"crits_engine": 2}
+    merged_v5 = merge_results(sparse_v5, rich_v5)
+    p_merged = next(p for p in merged_v5["players"] if p["account_db_id"] == 1008)
+    assert p_merged["killer_weapon"] == "AP_SHELL"
+    assert p_merged["received_module_crits"] == {"crits_engine": 2}
+    assert p_merged["healed_hp_min"] is None
+
+    raw_diff_hp = _raw()
+    raw_diff_hp["accountDBID"] = 1021
+    raw_diff_hp["playersPublicInfo"][_row_key(raw_diff_hp, 1008)][idx["remained_hp"]] = buffed_hp
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(
+            normalize_results(raw_zero, _constants()),
+            normalize_results(raw_diff_hp, _constants()),
+        )
+
     # Within rounding slack raw_xp may sit marginally above xp; exactly equal is always fine.
     ok = _raw()
     ok_row = ok["playersPublicInfo"][_row_key(ok, 1000)]

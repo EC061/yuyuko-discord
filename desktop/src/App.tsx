@@ -13,8 +13,8 @@ import {
   Settings,
   Shield,
   ShieldCheck,
-  Wifi,
   WifiOff,
+  Loader2,
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
@@ -26,7 +26,7 @@ import { AdminView } from "./components/AdminView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TopDragStrip, WindowControls, useFramelessChrome } from "./components/WindowControls";
 import { UpdatePopup, SidebarUpdateControl } from "./components/UpdatePopup";
-import { ModeToggle, ThemeDots } from "./components/ThemeSwitcher";
+import { ModeIconButton } from "./components/ThemeSwitcher";
 import {
   ThemeContext,
   applyTheme,
@@ -850,19 +850,12 @@ export const App: React.FC = () => {
   if (booting) {
     return (
       <ThemeContext.Provider value={themeCtx}>
-        <div className="h-screen flex flex-col">
-          <div className="top-stripe shrink-0" />
+        <div className="h-screen flex flex-col bg-[var(--bg-app)]">
           <TopDragStrip />
           <WindowControls lang={lang} />
-          <div data-tauri-drag-region className="flex-1 flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-muted)]">
-            <div className="relative w-12 h-12 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] overflow-hidden">
-              <div
-                className="absolute inset-0 radar-sweep"
-                style={{ background: "conic-gradient(from 0deg, transparent 0 75%, var(--accent-soft) 85%, var(--accent) 100%)" }}
-              />
-              <Shield className="absolute inset-0 m-auto w-5 h-5 text-[var(--accent-text)]" />
-            </div>
-            <span className="font-semibold tracking-wide">水表警察 · Loading…</span>
+          <div data-tauri-drag-region className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[13px] text-[var(--text-muted)]">
+            <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
+            <span className="font-medium text-[var(--text-secondary)]">水表警察</span>
           </div>
         </div>
       </ThemeContext.Provider>
@@ -911,85 +904,63 @@ export const App: React.FC = () => {
   return (
     <ThemeContext.Provider value={themeCtx}>
     <div className="h-screen flex flex-col overflow-hidden bg-[var(--bg-app)]">
-      <div className="top-stripe shrink-0" />
       <TopDragStrip />
       <WindowControls lang={lang} />
       <UpdatePopup lang={lang} updater={updater} withSidebar />
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Navigation Rail */}
-        <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)] flex flex-col">
-          <div data-tauri-drag-region className="px-3.5 pt-4 pb-3.5 flex items-center gap-2.5 select-none">
-            <div
-              data-tauri-drag-region
-              className="w-8 h-8 rounded-xl bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center shadow-sm shrink-0"
-            >
-              <Shield className="w-4.5 h-4.5 pointer-events-none" />
-            </div>
-            <div data-tauri-drag-region className="min-w-0">
-              <div data-tauri-drag-region className="text-[13.5px] font-bold tracking-tight truncate">
-                水表警察
-              </div>
-              <div data-tauri-drag-region className="text-[10.5px] font-medium text-[var(--text-muted)] truncate">
-                WoWS Stats Police
-              </div>
+        <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-app)] flex flex-col">
+          <div data-tauri-drag-region className="px-3.5 pt-4 pb-3 flex items-center gap-2 select-none">
+            <Shield className="w-4 h-4 text-[var(--accent)] shrink-0 pointer-events-none" />
+            <div data-tauri-drag-region className="text-[14px] font-semibold tracking-tight truncate">
+              水表警察
             </div>
           </div>
           <nav className="flex-1 px-2 pb-2 space-y-0.5 overflow-y-auto">
             {navItems.map((item, i) => {
               const active = tab === item.id;
-              const groupBreak = i === 2 || i === settingsIndex;
+              const groupBreak = i === 3 || i === settingsIndex;
               return (
                 <React.Fragment key={item.id}>
                   {groupBreak && <div className="my-2 mx-2 border-t border-[var(--border-color)]" />}
                   <button
                     onClick={() => setTab(item.id)}
                     aria-current={active ? "page" : undefined}
-                    className={`relative w-full px-3 py-2 rounded-lg text-[12.5px] font-medium flex items-center gap-2.5 cursor-pointer transition-colors ${
+                    className={`w-full px-2.5 py-1.5 rounded-md text-[13px] flex items-center gap-2.5 cursor-pointer transition-colors ${
                       active
-                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                        ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] font-semibold"
+                        : "text-[var(--text-secondary)] font-medium hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {active && <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-full bg-[var(--accent)]" />}
-                    {item.icon}
+                    <span className={active ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}>{item.icon}</span>
                     <span>{item.label}</span>
                   </button>
                 </React.Fragment>
               );
             })}
           </nav>
-          <div className="p-3 border-t border-[var(--border-color)] space-y-2.5">
+          <div className="p-2.5 border-t border-[var(--border-color)] space-y-2">
             <SidebarUpdateControl lang={lang} updater={updater} onOpenSettings={() => setTab("settings")} />
-            <div className="flex items-center justify-between gap-2">
-              <ThemeDots lang={lang} />
-              <ModeToggle lang={lang} compact />
-            </div>
-            <div className="flex items-center gap-2 min-w-0">
-              {account.avatar_url ? (
-                <img src={account.avatar_url} alt="" className="w-7 h-7 rounded-full border border-[var(--border-color)] shrink-0" />
-              ) : (
-                <div className="w-7 h-7 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-xs font-bold flex items-center justify-center shrink-0">
-                  {(account.display_name || "?").slice(0, 1).toUpperCase()}
-                </div>
-              )}
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold truncate">{account.display_name}</div>
-                <div className="flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                  {wsConnected ? (
-                    <>
-                      <span className="relative flex w-1.5 h-1.5">
-                        <span className="absolute inset-0 rounded-full bg-[var(--success)] opacity-60 animate-ping" />
-                        <span className="relative w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
-                      </span>
-                      <Wifi className="w-3 h-3 text-[var(--success)]" /> {zh ? "实时同步在线" : "Live Sync Online"}
-                    </>
-                  ) : (
-                    <>
-                      <WifiOff className="w-3 h-3 text-[var(--warning)]" /> {zh ? "重连中..." : "Reconnecting..."}
-                    </>
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2 min-w-0">
+                {account.avatar_url ? (
+                  <img src={account.avatar_url} alt="" className="w-6 h-6 rounded-full border border-[var(--border-color)] shrink-0" />
+                ) : (
+                  <div className="w-6 h-6 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-color)] text-[var(--text-secondary)] text-[11px] font-semibold flex items-center justify-center shrink-0">
+                    {(account.display_name || "?").slice(0, 1).toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium truncate text-[var(--text-primary)]">{account.display_name}</div>
+                  {!wsConnected && (
+                    <div className="flex items-center gap-1 text-[11px] text-[var(--warning)]">
+                      <WifiOff className="w-3 h-3 shrink-0" />
+                      <span>{zh ? "重连中" : "Reconnecting"}</span>
+                    </div>
                   )}
                 </div>
               </div>
+              <ModeIconButton lang={lang} />
             </div>
           </div>
         </aside>
@@ -1019,8 +990,6 @@ export const App: React.FC = () => {
               onChangeRealm={setRealm}
               onRefresh={handleRefreshRadar}
               onOpenReplay={handleOpenReplay}
-              onOpenSettings={() => setTab("settings")}
-              onOpenPostGame={() => setTab("postgame")}
             />
           )}
           {tab === "postgame" && (
@@ -1036,7 +1005,6 @@ export const App: React.FC = () => {
               onScanReplay={(m) => void replayAttach.triggerManualScan(m)}
               onPickReplayFile={(m) => void replayAttach.pickReplayFileForMatch(m)}
               onCancelAutoScan={replayAttach.cancelAutoScan}
-              onDismissUpgrade={replayAttach.dismissUpgradeBanner}
               onOpenSettings={() => setTab("settings")}
             />
           )}

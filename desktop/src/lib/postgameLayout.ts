@@ -1,5 +1,5 @@
 import { damageSegments, formatDuration, isReplaySourced } from "./replayStats";
-import type { RadarPlayer } from "../types";
+import type { MatchCoverage, RadarPlayer } from "../types";
 
 export type BoardDensity = "wide" | "medium" | "narrow";
 
@@ -36,8 +36,28 @@ export function shouldShowHistoryRail(containerWidthPx: number): boolean {
 }
 
 /** Maximum TagPills shown before collapsing the remainder behind a "+N" chip. */
-export function maxTagsForDensity(density: BoardDensity): number {
-  return density === "wide" ? 3 : 2;
+export function maxTagsForDensity(_density: BoardDensity): number {
+  return 2;
+}
+
+export interface CoverageExceptionItem {
+  key: "diluted" | "pending" | "hidden" | "unresolved";
+  label: string;
+  n: number;
+}
+
+/**
+ * Return only non-zero, non-exact coverage counts so normal 24/24 matches render no clutter.
+ */
+export function coverageExceptions(c: MatchCoverage | null | undefined, zh: boolean): CoverageExceptionItem[] {
+  if (!c) return [];
+  const candidates: CoverageExceptionItem[] = [
+    { key: "diluted", label: zh ? "多局稀释" : "diluted", n: c.diluted_count },
+    { key: "pending", label: zh ? "等待" : "pending", n: c.pending_count },
+    { key: "hidden", label: zh ? "隐藏" : "hidden", n: c.hidden_count },
+    { key: "unresolved", label: zh ? "未解析" : "unresolved", n: c.unresolved_count },
+  ];
+  return candidates.filter((item) => item.n > 0);
 }
 
 export interface VisibleTagsResult<T> {

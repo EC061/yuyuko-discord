@@ -491,10 +491,10 @@ export interface PostGameSummaryResponse {
   data_tier: "replay_timeline" | "replay_results" | "wg_api_exact" | "wg_api_diluted";
   input_revision: string;
   status: "ready" | "pending" | "unavailable" | "failed_cooldown";
-  generator_kind: "llm" | "deterministic_v2";
+  generator_kind: "llm" | "deterministic_v2" | "none";
   model_id: string;
   llm_enabled?: boolean;
-  summary: PostGameAISummary;
+  summary: PostGameAISummary | null;
   verified_tags: string[];
   ship_profile: Record<string, unknown>;
   evidence: Array<Record<string, unknown>>;

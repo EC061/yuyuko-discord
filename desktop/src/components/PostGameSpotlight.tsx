@@ -1,16 +1,35 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Ban, BarChart2, Clock, Sparkles, TrendingDown, TrendingUp, Zap } from "lucide-react";
+import {
+  AlertTriangle,
+  Anchor,
+  Award,
+  Ban,
+  Clock,
+  Crosshair,
+  Crown,
+  Eye,
+  Flag,
+  Flame,
+  Shield,
+  Skull,
+  TrendingDown,
+  TrendingUp,
+  Waves,
+  Zap,
+} from "lucide-react";
 import { getPlayerPostGameSummary, isValidPostGameSummary, triggerPlayerPostGameSummary } from "../lib/bridge";
 import { composeComment } from "../lib/postgameComments";
 import { computeTeamBaseXpRanks, resolveBaseXp, resolveRowPrPair } from "../lib/postgameLayout";
-import { TAG_META, tagsFor, type PlayerTag } from "../lib/postgameTags";
+import { TAG_META, tagsFor, type PlayerTag, type TagId } from "../lib/postgameTags";
 import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPrediction } from "../lib/radarMath";
 import { damageSegments, formatDuration, isReplaySourced, mainAccuracy, topRibbons } from "../lib/replayStats";
-import { PlayerBreakdownDrawer, normalizeBreakdownFactors } from "./PlayerBreakdownDrawer";
-import { SignalQualityBadge, isExpectedFallback, resolvePlayerSignalTier, usePrFocus } from "./SignalQualityBadge";
+import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
+import { isExpectedFallback, resolvePlayerSignalTier, usePrFocus } from "./SignalQualityBadge";
 import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "../types";
 
-const HERO_TAGS = new Set(["mvp", "svp", "xp_ace"]);
+const HERO_TAGS = new Set<TagId>(["mvp", "svp", "xp_ace"]);
+const POLL_DELAY_MS = 3500;
+const MAX_POLL_ATTEMPTS = 36; // ~126s (> 90s LLM timeout + 30s lease buffer)
 
 function formatModelLabel(modelId: string): string {
   if (!modelId) return "AI";
@@ -18,34 +37,102 @@ function formatModelLabel(modelId: string): string {
   return modelId;
 }
 
-const POLL_DELAY_MS = 3500;
-const MAX_POLL_ATTEMPTS = 36; // ~126s (> 90s LLM timeout + 30s lease buffer)
+/**
+ * Only display a review when it comes from the LLM, or when the LLM endpoint actually failed
+ * (`failed_cooldown`) and returned a valid fallback summary. Never show non-LLM feedback when
+ * the LLM backend is simply disabled/unavailable.
+ */
+function hasDisplayableReview(resp: PostGameSummaryResponse | null): boolean {
+  if (!resp || resp.status === "pending" || resp.status === "unavailable") return false;
+  if (!isValidPostGameSummary(resp.summary)) return false;
+  return resp.generator_kind === "llm" || resp.status === "failed_cooldown";
+}
 
+function isLlmUnavailableResponse(resp: PostGameSummaryResponse): boolean {
+  if (resp.status === "unavailable") return true;
+  if (resp.llm_enabled === false && resp.generator_kind !== "llm") return true;
+  if (resp.status === "ready" && resp.generator_kind !== "llm") return true;
+  return false;
+}
+
+function TagIcon({ id, className }: { id: TagId; className: string }) {
+  switch (id) {
+    case "mvp":
+      return <Crown className={className} />;
+    case "svp":
+    case "xp_ace":
+      return <Award className={className} />;
+    case "damage_king":
+    case "citadel_king":
+    case "sharpshooter":
+    case "high_value_hunter":
+    case "brawler":
+      return <Crosshair className={className} />;
+    case "scout_pro":
+      return <Eye className={className} />;
+    case "reaper":
+      return <Skull className={className} />;
+    case "tank":
+    case "sky_shield":
+    case "iron_wall":
+      return <Shield className={className} />;
+    case "arsonist":
+      return <Flame className={className} />;
+    case "flood_lord":
+    case "torpedo_ace":
+      return <Waves className={className} />;
+    case "cap_king":
+    case "zone_warden":
+      return <Flag className={className} />;
+    case "dark_horse":
+    case "overperformer":
+      return <TrendingUp className={className} />;
+    case "survivor":
+    case "all_rounder":
+    case "unsung_carry":
+      return <Anchor className={className} />;
+    case "underperformer":
+    case "upset":
+      return <TrendingDown className={className} />;
+    default:
+      return <AlertTriangle className={className} />;
+  }
+}
+
+/**
+ * Visually consistent tag pill: uniform neutral border/surface across every tag,
+ * crisp 11px Lucide icon, and restrained 3-tier semantic accents (hero gold, positive teal, negative muted/red).
+ */
 export function TagPill({ tag, zh, size = "md" }: { tag: PlayerTag; zh: boolean; size?: "sm" | "md" }) {
   const m = TAG_META[tag.id];
   if (!m) return null;
-  const hero = HERO_TAGS.has(tag.id);
-  const sz = size === "sm" ? "h-[17px] px-1.5 text-[10px] gap-0.5" : "h-[22px] px-2 text-[11px] gap-1";
+  const isHero = HERO_TAGS.has(tag.id);
+  const isNeg = tag.tone === "negative";
+  const sz = size === "sm" ? "h-[18px] px-1.5 text-[11px] gap-1" : "h-[20px] px-2 text-[11px] gap-1";
+
+  const iconColor = isHero
+    ? "var(--warning)"
+    : isNeg
+      ? "var(--danger)"
+      : "var(--friendly)";
+  const textColor = isHero
+    ? "var(--warning)"
+    : isNeg
+      ? "var(--text-muted)"
+      : "var(--text-primary)";
+  const borderColor = isHero
+    ? "color-mix(in srgb, var(--warning) 42%, var(--border-color))"
+    : "var(--border-color)";
+
   return (
     <span
       title={zh ? m.descZh : m.descEn}
-      className={`inline-flex items-center rounded-full font-bold whitespace-nowrap leading-none ${sz}`}
-      style={
-        hero
-          ? {
-              color: "#fff",
-              background: `linear-gradient(135deg, ${m.color}, color-mix(in srgb, ${m.color} 60%, #000))`,
-              boxShadow: `0 1px 6px color-mix(in srgb, ${m.color} 45%, transparent)`,
-              textShadow: "0 1px 1px rgba(0,0,0,0.25)",
-            }
-          : {
-              color: m.color,
-              background: `color-mix(in srgb, ${m.color} 13%, transparent)`,
-              border: `1px solid color-mix(in srgb, ${m.color} 32%, transparent)`,
-            }
-      }
+      className={`inline-flex items-center rounded-[4px] font-medium whitespace-nowrap leading-none border ${sz}`}
+      style={{ borderColor, color: textColor, background: "transparent" }}
     >
-      <span aria-hidden="true">{m.emoji}</span>
+      <span style={{ color: iconColor }} className="inline-flex shrink-0" aria-hidden="true">
+        <TagIcon id={tag.id} className="w-3 h-3" />
+      </span>
       {zh ? m.zh : m.en}
     </span>
   );
@@ -54,24 +141,14 @@ export function TagPill({ tag, zh, size = "md" }: { tag: PlayerTag; zh: boolean;
 function MiniStat({ label, value, sub }: { label: string; value: React.ReactNode; sub?: React.ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="text-[9.5px] uppercase tracking-wide text-[var(--text-muted)] truncate">{label}</div>
-      <div className="text-[12px] font-bold tnum text-[var(--text-secondary)] truncate flex items-baseline gap-1">
+      <div className="text-[11px] text-[var(--text-muted)] truncate">{label}</div>
+      <div className="text-[12px] font-semibold num text-[var(--text-primary)] truncate flex items-baseline gap-1">
         <span>{value}</span>
-        {sub && <span className="text-[10px] font-extrabold">{sub}</span>}
+        {sub && <span className="text-[11px] font-medium text-[var(--text-muted)]">{sub}</span>}
       </div>
     </div>
   );
 }
-
-const DRIVER_SHORT_LABELS: Record<string, { zh: string; en: string }> = {
-  base_xp: { zh: "裸经验", en: "Base XP" },
-  damage: { zh: "伤害", en: "DMG" },
-  frags: { zh: "击杀", en: "Kills" },
-  spotting: { zh: "点亮", en: "Spot" },
-  objectives: { zh: "占防", en: "Cap/Def" },
-  tanking_survival: { zh: "承伤存活", en: "Tank" },
-  planes: { zh: "防空", en: "AA" },
-};
 
 function SpotlightCard({
   p,
@@ -98,9 +175,13 @@ function SpotlightCard({
   const exact = p.post_status === "exact" && p.actual_rating !== null;
   const resolved = (p.post_status === "exact" || p.post_status === "diluted") && p.actual_rating !== null;
   const comment = composeComment(p, tags, outcome, matchId, lang);
+
   const [aiByLang, setAiByLang] = useState<Partial<Record<Lang, PostGameSummaryResponse>>>({});
+  const [reviewView, setReviewView] = useState<"short" | "ai">("short");
+  const [pollNonce, setPollNonce] = useState(0);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiTimedOut, setAiTimedOut] = useState(false);
+  const [aiUnavailable, setAiUnavailable] = useState<null | "disabled" | "temporarily_unavailable">(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [showTip, setShowTip] = useState(false);
   const reqGenRef = useRef(0);
@@ -108,20 +189,34 @@ function SpotlightCard({
 
   const aiResp = aiByLang[lang] ?? null;
   const canAiReview = exact && Boolean(p.account_id) && (p.is_self || p.team === "friendly");
-  const effectiveTone = aiResp?.status === "ready" && aiResp.summary?.tone ? aiResp.summary.tone : comment.tone;
+  const reviewReady = hasDisplayableReview(aiResp);
+  const showAiView = reviewView === "ai" && reviewReady && aiResp?.summary != null;
 
   useEffect(() => {
     reqGenRef.current += 1;
     setAiByLang({});
+    setReviewView("short");
     setAiLoading(false);
     setAiTimedOut(false);
+    setAiUnavailable(null);
     setAiError(null);
     setShowTip(false);
   }, [matchId, p.account_id]);
 
   useEffect(() => {
-    setAiError(null);
+    reqGenRef.current += 1;
+    setAiByLang((prev) => {
+      const next: Partial<Record<Lang, PostGameSummaryResponse>> = {};
+      for (const [k, v] of Object.entries(prev) as Array<[Lang, PostGameSummaryResponse | undefined]>) {
+        if (v && v.status !== "pending") next[k] = v;
+      }
+      return next;
+    });
+    setAiLoading(false);
     setAiTimedOut(false);
+    setAiUnavailable(null);
+    setAiError(null);
+    setShowTip(false);
   }, [lang]);
 
   useEffect(() => {
@@ -151,11 +246,33 @@ function SpotlightCard({
           res.body &&
           res.body.match_id === targetMatch &&
           res.body.account_db_id === targetAccount &&
-          res.body.lang === targetLang &&
-          isValidPostGameSummary(res.body.summary)
+          res.body.lang === targetLang
         ) {
-          setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
-          if (res.body.status !== "pending") {
+          if (res.body.status === "pending") {
+            setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+          } else if (isLlmUnavailableResponse(res.body)) {
+            setAiByLang((prev) => {
+              const next = { ...prev };
+              delete next[targetLang];
+              return next;
+            });
+            setAiUnavailable(res.body.llm_enabled === false ? "disabled" : "temporarily_unavailable");
+            setAiLoading(false);
+            setAiTimedOut(false);
+            return;
+          } else if (hasDisplayableReview(res.body)) {
+            setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+            setReviewView("ai");
+            setAiLoading(false);
+            setAiTimedOut(false);
+            return;
+          } else {
+            setAiByLang((prev) => {
+              const next = { ...prev };
+              delete next[targetLang];
+              return next;
+            });
+            setAiError(targetLang === "zh" ? "AI 复盘获取失败，请稍后重试。" : "Failed to load AI review — please retry.");
             setAiLoading(false);
             setAiTimedOut(false);
             return;
@@ -174,7 +291,12 @@ function SpotlightCard({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [aiResp?.status, matchId, p.account_id, lang]);
+  }, [aiResp?.status, pollNonce, matchId, p.account_id, lang]);
+
+  const handleSwitchView = (next: "short" | "ai") => {
+    setShowTip(false);
+    setReviewView(next);
+  };
 
   const handleRequestAiReview = async (refreshOnly = false) => {
     if (!p.account_id || aiLoading) return;
@@ -184,6 +306,7 @@ function SpotlightCard({
     const targetLang = lang;
     setAiLoading(true);
     setAiTimedOut(false);
+    setAiUnavailable(null);
     setAiError(null);
     try {
       const res = refreshOnly
@@ -195,7 +318,7 @@ function SpotlightCard({
         setAiLoading(false);
         return;
       }
-      if (!res.ok || !res.body || !isValidPostGameSummary(res.body.summary)) {
+      if (!res.ok || !res.body) {
         setAiError(zh ? "AI 复盘获取失败，请稍后重试。" : "Failed to load AI review — please retry.");
         setAiLoading(false);
         return;
@@ -208,8 +331,29 @@ function SpotlightCard({
         setAiLoading(false);
         return;
       }
+      if (res.body.status === "pending") {
+        setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+        setPollNonce((n) => n + 1);
+        return;
+      }
+      if (isLlmUnavailableResponse(res.body)) {
+        setAiByLang((prev) => {
+          const next = { ...prev };
+          delete next[targetLang];
+          return next;
+        });
+        setAiUnavailable(res.body.llm_enabled === false ? "disabled" : "temporarily_unavailable");
+        setAiLoading(false);
+        return;
+      }
+      if (!hasDisplayableReview(res.body)) {
+        setAiError(zh ? "AI 复盘获取失败，请稍后重试。" : "Failed to load AI review — please retry.");
+        setAiLoading(false);
+        return;
+      }
       setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
-      if (res.body.status !== "pending") setAiLoading(false);
+      setReviewView("ai");
+      setAiLoading(false);
     } catch {
       if (reqGenRef.current === gen) {
         setAiError(zh ? "网络异常，无法获取 AI 复盘。" : "Network error while loading AI review.");
@@ -218,9 +362,7 @@ function SpotlightCard({
     }
   };
 
-  const accent =
-    effectiveTone === "positive" ? "var(--success)" : effectiveTone === "negative" ? "var(--danger)" : "var(--accent)";
-  const ratingColor = p.actual_color || "var(--accent)";
+  const ratingColor = p.actual_color || "var(--text-primary)";
   const delta = exact ? p.rating_delta : null;
   const replay = exact && isReplaySourced(p);
   const segments = replay ? damageSegments(p) : [];
@@ -229,223 +371,158 @@ function SpotlightCard({
 
   const signalTier = resolvePlayerSignalTier(p);
   const fallback = isExpectedFallback(p);
-  const expectedSrc =
-    p.expected_source ??
-    (p.actual_breakdown?.expected_source as string | undefined) ??
-    (p.predicted_breakdown?.expected_source as string | undefined);
-
   const { impactPr, classicPr, hasFlashDivergence } = resolveRowPrPair(p);
   const baseXp = resolveBaseXp(p);
   const effectiveTeamRank = p.actual_breakdown?.base_xp_team_rank ?? bxpRank;
 
-  const topDrivers = exact
-    ? [...normalizeBreakdownFactors(p)]
-        .filter((f) => f.canonicalKey !== "win_adj" && f.ratio !== null && f.ratio >= 0.85)
-        .sort((a, b) => b.contribution - a.contribution)
-        .slice(0, 3)
-    : [];
+  // Only show a per-card warning chip when this player's data is degraded relative to the match.
+  const showDilutedWarn = signalTier === "api_diluted";
+  const showFallbackWarn = fallback;
+  const showFooter = Boolean(comment.text) || canAiReview || showAiView;
 
   return (
     <div
       className="@container card overflow-hidden flex flex-col animate-in min-w-0"
-      style={p.is_self ? { borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border-color))" } : undefined}
+      style={p.is_self ? { boxShadow: "inset 2px 0 0 var(--accent)" } : undefined}
     >
-      <div className="h-[3px]" style={{ background: `linear-gradient(90deg, ${accent}, transparent)` }} />
-      <div className="p-3.5 flex-1 flex flex-col gap-2.5 min-w-0">
-        {/* Identity + Dual Score Block (0-10 Rating AND PR simultaneously) */}
-        <div className="flex items-start gap-2.5 min-w-0">
+      {/* Top clickable stats area (sibling to review footer so nested buttons never collide with card click/keydown) */}
+      <div
+        role={resolved ? "button" : undefined}
+        tabIndex={resolved ? 0 : undefined}
+        aria-label={resolved ? (zh ? `查看 ${p.nickname} 评分明细` : `Open ${p.nickname} breakdown`) : undefined}
+        onClick={resolved ? () => onOpenBreakdown(p) : undefined}
+        onKeyDown={
+          resolved
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onOpenBreakdown(p);
+                }
+              }
+            : undefined
+        }
+        data-testid={`spotlight-why-${p.nickname}`}
+        className={`p-3.5 flex-1 flex flex-col gap-2.5 min-w-0 transition-colors ${
+          resolved ? "cursor-pointer hover:bg-[color-mix(in_srgb,var(--bg-subtle)_45%,transparent)]" : ""
+        }`}
+      >
+        {/* Identity + Right Hero Rating & PR */}
+        <div className="flex items-start justify-between gap-3 min-w-0">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
               <span
-                className="text-[14px] font-extrabold min-w-0 break-words [overflow-wrap:anywhere]"
+                className="text-[14px] font-semibold text-[var(--text-primary)] min-w-0 break-words [overflow-wrap:anywhere]"
                 title={`${p.clan_tag ? `[${p.clan_tag}] ` : ""}${p.nickname}`}
               >
-                {p.clan_tag && <span className="text-[var(--accent-text)]">[{p.clan_tag}] </span>}
+                {p.clan_tag && <span className="text-[var(--text-muted)] font-normal">[{p.clan_tag}] </span>}
                 {p.nickname}
               </span>
-              {p.is_self && (
-                <span className="chip shrink-0" style={{ background: "var(--accent)", color: "var(--accent-fg)" }}>
-                  YOU
+              {showDilutedWarn && (
+                <span className="chip chip-warn">
+                  {p.actual_battles_delta > 1
+                    ? zh
+                      ? `${p.actual_battles_delta}局均值`
+                      : `${p.actual_battles_delta}g avg`
+                    : zh
+                      ? "多局稀释"
+                      : "Diluted"}
                 </span>
               )}
-            </div>
-            <div className="text-[12px] text-[var(--text-secondary)] truncate mt-0.5">
-              <span className="font-bold tnum" style={{ color: "var(--warning)" }}>
-                {formatTier(p.ship_tier)}
-              </span>{" "}
-              {shipDisplayName(p, lang)}
-            </div>
-            <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
-              <SignalQualityBadge
-                signalTier={signalTier}
-                battlesDelta={p.actual_battles_delta}
-                expectedSource={expectedSrc}
-                expectedFallback={fallback}
-                showFallbackPill
-                lang={lang}
-                compact
-              />
-              {resolved && (
-                <button
-                  type="button"
-                  onClick={() => onOpenBreakdown(p)}
-                  data-testid={`spotlight-why-${p.nickname}`}
-                  className="inline-flex items-center gap-0.5 h-[17px] px-1.5 rounded-md text-[10px] font-bold leading-none border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent-text)] hover:border-[var(--accent)] cursor-pointer transition-colors whitespace-nowrap"
-                  title={zh ? "查看本局评分与 PR 因子拆解" : "Inspect score & PR factor breakdown"}
-                >
-                  <BarChart2 className="w-2.5 h-2.5 shrink-0" />
-                  {zh ? "明细" : "Why?"}
-                </button>
+              {showFallbackWarn && (
+                <span className="chip chip-warn">{zh ? "基准估算" : "Est."}</span>
               )}
+            </div>
+            <div className="meta mt-0.5 truncate">
+              <span className="font-semibold num">{formatTier(p.ship_tier)}</span>{" "}
+              <span className="text-[var(--text-secondary)]">{shipDisplayName(p, lang)}</span>
             </div>
           </div>
 
-          {/* Right Score & Dual PR Hero */}
-          <div className="shrink-0 text-right flex flex-col items-end">
-            {resolved ? (
-              <div className="flex items-stretch gap-1.5">
-                {/* PR Pill(s) shown simultaneously next to 0-10 Rating */}
-                {(impactPr !== null || classicPr !== null) && (
-                  <div
-                    onClick={() => onOpenBreakdown(p)}
-                    className="px-2 py-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-color)] flex flex-col justify-center items-end tnum cursor-pointer hover:border-[var(--accent)] transition-colors"
-                    title={
-                      zh
-                        ? "同时展示贡献 PR 与经典 PR (WN)，点击查看拆解"
-                        : "Impact PR & Classic PR (WN) shown together; click for breakdown"
-                    }
-                  >
-                    {(() => {
-                      const primaryIsImpact = prFocus === "impact" ? impactPr !== null : classicPr === null;
-                      const pVal = primaryIsImpact ? impactPr : classicPr;
-                      const pLbl = primaryIsImpact ? (zh ? "贡献PR" : "Impact PR") : zh ? "经典PR" : "Classic PR";
-                      const sVal = primaryIsImpact ? classicPr : impactPr;
-                      const sLbl = primaryIsImpact ? "WN" : zh ? "贡献" : "IPR";
-                      return (
-                        <>
-                          <div className="flex items-baseline gap-1 leading-none">
-                            <span className="text-[9px] font-semibold text-[var(--text-muted)]">{pLbl}</span>
-                            <span className="text-[13px] font-black" style={{ color: prColor(pVal) }}>
-                              {pVal !== null ? pVal.toLocaleString() : "—"}
-                            </span>
-                            {hasFlashDivergence && (
-                              <Zap className="w-2.5 h-2.5 text-[var(--warning)] shrink-0" aria-hidden="true" />
-                            )}
-                          </div>
-                          {sVal !== null && (
-                            <div className="text-[9.5px] text-[var(--text-muted)] leading-none mt-1">
-                              {sLbl} <b style={{ color: prColor(sVal) }}>{sVal.toLocaleString()}</b>
-                            </div>
-                          )}
-                        </>
-                      );
-                    })()}
-                  </div>
-                )}
-
-                {/* 0-10 Impact Rating Badge */}
-                <div
-                  onClick={() => onOpenBreakdown(p)}
-                  className="px-2.5 py-1 rounded-xl text-[22px] leading-none font-black tnum text-white flex items-center justify-center cursor-pointer"
-                  style={{ background: ratingColor, textShadow: "0 1px 1px rgba(0,0,0,0.25)" }}
-                  title={zh ? "0–10 实战影响力评分" : "0–10 Impact Rating"}
-                >
-                  {p.actual_rating!.toFixed(1)}
-                </div>
-              </div>
-            ) : p.hidden_profile || p.post_status === "hidden" ? (
-              <div className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--text-muted)]">
-                <Ban className="w-3.5 h-3.5" /> {zh ? "隐藏" : "Hidden"}
-              </div>
-            ) : p.post_status === "diluted" ? (
-              <div
-                className="inline-flex items-center gap-1 text-[12px] font-semibold"
-                style={{ color: "var(--warning)" }}
-              >
-                {zh ? "多局稀释" : "Diluted"}
-              </div>
-            ) : p.post_status === "unresolved" || p.post_status === "unsupported_mode" ? (
-              <div className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--text-muted)]">
-                {zh ? "需回放补全" : "Needs Replay"}
-              </div>
-            ) : (
-              <div className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--accent-text)]">
-                <Clock className="w-3.5 h-3.5 animate-pulse" /> {zh ? "结算中" : "Syncing"}
+          {/* Right: PR pair + colored 0-10 numeral (no filled tile) */}
+          <div className="shrink-0 text-right flex items-start gap-3">
+            {resolved && (impactPr !== null || classicPr !== null) && (
+              <div className="flex flex-col items-end justify-center pt-0.5 num">
+                {(() => {
+                  const primaryIsImpact = prFocus === "impact" ? impactPr !== null : classicPr === null;
+                  const pVal = primaryIsImpact ? impactPr : classicPr;
+                  const pLbl = primaryIsImpact ? (zh ? "贡献PR" : "IPR") : "WN";
+                  const sVal = primaryIsImpact ? classicPr : impactPr;
+                  const sLbl = primaryIsImpact ? "WN" : zh ? "贡献" : "IPR";
+                  return (
+                    <>
+                      <div className="flex items-baseline gap-1 leading-none">
+                        <span className="text-[11px] text-[var(--text-muted)]">{pLbl}</span>
+                        <span className="text-[13px] font-semibold" style={{ color: prColor(pVal) }}>
+                          {pVal !== null ? pVal.toLocaleString() : "—"}
+                        </span>
+                        {hasFlashDivergence && (
+                          <Zap className="w-3 h-3 text-[var(--warning)] shrink-0" aria-hidden="true" />
+                        )}
+                      </div>
+                      {sVal !== null && (
+                        <div className="text-[11px] text-[var(--text-muted)] leading-none mt-1">
+                          {sLbl} <span style={{ color: prColor(sVal) }}>{sVal.toLocaleString()}</span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             )}
 
-            <div className="mt-1 text-[10.5px] tnum text-[var(--text-muted)] whitespace-nowrap">
-              {zh ? "预测" : "pred"} {showsPrediction(p) ? (p.predicted_rating?.toFixed(1) ?? "—") : "—"}
-              {delta !== null && delta !== undefined && (
-                <span
-                  className="ml-1 inline-flex items-center gap-0.5 font-bold"
-                  style={{ color: delta >= 0 ? "var(--success)" : "var(--danger)" }}
+            <div className="flex flex-col items-end">
+              {resolved ? (
+                <div
+                  className="text-[26px] font-bold leading-none num"
+                  style={{ color: ratingColor }}
+                  title={zh ? "0–10 实战评分" : "0–10 Impact Rating"}
                 >
-                  {delta >= 0 ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
-                  {delta >= 0 ? "+" : ""}
-                  {delta.toFixed(1)}
-                </span>
+                  {p.actual_rating!.toFixed(1)}
+                </div>
+              ) : p.hidden_profile || p.post_status === "hidden" ? (
+                <div className="inline-flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
+                  <Ban className="w-3.5 h-3.5" /> {zh ? "隐藏" : "Hidden"}
+                </div>
+              ) : p.post_status === "unresolved" || p.post_status === "unsupported_mode" ? (
+                <div className="text-[12px] text-[var(--text-muted)]">{zh ? "无数据" : "N/A"}</div>
+              ) : (
+                <div className="inline-flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
+                  <Clock className="w-3.5 h-3.5" /> {zh ? "等待" : "Pending"}
+                </div>
               )}
+
+              <div className="mt-1 text-[11px] num text-[var(--text-muted)] whitespace-nowrap">
+                {zh ? "预测" : "pred"} {showsPrediction(p) ? (p.predicted_rating?.toFixed(1) ?? "—") : "—"}
+                {delta !== null && delta !== undefined && (
+                  <span
+                    className="ml-1 font-medium"
+                    style={{ color: delta >= 0 ? "var(--success)" : "var(--danger)" }}
+                  >
+                    {delta >= 0 ? "+" : ""}
+                    {delta.toFixed(1)}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Badges */}
-        <div className="flex flex-wrap gap-1.5 min-h-[22px]">
-          {tags.length > 0 ? (
-            tags.slice(0, 5).map((t) => <TagPill key={t.id} tag={t} zh={zh} />)
-          ) : (
-            <span className="text-[11px] text-[var(--text-muted)]">
-              {exact
-                ? zh
-                  ? "本局中规中矩，暂无称号"
-                  : "A steady game — no badges this time"
-                : zh
-                  ? "等待战后数据生成称号"
-                  : "Badges appear once results sync"}
-            </span>
-          )}
-        </div>
-
-        {/* Top Drivers Strip (up to 3 v2 factor pills) */}
-        {topDrivers.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] tnum" data-testid="spotlight-drivers">
-            <span className="text-[9.5px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              {zh ? "核心驱动" : "Top Drivers"}
-            </span>
-            {topDrivers.map((d) => {
-              const lbl = DRIVER_SHORT_LABELS[d.canonicalKey] ?? { zh: d.labelZh, en: d.labelEn };
-              const isBxp = d.canonicalKey === "base_xp" && effectiveTeamRank && effectiveTeamRank <= 3;
-              return (
-                <span
-                  key={d.canonicalKey}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-color)] font-semibold text-[var(--text-secondary)] whitespace-nowrap"
-                >
-                  <span>{zh ? lbl.zh : lbl.en}</span>
-                  {isBxp && (
-                    <span className="font-black" style={{ color: "var(--warning)" }}>
-                      #{effectiveTeamRank}
-                    </span>
-                  )}
-                  <span
-                    className="font-bold"
-                    style={{ color: (d.ratio ?? 0) >= 1.3 ? "var(--success)" : "var(--accent-text)" }}
-                  >
-                    {d.ratio!.toFixed(2)}×
-                  </span>
-                </span>
-              );
-            })}
+        {/* Tags (render nothing when empty) */}
+        {tags.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {tags.slice(0, 5).map((t) => (
+              <TagPill key={t.id} tag={t} zh={zh} />
+            ))}
           </div>
         )}
 
-        {/* Compact stats (Base XP strictly separated from uploader's Subtotal XP!) */}
+        {/* Compact stats grid (includes uploader XP & credits neutrally when present) */}
         {exact && (
-          <div className="grid grid-cols-2 @[320px]:grid-cols-4 gap-x-2 gap-y-1.5 px-2.5 py-2 rounded-lg bg-[var(--bg-subtle)] min-w-0">
+          <div className="grid grid-cols-2 @[320px]:grid-cols-4 gap-x-3 gap-y-1.5 py-2 border-t border-[var(--border-color)] min-w-0">
             <MiniStat label={zh ? "伤害" : "DMG"} value={formatCompactNumber(p.actual_damage)} />
             <MiniStat label={zh ? "击杀" : "Kills"} value={String(p.actual_frags ?? "-")} />
             <MiniStat label={zh ? "点亮" : "Spot"} value={formatCompactNumber(p.actual_spotting)} />
-            <MiniStat label={zh ? "潜在" : "Tank"} value={formatCompactNumber(p.actual_potential)} />
+            <MiniStat label={zh ? "潜在" : "Pot"} value={formatCompactNumber(p.actual_potential)} />
             {replay && (
               <>
                 <MiniStat label={zh ? "承伤" : "Taken"} value={formatCompactNumber(p.actual_damage_received)} />
@@ -453,25 +530,27 @@ function SpotlightCard({
                   label={zh ? "存活" : "Alive"}
                   value={p.actual_survived ? (zh ? "存活" : "Survived") : formatDuration(p.actual_life_time_sec)}
                 />
-                <MiniStat label={zh ? "命中率" : "Accuracy"} value={accuracy !== null ? `${accuracy}%` : "-"} />
+                <MiniStat label={zh ? "命中率" : "Acc"} value={accuracy !== null ? `${accuracy}%` : "-"} />
                 <MiniStat
                   label={zh ? "裸经验" : "Base XP"}
                   value={baseXp !== null ? baseXp.toLocaleString() : formatCompactNumber(p.actual_xp)}
-                  sub={
-                    effectiveTeamRank && effectiveTeamRank <= 3 ? (
-                      <span style={{ color: "var(--warning)" }}>#{effectiveTeamRank}</span>
-                    ) : undefined
-                  }
+                  sub={effectiveTeamRank === 1 ? "#1" : undefined}
                 />
+                {p.earned_xp != null && (
+                  <MiniStat label={zh ? "结算经验" : "Subtotal XP"} value={formatCompactNumber(p.earned_xp)} />
+                )}
+                {p.earned_credits != null && (
+                  <MiniStat label={zh ? "银币" : "Credits"} value={formatCompactNumber(p.earned_credits)} />
+                )}
               </>
             )}
           </div>
         )}
 
-        {/* Damage by type (replay only) */}
+        {/* Damage by type (replay only, muted palette) */}
         {replay && segments.length > 0 && (
           <div className={`space-y-1.5 ${justUpgraded ? "replay-unlock" : ""}`}>
-            <div className="flex h-2 rounded-full overflow-hidden bg-[var(--bg-subtle)]">
+            <div className="flex h-1.5 rounded-full overflow-hidden bg-[var(--bg-subtle)]">
               {segments.map((seg) => (
                 <div
                   key={seg.id}
@@ -480,7 +559,7 @@ function SpotlightCard({
                 />
               ))}
             </div>
-            <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10.5px] tnum text-[var(--text-secondary)]">
+            <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] num text-[var(--text-secondary)]">
               {segments.map((seg) => (
                 <span key={seg.id} className="inline-flex items-center gap-1 whitespace-nowrap">
                   <span className="w-1.5 h-1.5 rounded-full" style={{ background: seg.color }} />
@@ -491,98 +570,69 @@ function SpotlightCard({
           </div>
         )}
 
-        {/* Ribbons + uploader earnings (`earned_xp` as Subtotal XP alongside `earned_credits`) */}
-        {replay && (ribbons.length > 0 || p.earned_xp != null || p.earned_credits != null) && (
+        {/* Ribbons */}
+        {replay && ribbons.length > 0 && (
           <div className={`flex flex-wrap gap-1 ${justUpgraded ? "replay-unlock" : ""}`}>
             {ribbons.map((r) => (
-              <span
-                key={r.id}
-                className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-md text-[10.5px] font-semibold bg-[var(--bg-subtle)] text-[var(--text-secondary)] whitespace-nowrap"
-              >
+              <span key={r.id} className="chip chip-neutral num">
                 {zh ? r.zh : r.en}
-                <span className="tnum font-bold text-[var(--text-primary)]">×{r.count}</span>
+                <span className="font-semibold text-[var(--text-primary)]">×{r.count}</span>
               </span>
             ))}
-            {p.earned_xp != null && (
-              <span
-                className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-md text-[10.5px] font-semibold whitespace-nowrap"
-                style={{ color: "var(--accent-text)", background: "var(--accent-soft)" }}
-                title={zh ? "录像上传者含加成结算经验（不参与评分计算）" : "Uploader subtotal XP incl. modifiers (not used in rating)"}
-              >
-                {zh ? "结算经验" : "Subtotal XP"} <span className="tnum font-bold">{formatCompactNumber(p.earned_xp)}</span>
-              </span>
-            )}
-            {p.earned_credits != null && (
-              <span
-                className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-md text-[10.5px] font-semibold whitespace-nowrap"
-                style={{ color: "var(--warning)", background: "color-mix(in srgb, var(--warning) 12%, transparent)" }}
-                title={zh ? "基础银币收入（未计维护费与加成）" : "Base credits earned (before service costs and boosts)"}
-              >
-                {zh ? "银币" : "Credits"} <span className="tnum font-bold">{formatCompactNumber(p.earned_credits)}</span>
-              </span>
-            )}
           </div>
         )}
       </div>
 
-      {/* Match review strip */}
-      <div className="mt-auto flex items-stretch border-t border-[var(--border-color)] bg-[color-mix(in_srgb,var(--bg-subtle)_70%,transparent)]">
-        <div className="shrink-0 w-[46px] flex flex-col items-center justify-center border-r border-[var(--border-color)] py-2">
-          <span
-            className="text-[12px] font-black leading-[1.15] text-center bg-clip-text text-transparent"
-            style={{ backgroundImage: `linear-gradient(180deg, var(--accent-text), ${accent})` }}
-          >
-            {zh ? (
-              <>
-                对局
-                <br />
-                评价
-              </>
-            ) : (
-              <>
-                MATCH
-                <br />
-                <span className="text-[10px]">REVIEW</span>
-              </>
-            )}
-          </span>
-        </div>
-        <div className="flex-1 min-w-0 px-3 py-2.5 space-y-1.5" aria-live="polite">
-          {aiResp?.summary && aiResp.status !== "pending" ? (
+      {/* Sibling match review footer */}
+      {showFooter && (
+        <div
+          className="mt-auto px-3.5 py-2.5 border-t border-[var(--border-color)] space-y-1.5"
+          aria-live="polite"
+        >
+          {showAiView && aiResp?.summary ? (
             <>
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-[12.5px] font-bold text-[var(--text-primary)] leading-snug break-words">
+              <div className="flex items-start justify-between gap-2 flex-wrap">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)] leading-snug break-words min-w-0 flex-1">
                   {aiResp.summary.headline}
                 </span>
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-semibold bg-[var(--bg-subtle)] border border-[var(--border-color)] text-[var(--text-muted)]">
-                  <Sparkles className="w-2.5 h-2.5" />
-                  {aiResp.status === "failed_cooldown" || aiResp.status === "unavailable"
-                    ? zh
-                      ? "本地回退"
-                      : "Fallback"
-                    : aiResp.generator_kind === "llm"
-                      ? formatModelLabel(aiResp.model_id)
-                      : zh
-                        ? "舰船感知引擎"
-                        : "Ship-Aware"}
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {aiResp.status === "failed_cooldown" ? (
+                    <span className="chip chip-warn">{zh ? "接口失败 · 本地回退" : "Fallback"}</span>
+                  ) : (
+                    <span className="chip chip-neutral">{formatModelLabel(aiResp.model_id)}</span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchView("short")}
+                    data-testid={`spotlight-ai-back-${p.nickname}`}
+                    className="inline-flex items-center h-[20px] px-1.5 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    {zh ? "返回" : "Short"}
+                  </button>
+                </div>
               </div>
               <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
                 {aiResp.summary.summary}
               </p>
               {aiResp.summary.claims && aiResp.summary.claims.length > 0 && (
                 <ul className="space-y-0.5 text-[11px] text-[var(--text-secondary)] list-disc pl-4">
-                  {aiResp.summary.claims.slice(0, 3).map((c, idx) => (
-                    <li key={idx} className="break-words">{c.text}</li>
+                  {aiResp.summary.claims.slice(0, 2).map((c, idx) => (
+                    <li key={idx} className="break-words">
+                      {c.text}
+                    </li>
                   ))}
                 </ul>
               )}
-              {aiResp.summary.role_fit?.note && (
-                <p className="text-[11px] text-[var(--text-muted)] break-words">
-                  <span className="font-semibold text-[var(--text-secondary)]">{zh ? "定位契合：" : "Role fit: "}</span>
-                  {aiResp.summary.role_fit.note}
-                </p>
-              )}
+              {aiResp.summary.role_fit?.note &&
+                (aiResp.summary.role_fit.verdict === "off_role" ||
+                  aiResp.summary.role_fit.verdict === "exemplary") && (
+                  <p className="text-[11px] text-[var(--text-muted)] break-words">
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {zh ? "定位契合：" : "Role fit: "}
+                    </span>
+                    {aiResp.summary.role_fit.note}
+                  </p>
+                )}
               {aiResp.summary.coaching_tip && (
                 <div className="pt-0.5">
                   <button
@@ -590,14 +640,20 @@ function SpotlightCard({
                     aria-expanded={showTip}
                     aria-controls={tipPanelId}
                     onClick={() => setShowTip((v) => !v)}
-                    className="text-[10.5px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer"
+                    className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
                   >
-                    {showTip ? (zh ? "收起战术建议" : "Hide coaching tip") : zh ? "查看战术建议" : "Coaching tip"}
+                    {showTip
+                      ? zh
+                        ? "收起战术建议"
+                        : "Hide coaching tip"
+                      : zh
+                        ? "查看战术建议"
+                        : "Coaching tip"}
                   </button>
                   {showTip && (
                     <p
                       id={tipPanelId}
-                      className="mt-1 text-[11px] text-[var(--text-secondary)] bg-[var(--bg-subtle)] px-2 py-1 rounded border border-[var(--border-color)] break-words"
+                      className="mt-1 text-[11px] text-[var(--text-secondary)] bg-[var(--bg-subtle)] px-2 py-1.5 rounded-[4px] border border-[var(--border-color)] break-words"
                     >
                       {aiResp.summary.coaching_tip}
                     </p>
@@ -607,49 +663,73 @@ function SpotlightCard({
             </>
           ) : (
             <div className="space-y-1">
-              <div className="flex items-start justify-between gap-2">
-                <p className="flex-1 min-w-0 text-[12.5px] leading-relaxed text-[var(--text-primary)] break-words">
-                  {comment.text}
-                </p>
+              <div className="flex items-start justify-between gap-2.5">
+                {comment.text ? (
+                  <p className="flex-1 min-w-0 text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
+                    {comment.text}
+                  </p>
+                ) : (
+                  <span className="flex-1" />
+                )}
                 {canAiReview && (
-                  <button
-                    type="button"
-                    onClick={() => handleRequestAiReview(aiTimedOut)}
-                    disabled={aiLoading}
-                    data-testid={`spotlight-ai-review-${p.nickname}`}
-                    className="shrink-0 inline-flex items-center gap-1 h-[22px] px-2 rounded-md text-[10.5px] font-bold border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent-text)] hover:border-[var(--accent)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
-                    title={zh ? "使用战局深度数据与本地模型生成复盘" : "Generate deep ship-aware AI post-game review"}
-                  >
-                    <Sparkles className="w-3 h-3 shrink-0" />
-                    {aiLoading
-                      ? zh
-                        ? "生成中…"
-                        : "Generating…"
-                      : aiTimedOut
+                  reviewReady ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchView("ai")}
+                      data-testid={`spotlight-ai-view-${p.nickname}`}
+                      className="shrink-0 inline-flex items-center h-[22px] px-2 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--accent-text)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap"
+                    >
+                      {zh ? "查看复盘" : "View review"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleRequestAiReview(aiTimedOut)}
+                      disabled={aiLoading}
+                      data-testid={`spotlight-ai-review-${p.nickname}`}
+                      className="shrink-0 inline-flex items-center h-[22px] px-2 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
+                      title={zh ? "使用战局深度数据生成 AI 复盘" : "Generate AI post-game review"}
+                    >
+                      {aiLoading
                         ? zh
-                          ? "刷新结果"
-                          : "Refresh"
-                        : zh
-                          ? "AI 复盘"
-                          : "AI Review"}
-                  </button>
+                          ? "生成中…"
+                          : "Generating…"
+                        : aiTimedOut
+                          ? zh
+                            ? "刷新结果"
+                            : "Refresh"
+                          : zh
+                            ? "AI 复盘"
+                            : "AI Review"}
+                    </button>
+                  )
                 )}
               </div>
+              {aiUnavailable === "disabled" && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "AI 复盘未启用" : "AI review not enabled"}
+                </p>
+              )}
+              {aiUnavailable === "temporarily_unavailable" && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "AI 复盘暂不可用，请稍后重试。" : "AI review temporarily unavailable — please retry later."}
+                </p>
+              )}
               {aiTimedOut && (
-                <p className="text-[10.5px] text-[var(--warning)]">
+                <p className="text-[11px] text-[var(--text-muted)]">
                   {zh ? "仍在后台生成中，请点击刷新获取结果。" : "Still generating in background — click Refresh to check."}
                 </p>
               )}
-              {aiError && <p className="text-[10.5px] text-[var(--danger)]">{aiError}</p>}
+              {aiError && <p className="text-[11px] text-[var(--danger)]">{aiError}</p>}
             </div>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 }
 
-/** Creative squad spotlight: badges + generated match review for you and up to two squadmates. */
+/** Squad spotlight: badges + match review for you and up to two squadmates. */
 export function SquadSpotlight({
   players,
   tagMap,
@@ -658,9 +738,7 @@ export function SquadSpotlight({
   lang,
   title,
   onOpenBreakdown,
-  hasReplay,
   justUpgraded,
-  suppressReplayHint,
 }: {
   players: RadarPlayer[];
   tagMap: Map<string, PlayerTag[]>;
@@ -677,7 +755,6 @@ export function SquadSpotlight({
   const [fallbackDrawerPlayer, setFallbackDrawerPlayer] = useState<RadarPlayer | null>(null);
 
   if (players.length === 0) return null;
-  const zh = lang === "zh";
   const bxpRanks = computeTeamBaseXpRanks(players);
   const handleBreakdown = (p: RadarPlayer) => {
     if (onOpenBreakdown) onOpenBreakdown(p);
@@ -691,17 +768,7 @@ export function SquadSpotlight({
         : "";
   return (
     <section className="@container space-y-2 min-w-0">
-      <div className="flex items-center justify-between gap-2 px-0.5 min-w-0">
-        <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-[var(--accent-text)] min-w-0">
-          <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">{title}</span>
-        </div>
-        {hasReplay === false && !suppressReplayHint && (
-          <span className="text-[10.5px] text-[var(--text-muted)] truncate hidden @[480px]:inline">
-            {zh ? "补全回放可解锁承伤、命中率、伤害构成与勋章" : "Attach replay to unlock taken DMG, accuracy, DMG split & ribbons"}
-          </span>
-        )}
-      </div>
+      <div className="section-label px-0.5 truncate">{title}</div>
       <div className={`grid grid-cols-1 ${cols} gap-3 items-stretch min-w-0`}>
         {players.map((p) => (
           <SpotlightCard

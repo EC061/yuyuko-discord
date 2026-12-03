@@ -15,6 +15,41 @@ OVERRIDES_PATH = Path(__file__).resolve().parents[1] / "resources" / "ship_arche
 _PREFIX_STRIP_RE = re.compile(r"^\[[^\]]+\]\s*")
 _ROMAN_SUFFIX_RE = re.compile(r"\s+(b|black|clr|arp|al|azur lane)$", re.IGNORECASE)
 
+ROLE_LABELS: dict[str, tuple[str, str]] = {
+    "ap_specialist_cl": ("纯AP轻巡", "AP-Specialist CL"),
+    "radar_cl": ("雷达轻巡", "Radar CL"),
+    "radar_heavy_ca": ("雷达重巡", "Radar Heavy Cruiser"),
+    "heavy_tank_ca": ("重甲突击重巡", "Heavy Tank Cruiser"),
+    "sap_kiter_ca": ("SAP拖刀重巡", "SAP Kiting Cruiser"),
+    "airstrike_heavy_ca": ("空袭重巡", "Airstrike Heavy Cruiser"),
+    "large_cruiser": ("大型巡洋舰", "Large Cruiser"),
+    "smoke_cl": ("拉烟轻巡", "Smoke CL"),
+    "open_water_kiter_cl": ("公海拖刀轻巡", "Open-Water Kiting CL"),
+    "torpboat_aa_dd": ("雷击防空驱逐", "AA Torpedo DD"),
+    "gunboat_dd": ("炮击驱逐舰", "Gunboat DD"),
+    "torpboat_dd": ("雷击驱逐舰", "Torpedo DD"),
+    "ap_gunboat_dd": ("AP炮驱", "AP Gunboat DD"),
+    "hybrid_dd": ("全能驱逐舰", "Hybrid DD"),
+    "sniper_bb": ("狙击战列舰", "Sniper BB"),
+    "secondary_brawler_bb": ("副炮突击战列", "Secondary Brawler BB"),
+    "he_kiter_bb": ("HE拉扯战列", "HE Kiting BB"),
+    "battlecruiser_bb": ("战列巡洋舰", "Battlecruiser"),
+    "brawler_hybrid_bb": ("全能突击战列", "Brawler Hybrid BB"),
+    "all_rounder_bb": ("全能战列舰", "All-Rounder BB"),
+    "support_cruiser": ("支援巡洋舰", "Support Cruiser"),
+    "mainline_bb": ("主力战列舰", "Mainline BB"),
+    "strike_cv": ("打击航母", "Strike CV"),
+    "submarine": ("潜艇", "Submarine"),
+}
+
+CLASS_LABELS: dict[str, tuple[str, str]] = {
+    "Destroyer": ("驱逐舰", "Destroyer"),
+    "Cruiser": ("巡洋舰", "Cruiser"),
+    "Battleship": ("战列舰", "Battleship"),
+    "AirCarrier": ("航空母舰", "Aircraft Carrier"),
+    "Submarine": ("潜艇", "Submarine"),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class ResolvedShipProfile:
@@ -36,6 +71,13 @@ class ResolvedShipProfile:
 
     def playstyle(self, lang: str) -> str:
         return self.playstyle_zh if lang == "zh" and self.playstyle_zh else self.playstyle_en
+
+    def role_label(self, lang: str) -> str:
+        """Localized human-readable role label (never exposes raw snake_case slugs)."""
+        pair = ROLE_LABELS.get(self.primary_role) or CLASS_LABELS.get(self.ship_type)
+        if pair is not None:
+            return pair[0] if lang == "zh" else pair[1]
+        return "战舰" if lang == "zh" else "Warship"
 
     def to_fact_dict(self, lang: str) -> dict[str, Any]:
         return {

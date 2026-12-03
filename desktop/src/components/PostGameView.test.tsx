@@ -391,8 +391,72 @@ describe("PostGameView responsive boards", () => {
 });
 
 
-describe("PostGameView replay enrichment bar and history indicators", () => {
-  it("shows missing-replay badge and manual scan / pick buttons when replay data is absent", () => {
+describe("PostGameView replay action bar, single source header, and history indicators", () => {
+  it("renders a single source token and zero-free header for a 24/24 replay match", () => {
+    const match = makeMatch(true);
+    match.coverage = {
+      ...match.coverage,
+      total_humans: 24,
+      exact_count: 24,
+      diluted_count: 0,
+      hidden_count: 0,
+      pending_count: 0,
+      unresolved_count: 0,
+      coverage_pct: 100,
+    };
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const header = screen.getByTestId("postgame-match-header");
+    const text = header.textContent ?? "";
+    expect((text.match(/录像/g) || []).length).toBe(1);
+    expect(text).not.toContain("隐藏 0");
+    expect(text).not.toContain("等待 0");
+    expect(text).not.toContain("多局稀释");
+    expect(text).not.toContain("点击任意行");
+    expect(text).not.toContain("已补全回放数据");
+    expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
+  });
+
+  it("shows only non-zero coverage exceptions on API matches", () => {
+    const match = makeMatch(false);
+    match.coverage = {
+      ...match.coverage,
+      total_humans: 24,
+      exact_count: 22,
+      diluted_count: 0,
+      hidden_count: 2,
+      pending_count: 0,
+      unresolved_count: 0,
+      coverage_pct: 92,
+    };
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const header = screen.getByTestId("postgame-match-header");
+    const text = header.textContent ?? "";
+    expect(text).toContain("2 隐藏");
+    expect(text).not.toContain("等待 0");
+    expect(text).not.toContain("多局稀释 0");
+  });
+
+  it("shows missing-replay action bar and manual scan / pick buttons when replay data is absent", () => {
     const match = makeMatch(false);
     const onScan = vi.fn();
     const onPick = vi.fn();
@@ -411,16 +475,15 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
     );
 
     const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("缺少本地回放数据");
-    fireEvent.click(within(bar).getByText("扫描本地回放"));
+    expect(bar.textContent).toContain("无本局回放");
+    fireEvent.click(within(bar).getByText("扫描回放"));
     expect(onScan).toHaveBeenCalledWith(match);
-    fireEvent.click(within(bar).getByText("选择回放文件…"));
+    fireEvent.click(within(bar).getByText("选择文件…"));
     expect(onPick).toHaveBeenCalledWith(match);
   });
 
-  it("shows upgraded diff banner when replay attaches and allows dismissal", () => {
+  it("renders no duplicate upgraded banner once replay data is attached", () => {
     const match = makeMatch(true);
-    const onDismiss = vi.fn();
     render(
       <PostGameView
         lang="zh"
@@ -445,16 +508,11 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
             },
           },
         }}
-        onDismissUpgrade={onDismiss}
       />
     );
 
-    const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("已补全回放数据");
-    expect(bar.textContent).toContain("+隐藏破译 2");
-    expect(bar.textContent).toContain("+多局还原 3");
-    fireEvent.click(within(bar).getByLabelText("关闭提示"));
-    expect(onDismiss).toHaveBeenCalledWith(match.id);
+    expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
+    expect(screen.queryByText(/已补全回放数据/)).toBeNull();
   });
 
   it("shows sanitized validation code for validation_rejected and hides raw detail for corrupt_replay", () => {
@@ -592,12 +650,12 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
       />
     );
 
-    expect(screen.queryByText("缺回放")).toBeNull();
-    expect(screen.getAllByText("等队友回放").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("history-missing-dot-match-1")).toBeNull();
+    expect(screen.getAllByTestId("history-waiting-dot-match-1").length).toBeGreaterThan(0);
     const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("本机回放扫描已结束");
+    expect(bar.textContent).toContain("等待队友回放");
     expect(bar.textContent).toContain("kent5g");
-    expect(within(bar).queryByText("重新检查回放")).toBeNull();
+    expect(within(bar).queryByText("重新检查")).toBeNull();
     expect(screen.queryByText(/补全回放可解锁/)).toBeNull();
   });
 
@@ -629,11 +687,10 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
       />
     );
 
-    expect(screen.queryByText("No Replay")).toBeNull();
-    expect(screen.getAllByText("Ally replay…").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("history-missing-dot-match-1")).toBeNull();
+    expect(screen.getAllByTestId("history-waiting-dot-match-1").length).toBeGreaterThan(0);
     const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("Local replay scan concluded");
-    expect(bar.textContent).toContain("1 ally replay");
+    expect(bar.textContent).toContain("Waiting for 1 ally replay");
     expect(bar.textContent).not.toContain("()");
   });
 
@@ -661,8 +718,8 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
       />
     );
     expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
-    expect(screen.queryByText("等队友回放")).toBeNull();
-    expect(screen.queryByText("缺回放")).toBeNull();
+    expect(screen.queryByTestId("history-waiting-dot-match-1")).toBeNull();
+    expect(screen.queryByTestId("history-missing-dot-match-1")).toBeNull();
 
     // v0.0.7 local-only concluded fallback without server coverage flags
     const v7Match = makeMatch(false);

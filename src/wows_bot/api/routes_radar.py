@@ -497,8 +497,33 @@ async def get_player_postgame_summary(
     )
     battle_key = compute_battle_key(match_doc, replay_row)
     llm_svc = _get_llm_service(container)
-    model_id = llm_svc.model if llm_svc.enabled else "deterministic_v2"
+    now = int(time.time())
 
+    hp_curve = (
+        (timeline_row or {}).get("timeline", {}).get("self_hp_curve", [])
+        if (timeline_row or {}).get("signal_flags", {}).get("hp_curve_valid")
+        else []
+    )
+    if not llm_svc.enabled or fact_sheet["data_tier"] == "wg_api_diluted":
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "unavailable",
+            "generator_kind": "none",
+            "model_id": "",
+            "llm_enabled": llm_svc.enabled,
+            "summary": None,
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+            "hp_curve": hp_curve,
+        }
+
+    model_id = llm_svc.model
     cached = await asyncio.to_thread(
         container.accounts.get_ai_summary,
         deployment_scope=llm_svc.deployment_scope,
@@ -510,15 +535,39 @@ async def get_player_postgame_summary(
         prompt_version=PROMPT_VERSION,
         schema_version=FACT_SHEET_SCHEMA_VERSION,
     )
-    fallback = build_deterministic_summary_v2(fact_sheet, profile)
-    if cached and cached.get("status") == "ready" and cached.get("summary"):
-        summary_out = cached["summary"]
-        gen_kind = cached.get("generator_kind") or "llm"
+    if (
+        cached
+        and cached.get("status") == "ready"
+        and cached.get("generator_kind") == "llm"
+        and cached.get("summary")
+    ):
+        summary_out: dict[str, Any] | None = cached["summary"]
+        gen_kind = "llm"
         cur_status = "ready"
-    else:
-        summary_out = fallback
+        out_model_id = model_id
+    elif (
+        cached
+        and cached.get("status") == "failed_cooldown"
+        and int(cached.get("lease_expires_at") or 0) > now
+    ):
+        summary_out = build_deterministic_summary_v2(fact_sheet, profile)
         gen_kind = "deterministic_v2"
-        cur_status = (cached or {}).get("status") or ("ready" if not llm_svc.enabled else "unavailable")
+        cur_status = "failed_cooldown"
+        out_model_id = "deterministic_v2"
+    elif (
+        cached
+        and cached.get("status") == "pending"
+        and int(cached.get("lease_expires_at") or 0) > now
+    ):
+        summary_out = None
+        gen_kind = "none"
+        cur_status = "pending"
+        out_model_id = model_id
+    else:
+        summary_out = None
+        gen_kind = "none"
+        cur_status = "unavailable"
+        out_model_id = model_id
 
     return {
         "match_id": match_id,
@@ -529,15 +578,13 @@ async def get_player_postgame_summary(
         "input_revision": input_revision,
         "status": cur_status,
         "generator_kind": gen_kind,
-        "model_id": model_id if gen_kind == "llm" else "deterministic_v2",
+        "model_id": out_model_id,
         "llm_enabled": llm_svc.enabled,
         "summary": summary_out,
         "verified_tags": verified_tags,
         "ship_profile": fact_sheet["ship_profile"],
         "evidence": fact_sheet["evidence"],
-        "hp_curve": (timeline_row or {}).get("timeline", {}).get("self_hp_curve", [])
-        if (timeline_row or {}).get("signal_flags", {}).get("hp_curve_valid")
-        else [],
+        "hp_curve": hp_curve,
     }
 
 
@@ -585,9 +632,27 @@ async def trigger_player_postgame_summary(
     )
     battle_key = compute_battle_key(match_doc, replay_row)
     llm_svc = _get_llm_service(container)
-    model_id = llm_svc.model if llm_svc.enabled else "deterministic_v2"
-    fallback = build_deterministic_summary_v2(fact_sheet, profile)
+    now = int(time.time())
 
+    if not llm_svc.enabled or fact_sheet["data_tier"] == "wg_api_diluted":
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "unavailable",
+            "generator_kind": "none",
+            "model_id": "",
+            "llm_enabled": llm_svc.enabled,
+            "summary": None,
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
+
+    model_id = llm_svc.model
     cached = await asyncio.to_thread(
         container.accounts.get_ai_summary,
         deployment_scope=llm_svc.deployment_scope,
@@ -599,7 +664,12 @@ async def trigger_player_postgame_summary(
         prompt_version=PROMPT_VERSION,
         schema_version=FACT_SHEET_SCHEMA_VERSION,
     )
-    if cached and cached.get("status") == "ready" and cached.get("summary"):
+    if (
+        cached
+        and cached.get("status") == "ready"
+        and cached.get("generator_kind") == "llm"
+        and cached.get("summary")
+    ):
         return {
             "match_id": match_id,
             "battle_key": battle_key,
@@ -608,15 +678,20 @@ async def trigger_player_postgame_summary(
             "data_tier": fact_sheet["data_tier"],
             "input_revision": input_revision,
             "status": "ready",
-            "generator_kind": cached.get("generator_kind") or "llm",
+            "generator_kind": "llm",
             "model_id": model_id,
+            "llm_enabled": True,
             "summary": cached["summary"],
             "verified_tags": verified_tags,
             "ship_profile": fact_sheet["ship_profile"],
             "evidence": fact_sheet["evidence"],
         }
 
-    if not llm_svc.enabled or fact_sheet["data_tier"] == "wg_api_diluted":
+    if (
+        cached
+        and cached.get("status") == "failed_cooldown"
+        and int(cached.get("lease_expires_at") or 0) > now
+    ):
         return {
             "match_id": match_id,
             "battle_key": battle_key,
@@ -624,10 +699,29 @@ async def trigger_player_postgame_summary(
             "lang": eff_lang,
             "data_tier": fact_sheet["data_tier"],
             "input_revision": input_revision,
-            "status": "ready",
+            "status": "failed_cooldown",
             "generator_kind": "deterministic_v2",
             "model_id": "deterministic_v2",
-            "summary": fallback,
+            "llm_enabled": True,
+            "summary": build_deterministic_summary_v2(fact_sheet, profile),
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
+
+    if llm_svc.is_circuit_open():
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "unavailable",
+            "generator_kind": "none",
+            "model_id": model_id,
+            "llm_enabled": True,
+            "summary": None,
             "verified_tags": verified_tags,
             "ship_profile": fact_sheet["ship_profile"],
             "evidence": fact_sheet["evidence"],
@@ -655,9 +749,10 @@ async def trigger_player_postgame_summary(
         "data_tier": fact_sheet["data_tier"],
         "input_revision": input_revision,
         "status": "pending",
-        "generator_kind": "deterministic_v2",
+        "generator_kind": "none",
         "model_id": model_id,
-        "summary": fallback,
+        "llm_enabled": True,
+        "summary": None,
         "verified_tags": verified_tags,
         "ship_profile": fact_sheet["ship_profile"],
         "evidence": fact_sheet["evidence"],

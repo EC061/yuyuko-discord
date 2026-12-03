@@ -941,11 +941,12 @@ def build_deterministic_summary_v2(
         hl = f"{ship} 逆风受挫{win_zh}（评分 {rating:.1f}）" if zh else f"{ship} tough {win_en} ({rating:.1f})"
         verdict = "off_role"
 
+    role_txt = profile.role_label(lang)
     summary_txt = (
-        f"驾驶 {ship}（{profile.primary_role}）本场评分 {rating:.1f}，"
+        f"驾驶 {ship}（{role_txt}）本场评分 {rating:.1f}，"
         + ("、".join(c["text"] for c in claims[:2]) + "。")
         if zh
-        else f"In {ship} ({profile.primary_role}), rated {rating:.1f}: " + "; ".join(c["text"] for c in claims[:2]) + "."
+        else f"In {ship} ({role_txt}), rated {rating:.1f}: " + "; ".join(c["text"] for c in claims[:2]) + "."
     )
 
     tip = (

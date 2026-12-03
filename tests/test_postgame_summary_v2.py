@@ -14,8 +14,11 @@ import respx
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import ShipMeta
 from wows_bot.db.schema import DatabaseManager
+from wows_bot.services.llm_prompts import PROMPT_VERSION
 from wows_bot.services.llm_summary import LLMSummaryService, validate_llm_summary
 from wows_bot.services.postgame_analyzer import (
+    FACT_SHEET_SCHEMA_VERSION,
+    build_deterministic_summary_v2,
     build_match_fact_sheet,
     compute_battle_key,
     validate_and_derive_timeline,
@@ -27,7 +30,11 @@ from wows_bot.services.replay_results import (
     merge_results,
     normalize_results,
 )
-from wows_bot.services.ship_profiles import resolve_ship_profile
+from wows_bot.services.ship_profiles import (
+    ROLE_LABELS,
+    load_archetype_overrides,
+    resolve_ship_profile,
+)
 
 
 def _bundled_constants() -> dict[str, Any]:
@@ -392,5 +399,314 @@ async def test_battle_scoped_dedup_one_generation_across_squad(tmp_path: Path) -
         assert r3["generator_kind"] == "llm"
         assert r3["summary"]["headline"] == llm_reply["headline"]
         await svc.aclose()
+    finally:
+        dbm.close()
+
+
+def test_role_labels_cover_all_overrides_and_localize_deterministic_summary() -> None:
+    overrides = load_archetype_overrides()
+    all_roles = {
+        entry["primary_role"]
+        for section in ("ships_by_name", "class_defaults")
+        for entry in (overrides.get(section) or {}).values()
+        if entry.get("primary_role")
+    }
+    assert all_roles <= set(ROLE_LABELS.keys())
+
+    # Unlisted BB uses class default `mainline_bb` in structured data, localized label in prose
+    hannover = ShipMeta(
+        ship_id=99, name_en="Hannover", name_zh="汉诺威", tier=11,
+        ship_type="Battleship", nation="germany", is_premium=False, is_special=True,
+        icon_small="", icon_medium="", icon_large="",
+    )
+    match_doc = {"id": "m2", "realm": "na", "correlation_key": "c2", "match_group": "pvp", "outcome": "win", "map_display_name": "North"}
+    player_view = {"account_id": 1001, "ship_id": 99, "is_self": True, "actual_rating": 9.6, "actual_damage": 248_800, "actual_frags": 4, "post_status": "exact"}
+    fs_zh, prof_zh, _, _ = build_match_fact_sheet(
+        match_doc=match_doc, player_view=player_view, replay_results=None, timeline_row=None, ships_meta={99: hannover}, lang="zh"
+    )
+    assert prof_zh.primary_role == "mainline_bb"
+    assert fs_zh["ship_profile"]["primary_role"] == "mainline_bb"
+    det_zh = build_deterministic_summary_v2(fs_zh, prof_zh)
+    assert "mainline_bb" not in det_zh["summary"]
+    assert "主力战列舰" in det_zh["summary"]
+
+    fs_en, prof_en, _, _ = build_match_fact_sheet(
+        match_doc=match_doc, player_view=player_view, replay_results=None, timeline_row=None, ships_meta={99: hannover}, lang="en"
+    )
+    det_en = build_deterministic_summary_v2(fs_en, prof_en)
+    assert "mainline_bb" not in det_en["summary"]
+    assert "Mainline BB" in det_en["summary"]
+
+    # Unknown custom role slug falls back to localized ship class name
+    custom_prof = resolve_ship_profile(
+        hannover, stored_profile={"primary_role": "custom_unmapped_role"}
+    )
+    assert custom_prof.primary_role == "custom_unmapped_role"
+    assert custom_prof.role_label("zh") == "战列舰"
+    assert custom_prof.role_label("en") == "Battleship"
+
+
+def test_tier_b_rejects_above_cap_hp_curve_while_tier_a_buffed_hp_attaches() -> None:
+    const = _bundled_constants()
+    raw = _make_raw_battle()
+    idx = const["CLIENT_PUBLIC_RESULTS_INDICES"]
+    # Buffed remained_hp above max_health in Tier A succeeds and suppresses healed_hp_min
+    raw["playersPublicInfo"]["101"][idx["remained_hp"]] = 85_000
+    out = normalize_results(raw, const)
+    alpha = next(p for p in out["players"] if p["account_db_id"] == 1001)
+    assert alpha["remained_hp"] == 85_000
+    assert alpha["healed_hp_min"] is None
+
+    # Tier B verifier still strictly rejects HP curves above 1.05 * max_health + 100
+    _, flags = validate_and_derive_timeline(
+        {
+            "self_hp_curve": [{"t_ms": 0, "hp": 70_000}, {"t_ms": 300_000, "hp": 85_000}],
+            "decode_intervals": [{"start_ms": 0, "end_ms": 300_000}],
+        },
+        player_row=alpha,
+        duration_sec=700,
+    )
+    assert flags["hp_curve_valid"] is False
+
+
+@pytest.mark.asyncio
+async def test_llm_disabled_returns_unavailable_and_only_fallback_on_failure(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "test.db").open()
+    try:
+        accounts = AccountsRepository(dbm)
+        ship = ShipMeta(
+            ship_id=1, name_en="Yamato", name_zh="大和", tier=10,
+            ship_type="Battleship", nation="japan", is_premium=False, is_special=False,
+            icon_small="", icon_medium="", icon_large="",
+        )
+        match_doc = {"id": "m1", "realm": "na", "correlation_key": "c1", "match_group": "pvp", "outcome": "win", "map_display_name": "North"}
+        player_view = {"account_id": 1001, "ship_id": 1, "is_self": True, "actual_rating": 7.5, "actual_damage": 120_000, "actual_frags": 2, "post_status": "exact"}
+        fact_sheet, profile, _, rev = build_match_fact_sheet(
+            match_doc=match_doc, player_view=player_view, replay_results=None, timeline_row=None, ships_meta={1: ship}, lang="zh"
+        )
+        bkey = compute_battle_key(match_doc, None)
+
+        # 1. LLM disabled -> unavailable, summary=None, nothing cached
+        disabled_svc = LLMSummaryService(
+            enabled=False, base_url="https://llm.test/v1", api_key="", model="qwen3.8-flash-next", deployment_scope="prod"
+        )
+        res_off = await disabled_svc.generate_and_cache(
+            accounts_repo=accounts, battle_key=bkey, subject_account_db_id=1001,
+            fact_sheet=fact_sheet, profile=profile, input_revision=rev,
+        )
+        assert res_off["status"] == "unavailable"
+        assert res_off["summary"] is None
+        assert accounts.get_ai_summary(
+            deployment_scope="prod", battle_key=bkey, subject_account_db_id=1001,
+            lang="zh", input_revision=rev, model_id="qwen3.8-flash-next",
+            prompt_version=PROMPT_VERSION, schema_version=FACT_SHEET_SCHEMA_VERSION,
+        ) is None
+
+        # 2. Legacy deterministic_v2 cached row is ignored/replaced when LLM is enabled
+        accounts.claim_ai_summary_job(
+            deployment_scope="prod", battle_key=bkey, subject_account_db_id=1001,
+            lang="zh", input_revision=rev, model_id="qwen3.8-flash-next",
+            prompt_version=PROMPT_VERSION, schema_version=FACT_SHEET_SCHEMA_VERSION,
+            lease_token="legacy", lease_ttl_seconds=60,
+        )
+        accounts.publish_ai_summary(
+            deployment_scope="prod", battle_key=bkey, subject_account_db_id=1001,
+            lang="zh", input_revision=rev, model_id="qwen3.8-flash-next",
+            prompt_version=PROMPT_VERSION, schema_version=FACT_SHEET_SCHEMA_VERSION,
+            lease_token="legacy", generator_kind="deterministic_v2",
+            summary=build_deterministic_summary_v2(fact_sheet, profile),
+        )
+
+        # 3. LLM enabled & endpoint fails -> returns failed_cooldown + localized fallback
+        enabled_svc = LLMSummaryService(
+            enabled=True, base_url="https://llm.test/v1", api_key="k", model="qwen3.8-flash-next", deployment_scope="prod"
+        )
+        with respx.mock:
+            respx.post("https://llm.test/v1/chat/completions").mock(return_value=httpx.Response(503))
+            res_fail = await enabled_svc.generate_and_cache(
+                accounts_repo=accounts, battle_key=bkey, subject_account_db_id=1001,
+                fact_sheet=fact_sheet, profile=profile, input_revision=rev,
+            )
+        assert res_fail["status"] == "failed_cooldown"
+        assert res_fail["generator_kind"] == "deterministic_v2"
+        assert res_fail["summary"] is not None
+        assert "sniper_bb" not in res_fail["summary"]["summary"]
+        assert "狙击战列舰" in res_fail["summary"]["summary"]
+
+        # 4. Two more failures trip the circuit breaker (3 total); a 4th battle whose request
+        # never ran must return `unavailable` (summary=None) and NOT persist `failed_cooldown`.
+        call_count = 0
+
+        def _fail_503(_req: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            return httpx.Response(503)
+
+        with respx.mock:
+            respx.post("https://llm.test/v1/chat/completions").mock(side_effect=_fail_503)
+            for idx in (2, 3):
+                r_err = await enabled_svc.generate_and_cache(
+                    accounts_repo=accounts, battle_key=f"battle_{idx}", subject_account_db_id=1001,
+                    fact_sheet=fact_sheet, profile=profile, input_revision=rev,
+                )
+                assert r_err["status"] == "failed_cooldown"
+            assert call_count == 2  # +1 earlier = 3 consecutive failures -> circuit open
+            assert enabled_svc.is_circuit_open()
+
+            r_fourth = await enabled_svc.generate_and_cache(
+                accounts_repo=accounts, battle_key="battle_4", subject_account_db_id=1001,
+                fact_sheet=fact_sheet, profile=profile, input_revision=rev,
+            )
+        assert call_count == 2
+        assert r_fourth["status"] == "unavailable"
+        assert r_fourth["summary"] is None
+        assert accounts.get_ai_summary(
+            deployment_scope="prod", battle_key="battle_4", subject_account_db_id=1001,
+            lang="zh", input_revision=rev, model_id="qwen3.8-flash-next",
+            prompt_version=PROMPT_VERSION, schema_version=FACT_SHEET_SCHEMA_VERSION,
+        ) is None
+        await enabled_svc.aclose()
+    finally:
+        dbm.close()
+
+
+def test_summary_routes_enforce_llm_only_contract(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from wows_bot.api.app import ApiContainer, create_api_app
+    from wows_bot.clients.wg_api import WGApiClient
+    from wows_bot.clients.yuyuko_rank import YuyukoRankClient
+    from wows_bot.config import Settings
+    from wows_bot.db.repository import Repository
+    from wows_bot.services.auth import AuthService
+    from wows_bot.services.events import EventBus
+    from wows_bot.services.mailer import MailerService
+    from wows_bot.services.queries import QueryService
+    from wows_bot.services.radar import RadarService
+
+    dbm = DatabaseManager(tmp_path / "routes.db").open()
+    try:
+        repo = Repository(dbm)
+        accounts = AccountsRepository(dbm)
+        settings = Settings(
+            db_path=tmp_path / "routes.db",
+            data_dir=tmp_path,
+            jwt_secret="x" * 40,
+            api_enabled=True,
+            discord_enabled=False,
+            workers_enabled=False,
+            llm_summary_enabled=False,
+        )
+        mailer = MailerService(settings, send_hook=None)
+        wg = WGApiClient("test_wg_key", rate_per_sec=500.0)
+        yuyuko = YuyukoRankClient("https://example.invalid", enabled=False)
+        queries = QueryService(repo, wg, yuyuko)
+        events = EventBus()
+        auth = AuthService(settings, accounts, mailer)
+        radar = RadarService(repo, accounts, wg, events, constants_cache_dir=tmp_path / "c")
+        acc = accounts.create_email_account(
+            email="u@example.com",
+            password_hash="hash",
+            display_name="Player",
+            is_approved=True,
+            email_verified=True,
+        )
+        accounts.save_live_match(
+            {
+                "id": "m_route_1",
+                "owner_account_id": acc.id,
+                "ingest_idempotency_key": "idem_m_route_1",
+                "correlation_key": "corr_route_1",
+                "realm": "na",
+                "map_name": "North",
+                "map_display_name": "North",
+                "match_group": "pvp",
+                "game_logic": "Domination",
+                "started_at": 1_700_000_000,
+                "ended_at": 1_700_000_600,
+                "deadline_at": 1_700_001_860,
+                "status": "completed",
+                "outcome": "win",
+                "rating_model_version": "v2",
+                "summary": {},
+                "players": [
+                    {
+                        "account_id": 1001,
+                        "nickname": "Player",
+                        "team": "friendly",
+                        "is_self": True,
+                        "ship_id": 1,
+                        "ship_name_en": "Yamato",
+                        "ship_name_zh": "大和",
+                        "ship_tier": 10,
+                        "ship_type": "Battleship",
+                        "post_status": "exact",
+                        "actual_rating": 8.0,
+                        "actual_damage": 150_000,
+                        "actual_frags": 2,
+                    }
+                ],
+                "coverage": {},
+                "created_at": 1_700_000_000,
+                "updated_at": 1_700_000_600,
+            }
+        )
+        container = ApiContainer(
+            settings=settings,
+            repo=repo,
+            accounts=accounts,
+            auth=auth,
+            queries=queries,
+            radar=radar,
+            events=events,
+            llm_summary=LLMSummaryService(
+                enabled=False, base_url="", api_key="", model="qwen3.8-flash-next", deployment_scope="prod"
+            ),
+        )
+        app = create_api_app(container)
+        token = auth.issue_access_token(acc)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        with TestClient(app) as client:
+            r_get = client.get("/api/v1/radar/matches/m_route_1/players/1001/summary?lang=zh", headers=headers)
+            assert r_get.status_code == 200
+            body_get = r_get.json()
+            assert body_get["status"] == "unavailable"
+            assert body_get["llm_enabled"] is False
+            assert body_get["summary"] is None
+
+            r_post = client.post("/api/v1/radar/matches/m_route_1/players/1001/summary?lang=zh", headers=headers)
+            assert r_post.status_code == 200
+            body_post = r_post.json()
+            assert body_post["status"] == "unavailable"
+            assert body_post["llm_enabled"] is False
+            assert body_post["summary"] is None
+
+            # Switch to enabled LLM in active failed_cooldown -> serves fallback summary
+            enabled_svc = LLMSummaryService(
+                enabled=True, base_url="https://llm.test/v1", api_key="k", model="qwen3.8-flash-next", deployment_scope="prod"
+            )
+            container.llm_summary = enabled_svc
+            bkey = body_get["battle_key"]
+            rev = body_get["input_revision"]
+            accounts.claim_ai_summary_job(
+                deployment_scope="prod", battle_key=bkey, subject_account_db_id=1001,
+                lang="zh", input_revision=rev, model_id="qwen3.8-flash-next",
+                prompt_version=PROMPT_VERSION, schema_version=FACT_SHEET_SCHEMA_VERSION,
+                lease_token="tok", lease_ttl_seconds=60,
+            )
+            accounts.fail_ai_summary_cooldown(
+                deployment_scope="prod", battle_key=bkey, subject_account_db_id=1001,
+                lang="zh", input_revision=rev, model_id="qwen3.8-flash-next",
+                prompt_version=PROMPT_VERSION, schema_version=FACT_SHEET_SCHEMA_VERSION,
+                lease_token="tok", cooldown_seconds=60,
+            )
+            r_cd = client.post("/api/v1/radar/matches/m_route_1/players/1001/summary?lang=zh", headers=headers)
+            assert r_cd.status_code == 200
+            body_cd = r_cd.json()
+            assert body_cd["status"] == "failed_cooldown"
+            assert body_cd["generator_kind"] == "deterministic_v2"
+            assert body_cd["summary"] is not None
+            assert "mainline_bb" not in body_cd["summary"]["summary"]
     finally:
         dbm.close()

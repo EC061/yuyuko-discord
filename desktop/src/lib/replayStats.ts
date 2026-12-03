@@ -1,18 +1,18 @@
 import type { RadarPlayer } from "../types";
 
-/** Damage categories reported by the server for replay-sourced results, in display order. */
+/** Damage categories reported by the server for replay-sourced results, in display order (muted palette). */
 export const DAMAGE_CATEGORIES: Array<{ id: string; zh: string; en: string; color: string }> = [
-  { id: "ap", zh: "穿甲", en: "AP", color: "#3b82f6" },
-  { id: "sap", zh: "半穿甲", en: "SAP", color: "#8b5cf6" },
-  { id: "he", zh: "高爆", en: "HE", color: "#f59e0b" },
-  { id: "secondary", zh: "副炮", en: "Secondary", color: "#a855f7" },
-  { id: "torpedo", zh: "鱼雷", en: "Torpedo", color: "#06b6d4" },
-  { id: "fire", zh: "火灾", en: "Fire", color: "#ef4444" },
-  { id: "flood", zh: "进水", en: "Flood", color: "#2563eb" },
-  { id: "aircraft", zh: "飞机", en: "Aircraft", color: "#10b981" },
-  { id: "depth_charge", zh: "深弹", en: "Depth Charge", color: "#64748b" },
-  { id: "ram", zh: "撞击", en: "Ram", color: "#78716c" },
-  { id: "other", zh: "其他", en: "Other", color: "#94a3b8" },
+  { id: "ap", zh: "穿甲", en: "AP", color: "#5b82b8" },
+  { id: "sap", zh: "半穿甲", en: "SAP", color: "#8075b5" },
+  { id: "he", zh: "高爆", en: "HE", color: "#c99249" },
+  { id: "secondary", zh: "副炮", en: "Secondary", color: "#9c72a8" },
+  { id: "torpedo", zh: "鱼雷", en: "Torpedo", color: "#4d9ca6" },
+  { id: "fire", zh: "火灾", en: "Fire", color: "#c46c60" },
+  { id: "flood", zh: "进水", en: "Flood", color: "#4f74a8" },
+  { id: "aircraft", zh: "飞机", en: "Aircraft", color: "#549b7d" },
+  { id: "depth_charge", zh: "深弹", en: "Depth Charge", color: "#768291" },
+  { id: "ram", zh: "撞击", en: "Ram", color: "#8c847c" },
+  { id: "other", zh: "其他", en: "Other", color: "#98a1ad" },
 ];
 
 /** Ribbons worth surfacing, in display order. */
