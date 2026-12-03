@@ -8,6 +8,7 @@ import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from loguru import logger
 from pydantic import BaseModel, Field, ValidationError
 
 from wows_bot.api.app import ApiContainer, get_approved_account, get_container
@@ -83,6 +84,7 @@ async def ingest_live_match(
     except RuntimeError as exc:
         if str(exc) == "radar_ingest_already_in_progress":
             raise HTTPException(status_code=429, detail=str(exc)) from exc
+        logger.exception("Radar ingest failed for account={} realm={}: {}", account.id, realm, exc)
         raise HTTPException(status_code=500, detail="radar_ingest_failed") from exc
     return {"match": match}
 

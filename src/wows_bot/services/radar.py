@@ -702,12 +702,42 @@ class RadarService:
                 started_at=started_at,
                 vehicles=vehicles,
                 lang=lang,
+                force_refresh=force_refresh,
                 skip_postgame=skip_postgame,
             )
             return serialize_match_for_client(doc)
         finally:
             if not handed_off:
                 self._active_user_ingests.discard(owner_account_id)
+
+    async def _relay_external_stage2(
+        self,
+        match_id: str,
+        owner_account_id: str,
+        *,
+        initial_updated_at: int,
+    ) -> None:
+        """Relay Stage-2 completion from a peer replica (e.g. prod/staging sharing SQLite) to local WS."""
+        for _ in range(16):
+            await self._sleep(1.5)
+            latest = await asyncio.to_thread(self.accounts.get_live_match_internal, match_id)
+            if latest is None:
+                return
+            updated_at = int(latest.get("updated_at") or 0)
+            still_pending = any(
+                not p.get("is_bot") and not p.get("hidden_profile") and p.get("predicted_tier") == "pending"
+                for p in (latest.get("players") or [])
+            )
+            if updated_at > initial_updated_at or not still_pending or latest.get("status") != "live":
+                if (latest.get("coverage") or {}).get("local_replay_unavailable") and (
+                    latest.get("coverage") or {}
+                ).get("result_source") != "replay":
+                    await asyncio.to_thread(self.hydrate_teammate_replay_status, [latest])
+                self.events.publish_to_account(
+                    owner_account_id,
+                    {"type": "radar.completed", "match": serialize_match_for_client(latest)},
+                )
+                return
 
     async def _ingest_stage1(
         self,
@@ -724,7 +754,8 @@ class RadarService:
         started_at: int,
         vehicles: list[dict[str, Any]],
         lang: str,
-        skip_postgame: bool,
+        force_refresh: bool = False,
+        skip_postgame: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         now = int(time.time())
         stats_bucket, _ = normalize_match_bucket(match_group)
@@ -759,7 +790,10 @@ class RadarService:
                     resolved_names[low] = (aid, rn)
                     new_cache.append((aid, rn))
                 if new_cache:
-                    await asyncio.to_thread(self.accounts.upsert_cached_names, realm, new_cache)
+                    try:
+                        await asyncio.to_thread(self.accounts.upsert_cached_names, realm, new_cache)
+                    except Exception as cache_exc:
+                        logger.warning("Radar name cache upsert failed on {}: {}", realm, cache_exc)
             except Exception as exc:
                 name_batch_failed = True
                 logger.warning("Radar batch name resolution failed on {}: {}", realm, exc)
@@ -948,25 +982,81 @@ class RadarService:
             "created_at": now,
             "updated_at": now,
         }
-        with self.accounts.db.transaction() as tx:
-            if existing_match_id is not None:
-                latest = self.accounts.get_live_match_internal(existing_match_id, tx=tx)
-                if latest is not None and (
-                    latest.get("status") in ("completed", "partial")
-                    or (latest.get("coverage") or {}).get("result_source") == "replay"
-                ):
-                    return latest, False
+        def _commit_stage1() -> tuple[dict[str, Any], bool]:
+            with self.accounts.db.transaction() as tx:
+                # Always re-check by (owner_account_id, idem_key) inside the write transaction so
+                # concurrent ingests (e.g. prod + staging desktop clients sharing SQLite) never collide
+                # on UNIQUE(owner_account_id, ingest_idempotency_key).
+                latest = self.accounts.get_live_match_by_idempotency(
+                    owner_account_id, idem_key, tx=tx
+                )
+                if latest is None and existing_match_id is not None:
+                    latest = self.accounts.get_live_match_internal(existing_match_id, tx=tx)
                 if latest is not None:
+                    is_protected = (
+                        not force_refresh
+                        or latest.get("status") in ("completed", "partial")
+                        or (latest.get("coverage") or {}).get("result_source") == "replay"
+                    )
+                    if is_protected:
+                        return latest, False
+                    match_doc["id"] = str(latest["id"])
                     match_doc["coverage"] = _preserve_replay_coverage(
                         match_doc["coverage"], latest.get("coverage")
                     )
-            self.accounts.save_live_match(match_doc, tx=tx)
-        if (match_doc.get("coverage") or {}).get("local_replay_unavailable") and (
-            match_doc.get("coverage") or {}
+                self.accounts.save_live_match(match_doc, tx=tx)
+                return match_doc, True
+
+        saved_doc: dict[str, Any] | None = None
+        should_run_stage2 = False
+        for db_attempt in range(3):
+            try:
+                saved_doc, should_run_stage2 = await asyncio.to_thread(_commit_stage1)
+                break
+            except RuntimeError as db_exc:
+                err_low = str(db_exc).lower()
+                is_busy = "database is locked" in err_low or "sqlite_busy" in err_low
+                if not is_busy or db_attempt == 2:
+                    raise
+                await self._sleep(0.15 * (db_attempt + 1) + random.uniform(0.0, 0.1))
+
+        assert saved_doc is not None
+        if not should_run_stage2:
+            if (saved_doc.get("coverage") or {}).get("local_replay_unavailable") and (
+                saved_doc.get("coverage") or {}
+            ).get("result_source") != "replay":
+                await asyncio.to_thread(self.hydrate_teammate_replay_status, [saved_doc])
+            # If a peer process (e.g. prod vs staging) inserted this live match moments ago,
+            # relay its Stage-2 completion to our local WebSocket without duplicating WG calls.
+            saved_id = str(saved_doc["id"])
+            if (
+                saved_doc.get("status") == "live"
+                and saved_id not in self._retry_generations
+                and any(
+                    not p.get("is_bot")
+                    and not p.get("hidden_profile")
+                    and p.get("predicted_tier") == "pending"
+                    for p in (saved_doc.get("players") or [])
+                )
+            ):
+                relay_task = asyncio.create_task(
+                    self._relay_external_stage2(
+                        saved_id,
+                        owner_account_id,
+                        initial_updated_at=int(saved_doc.get("updated_at") or 0),
+                    ),
+                    name=f"radar-relay-{saved_id[:8]}",
+                )
+                self._track_bg_task(relay_task)
+            return saved_doc, False
+
+        match_id = str(saved_doc["id"])
+        if (saved_doc.get("coverage") or {}).get("local_replay_unavailable") and (
+            saved_doc.get("coverage") or {}
         ).get("result_source") != "replay":
-            await asyncio.to_thread(self.hydrate_teammate_replay_status, [match_doc])
+            await asyncio.to_thread(self.hydrate_teammate_replay_status, [saved_doc])
         self.events.publish_to_account(
-            owner_account_id, {"type": "radar.stage1", "match": serialize_match_for_client(match_doc)}
+            owner_account_id, {"type": "radar.stage1", "match": serialize_match_for_client(saved_doc)}
         )
 
         # Launch Stage 2 per-player ship stats & Predicted Rating enrichment asynchronously
@@ -983,7 +1073,7 @@ class RadarService:
             name=f"radar-stage2-{match_id[:8]}",
         )
         self._track_bg_task(task)
-        return match_doc, True
+        return saved_doc, True
 
     async def _run_stage2(
         self,

@@ -375,6 +375,31 @@ class WorkerRunner:
                     msg_id,
                 )
             except Exception as exc:
+                is_unknown_channel = (
+                    getattr(exc, "status", None) == 404 and getattr(exc, "code", None) == 10003
+                )
+                if is_unknown_channel:
+                    self.repo.mark_delivery_result(
+                        match_group_id, channel_id, success=False, error="UnknownChannel"
+                    )
+                    disabled = self.repo.disable_subscriptions_for_channel(channel_id)
+                    logger.warning(
+                        "Discord channel {} (guild={}) no longer exists (404/10003) while posting "
+                        "match_group #{}; disabled {} stale subscription(s) and skipped retry",
+                        channel_id,
+                        guild_id,
+                        match_group_id,
+                        disabled,
+                    )
+                    continue
+                logger.warning(
+                    "Failed to post match_group #{} to guild={} channel={} ({}): {}",
+                    match_group_id,
+                    guild_id,
+                    channel_id,
+                    type(exc).__name__,
+                    exc,
+                )
                 self.repo.mark_delivery_result(
                     match_group_id, channel_id, success=False, error=type(exc).__name__
                 )

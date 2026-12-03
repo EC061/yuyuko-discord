@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from loguru import logger
 
 from wows_bot.clients.pr_source import PRSourceClient
-from wows_bot.clients.wg_api import PRIORITY_POLLER, WGApiClient
+from wows_bot.clients.wg_api import PRIORITY_POLLER, WGApiClient, WGApiError
 from wows_bot.config import SUPPORTED_REALMS, Realm, Settings
 from wows_bot.db.repository import Repository
 from wows_bot.services.stats_builder import compact_ship_snapshot, compute_ship_deltas
@@ -238,7 +238,16 @@ class PollerService:
             last_battle_time = int(info.get("last_battle_time") or 0)
 
         fetch_started_at = int(time.time())
-        clan = await self.wg.get_account_clan(realm, account_id, priority=PRIORITY_POLLER)
+        try:
+            clan = await self.wg.get_account_clan(realm, account_id, priority=PRIORITY_POLLER)
+        except WGApiError as exc:
+            logger.warning(
+                "Clan lookup failed during poll for {}:{} ({}); keeping cached clan",
+                realm,
+                account_id,
+                exc,
+            )
+            clan = None
         clan_id = int(clan["clan_id"]) if clan and clan.get("clan_id") else tracked.clan_id
         clan_tag = str(clan["tag"]) if clan and clan.get("tag") else tracked.clan_tag
 
