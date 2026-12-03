@@ -1,16 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
+  ChevronDown,
+  ChevronUp,
   Copy,
   FolderOpen,
-  RefreshCw,
-  Settings,
-  ShieldAlert,
-  Trophy,
-  Radar as RadarIcon,
-  ScrollText,
-  Users,
   Loader2,
+  RefreshCw,
+  ShieldAlert,
+  SlidersHorizontal,
 } from "lucide-react";
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
@@ -62,28 +60,15 @@ interface Props {
   onChangeRealm: (r: Realm) => void;
   onRefresh: () => void;
   onOpenReplay: () => void;
-  onOpenSettings: () => void;
-  onOpenPostGame: () => void;
 }
-
 
 const EDGE_LABELS: Record<string, { zh: string; en: string; color: string }> = {
   strong_friendly: { zh: "我方大优", en: "Strong Ally Edge", color: "var(--friendly)" },
   slight_friendly: { zh: "我方小优", en: "Slight Ally Edge", color: "var(--friendly)" },
-  even: { zh: "势均力敌", en: "Even Matchup", color: "var(--text-secondary)" },
+  even: { zh: "势均力敌", en: "Even", color: "var(--text-secondary)" },
   slight_enemy: { zh: "敌方小优", en: "Slight Enemy Edge", color: "var(--enemy)" },
   strong_enemy: { zh: "敌方大优", en: "Strong Enemy Edge", color: "var(--enemy)" },
 };
-
-/** Distinct hues per highlight so YOU / 工会 / 军团 / 上等马 / 下等马 never blur together. */
-const CHIP_STYLES = {
-  self: { background: "var(--accent)", color: "var(--accent-fg)" },
-  guild: { color: "#7c3aed", background: "rgba(124, 58, 237, 0.12)", borderColor: "rgba(124, 58, 237, 0.35)" },
-  clan: { color: "#0284c7", background: "rgba(2, 132, 199, 0.12)", borderColor: "rgba(2, 132, 199, 0.30)" },
-  carry: { color: "var(--success)", background: "color-mix(in srgb, var(--success) 14%, transparent)" },
-  weak: { color: "var(--danger)", background: "color-mix(in srgb, var(--danger) 13%, transparent)" },
-  bot: { color: "var(--text-muted)", background: "var(--bg-subtle)", borderColor: "var(--border-color)" },
-} satisfies Record<string, React.CSSProperties>;
 
 function PlayerChips({
   p,
@@ -95,14 +80,13 @@ function PlayerChips({
   metrics?: RosterMetrics;
 }) {
   const tags = p.highlight_tags || [];
-  const chips: Array<{ key: string; label: string; style: React.CSSProperties }> = [];
-  if (tags.includes("self")) chips.push({ key: "self", label: "YOU", style: CHIP_STYLES.self });
-  if (tags.includes("guildmate")) chips.push({ key: "guild", label: zh ? "工会" : "Guild", style: CHIP_STYLES.guild });
-  if (tags.includes("clanmate")) chips.push({ key: "clan", label: zh ? "军团" : "Clan", style: CHIP_STYLES.clan });
-  if (tags.includes("carry_threat")) chips.push({ key: "carry", label: zh ? "上等马" : "Carry", style: CHIP_STYLES.carry });
-  if (tags.includes("weak_link")) chips.push({ key: "weak", label: zh ? "下等马" : "Weak", style: CHIP_STYLES.weak });
-  if (p.is_bot) chips.push({ key: "bot", label: "BOT", style: CHIP_STYLES.bot });
+  const chips: Array<{ key: string; label: string; dotColor?: string }> = [];
+  if (tags.includes("guildmate")) chips.push({ key: "guild", label: zh ? "工会" : "Guild" });
+  if (tags.includes("carry_threat")) chips.push({ key: "carry", label: zh ? "上等马" : "Carry", dotColor: "var(--success)" });
+  if (tags.includes("weak_link")) chips.push({ key: "weak", label: zh ? "下等马" : "Weak", dotColor: "var(--danger)" });
+  if (p.is_bot) chips.push({ key: "bot", label: "BOT" });
   if (chips.length === 0) return null;
+
   const sizeStyle: React.CSSProperties | undefined = metrics
     ? {
         fontSize: `${metrics.chipFs}px`,
@@ -110,10 +94,14 @@ function PlayerChips({
         padding: "0 0.35em",
       }
     : undefined;
+
   return (
     <>
       {chips.map((c) => (
-        <span key={c.key} className="chip shrink-0" style={{ ...c.style, ...sizeStyle }}>
+        <span key={c.key} className="chip chip-neutral shrink-0" style={sizeStyle}>
+          {c.dotColor && (
+            <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: c.dotColor }} />
+          )}
           {c.label}
         </span>
       ))}
@@ -132,99 +120,51 @@ function RatingBadgeCell({
 }) {
   const badgeStyle: React.CSSProperties = metrics
     ? { width: `${metrics.badgeW}px`, height: `${metrics.badgeH}px` }
-    : { width: "48px", height: "40px" };
+    : { width: "48px", height: "38px" };
   const scoreFs = metrics ? `${metrics.badgeScoreFs}px` : "15px";
   const subFs = metrics ? `${metrics.badgeSubFs}px` : "9px";
-  const base = "rounded-lg flex flex-col items-center justify-center shrink-0 tnum select-none";
-  if (p.hidden_profile) {
-    return (
-      <div
-        className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
-        style={badgeStyle}
-        title={zh ? "隐藏战绩" : "Hidden profile"}
-      >
-        <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>⊘</span>
-        <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "隐藏" : "Hidden"}</span>
-      </div>
-    );
-  }
-  if (p.is_bot) {
-    return (
-      <div
-        className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
-        style={badgeStyle}
-        title="BOT"
-      >
-        <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>–</span>
-        <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>BOT</span>
-      </div>
-    );
-  }
+  const base = "rounded-[6px] flex flex-col items-center justify-center shrink-0 num select-none";
+
+  const mutedText = (label: string, title: string, pulse = false) => (
+    <div
+      className={`${base} text-[var(--text-muted)] ${pulse ? "animate-pulse" : ""}`}
+      style={badgeStyle}
+      title={title}
+    >
+      <span className="font-medium leading-none" style={{ fontSize: `${Math.max(10, metrics?.subStatFs ?? 10)}px` }}>
+        {label}
+      </span>
+    </div>
+  );
+
+  if (p.hidden_profile) return mutedText(zh ? "隐藏" : "Hid", zh ? "隐藏战绩" : "Hidden profile");
+  if (p.is_bot) return mutedText("BOT", "BOT");
   if (p.predicted_rating === null) {
-    if (p.stats_status === "unavailable") {
-      return (
-        <div
-          className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
-          style={badgeStyle}
-          title={zh ? "WG API 暂时不可用" : "WG API temporarily unavailable"}
-        >
-          <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>–</span>
-          <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "暂缺" : "N/A"}</span>
-        </div>
-      );
-    }
-    if (p.stats_status === "retrying") {
-      return (
-        <div
-          className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)] animate-pulse`}
-          style={badgeStyle}
-          title={zh ? "重试中…" : "Retrying…"}
-        >
-          <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>…</span>
-          <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "重试" : "Retry"}</span>
-        </div>
-      );
-    }
-    if (p.stats_status === "ok") {
-      return (
-        <div
-          className={`${base} border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]`}
-          style={badgeStyle}
-          title={zh ? "暂无随机战历史数据" : "No random battle history"}
-        >
-          <span className="leading-none font-bold" style={{ fontSize: scoreFs }}>–</span>
-          <span className="font-semibold mt-0.5 leading-none" style={{ fontSize: subFs }}>{zh ? "新号" : "New"}</span>
-        </div>
-      );
-    }
-    return (
-      <div
-        className={`${base} bg-[var(--bg-subtle)] animate-pulse`}
-        style={badgeStyle}
-        title={zh ? "计算中" : "Resolving"}
-      />
-    );
+    if (p.stats_status === "unavailable") return mutedText(zh ? "暂缺" : "N/A", zh ? "WG API 不可用" : "WG API unavailable");
+    if (p.stats_status === "retrying") return mutedText(zh ? "重试" : "Retry", zh ? "重试中…" : "Retrying…", true);
+    if (p.stats_status === "ok") return mutedText(zh ? "新号" : "New", zh ? "无随机战历史" : "No random battle history");
+    return mutedText("…", zh ? "计算中" : "Resolving", true);
   }
+
   const lowWarning = p.predicted_rating <= 3.5;
   const fallback = isExpectedFallback(p);
   const expectedSrc = p.expected_source ?? (p.predicted_breakdown?.expected_source as string | undefined);
   const baselineLabel = describeExpectedSource(expectedSrc, fallback, zh ? "zh" : "en");
+
   return (
     <div
-      className={`${base} text-white font-bold`}
+      className={`${base} text-white font-semibold`}
       style={{
         ...badgeStyle,
         backgroundColor: p.predicted_color || "#64748b",
-        boxShadow: "inset 0 -2px 0 rgba(0,0,0,0.14), 0 1px 2px rgba(0,0,0,0.12)",
-        textShadow: "0 1px 1px rgba(0,0,0,0.25)",
       }}
-      title={`${zh ? "历史预测评分" : "Predicted Rating"}: ${fallback ? "~" : ""}${p.predicted_rating.toFixed(1)}/10 (${p.predicted_confidence}) · ${baselineLabel}`}
+      title={`${zh ? "预测评分" : "Predicted"}: ${fallback ? "~" : ""}${p.predicted_rating.toFixed(1)}/10 (${p.predicted_confidence}) · ${baselineLabel}`}
     >
       <span className="leading-none" style={{ fontSize: scoreFs }}>
         {fallback ? "~" : ""}
         {p.predicted_rating.toFixed(1)}
       </span>
-      <span className="opacity-90 mt-0.5 flex items-center gap-0.5 font-semibold leading-none" style={{ fontSize: subFs }}>
+      <span className="opacity-90 mt-0.5 flex items-center gap-0.5 font-medium leading-none" style={{ fontSize: subFs }}>
         {lowWarning ? <ShieldAlert style={{ width: subFs, height: subFs }} /> : null}
         /10
       </span>
@@ -232,13 +172,11 @@ function RatingBadgeCell({
   );
 }
 
-function TeamStat({ label, value, color }: { label: string; value: string; color?: string }) {
+function TeamStat({ label, value }: { label: string; value: string }) {
   return (
     <div className="text-center min-w-0">
-      <div className="text-[10px] text-[var(--text-muted)] truncate">{label}</div>
-      <div className="text-[13px] font-bold tnum leading-tight" style={color ? { color } : undefined}>
-        {value}
-      </div>
+      <div className="text-[11px] text-[var(--text-muted)] truncate">{label}</div>
+      <div className="text-[13px] font-semibold num leading-tight text-[var(--text-primary)]">{value}</div>
     </div>
   );
 }
@@ -248,10 +186,10 @@ function ChartTooltipStyle(tokens: ThemeTokens) {
     contentStyle: {
       background: tokens.chartTooltipBg,
       border: `1px solid ${tokens.borderColor}`,
-      borderRadius: 8,
+      borderRadius: 6,
       fontSize: 11,
       padding: "4px 8px",
-      boxShadow: tokens.shadowCard,
+      boxShadow: tokens.shadowPopover,
       color: tokens.textPrimary,
     },
     labelStyle: { color: tokens.textMuted, fontSize: 10 },
@@ -276,12 +214,11 @@ export const LiveRadarView: React.FC<Props> = ({
   onChangeRealm,
   onRefresh,
   onOpenReplay,
-  onOpenSettings,
-  onOpenPostGame,
 }) => {
   const zh = lang === "zh";
   const captureRef = useRef<HTMLDivElement>(null);
   const rosterBodyRef = useRef<HTMLDivElement>(null);
+  const viewMenuRef = useRef<HTMLDivElement>(null);
   const { tokens } = useTheme();
   const [prFocus] = usePrFocus();
 
@@ -289,6 +226,8 @@ export const LiveRadarView: React.FC<Props> = ({
   const [sortMode, setSortMode] = useState<RadarSortMode>("class_tier_wr");
   const [hideNames, setHideNames] = useState(false);
   const [chartMetric, setChartMetric] = useState<"wr" | "rating">("wr");
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const [logExpanded, setLogExpanded] = useState(false);
   const [selectedPlayerKey, setSelectedPlayerKey] = useState<{ team: string; nickname: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [rosterBox, setRosterBox] = useState<{ width: number; height: number }>({ width: 420, height: 600 });
@@ -305,6 +244,24 @@ export const LiveRadarView: React.FC<Props> = ({
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [hasRetryingPlayers]);
+
+  useEffect(() => {
+    if (!viewMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) {
+        setViewMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setViewMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [viewMenuOpen]);
 
   useEffect(() => {
     const el = rosterBodyRef.current;
@@ -335,9 +292,7 @@ export const LiveRadarView: React.FC<Props> = ({
   const selectedPlayer = useMemo(() => {
     if (!selectedPlayerKey || !match) return null;
     return (
-      match.players.find(
-        (p) => p.team === selectedPlayerKey.team && p.nickname === selectedPlayerKey.nickname
-      ) || null
+      match.players.find((p) => p.team === selectedPlayerKey.team && p.nickname === selectedPlayerKey.nickname) || null
     );
   }, [match, selectedPlayerKey]);
 
@@ -359,10 +314,7 @@ export const LiveRadarView: React.FC<Props> = ({
     () => buildSortedComparisonSeries(match?.players || [], chartMetric),
     [match, chartMetric]
   );
-  const kdeSeries = useMemo(
-    () => buildKdeSeries(match?.players || [], chartMetric),
-    [match, chartMetric]
-  );
+  const kdeSeries = useMemo(() => buildKdeSeries(match?.players || [], chartMetric), [match, chartMetric]);
 
   const briefing = match ? (zh ? match.summary.briefing_zh : match.summary.briefing_en) : "";
   const edgeMeta = EDGE_LABELS[match?.summary.edge || "even"] || EDGE_LABELS.even;
@@ -391,15 +343,11 @@ export const LiveRadarView: React.FC<Props> = ({
     window.setTimeout(() => setCopied(false), 1800);
   }
 
-  function rowHighlight(p: RadarPlayer): { className: string; style: React.CSSProperties } {
-    if (p.is_self) return { className: "", style: { boxShadow: "inset 3px 0 0 var(--accent)", background: "var(--accent-soft)" } };
-    if (p.is_guildmate)
-      return { className: "", style: { boxShadow: "inset 3px 0 0 #7c3aed", background: "rgba(124, 58, 237, 0.06)" } };
-    if (p.highlight_tags.includes("carry_threat"))
-      return { className: "", style: { boxShadow: "inset 3px 0 0 color-mix(in srgb, var(--success) 75%, transparent)" } };
-    if (p.highlight_tags.includes("weak_link"))
-      return { className: "", style: { boxShadow: "inset 3px 0 0 color-mix(in srgb, var(--danger) 65%, transparent)" } };
-    return { className: "", style: {} };
+  function rowStyle(p: RadarPlayer): React.CSSProperties {
+    if (p.is_self) {
+      return { boxShadow: "inset 2px 0 0 var(--accent)", background: "var(--bg-subtle)" };
+    }
+    return {};
   }
 
   function renderTeamTable(rows: RadarPlayer[], mirrored: boolean) {
@@ -417,29 +365,31 @@ export const LiveRadarView: React.FC<Props> = ({
               <div className={`flex items-baseline gap-1 min-w-0 leading-[1.15] ${align}`}>
                 {p.clan_tag && (
                   <span
-                    className="font-bold text-[var(--accent-text)] shrink-0 whitespace-nowrap"
+                    className="font-normal text-[var(--text-muted)] shrink-0 whitespace-nowrap"
                     style={{ fontSize: `${m.clanFs}px` }}
                   >
                     [{p.clan_tag}]
                   </span>
                 )}
-                <span className="font-semibold truncate" style={{ fontSize: `${m.nameFs}px` }}>
+                <span className="font-medium text-[var(--text-primary)] truncate" style={{ fontSize: `${m.nameFs}px` }}>
                   {displayName}
                 </span>
-                <sup
-                  className="text-[var(--text-muted)] tnum shrink-0"
-                  style={{ fontSize: `${Math.max(7.5, m.subStatFs - 1)}px` }}
-                  title={zh ? "距上次战斗天数" : "Days since last battle"}
-                >
-                  {p.hidden_profile ? "-" : (p.last_battle_days ?? "")}
-                </sup>
+                {!p.hidden_profile && p.last_battle_days != null && (
+                  <sup
+                    className="text-[var(--text-muted)] num shrink-0"
+                    style={{ fontSize: `${Math.max(8, m.subStatFs - 1)}px` }}
+                    title={zh ? "距上次战斗天数" : "Days since last battle"}
+                  >
+                    {p.last_battle_days}
+                  </sup>
+                )}
               </div>
               <div
                 className={`mt-0.5 flex items-center gap-1 min-w-0 leading-[1.15] text-[var(--text-secondary)] ${align}`}
                 style={{ fontSize: `${m.shipFs}px` }}
               >
                 {mirrored && <PlayerChips p={p} zh={zh} metrics={m} />}
-                <span className="font-bold tnum shrink-0" style={{ color: "var(--warning)" }}>
+                <span className="font-semibold num text-[var(--text-muted)] shrink-0">
                   {formatTier(p.ship_tier)}
                 </span>
                 <span className="truncate min-w-[3em]">{shipDisplayName(p, lang)}</span>
@@ -455,7 +405,7 @@ export const LiveRadarView: React.FC<Props> = ({
               ? Math.max(0, Math.ceil((p.stats_retry_at - nowMs) / 1000))
               : null;
           const retryingLabel = zh ? "重试中…" : "Retrying…";
-          const unavailableLabel = zh ? "暂不可用" : "Unavailable";
+          const unavailableLabel = zh ? "暂不可用" : "N/A";
           const unavailableTooltip = zh ? "WG API 暂时不可用" : "WG API temporarily unavailable";
           const retryingTooltip =
             retrySec && retrySec > 0
@@ -484,7 +434,7 @@ export const LiveRadarView: React.FC<Props> = ({
               if (key === "acct" && wr !== null) {
                 content = (
                   <>
-                    <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                    <div className="font-semibold" style={{ color: winRateColor(wr) }}>
                       {wr.toFixed(2)}%
                     </div>
                     <div className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
@@ -509,7 +459,7 @@ export const LiveRadarView: React.FC<Props> = ({
               if (key === "acct" && wr !== null) {
                 content = (
                   <>
-                    <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                    <div className="font-semibold" style={{ color: winRateColor(wr) }}>
                       {wr.toFixed(2)}%
                     </div>
                     <div className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
@@ -529,13 +479,11 @@ export const LiveRadarView: React.FC<Props> = ({
               if (key === "acct" && wr !== null) {
                 content = (
                   <>
-                    <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                    <div className="font-semibold" style={{ color: winRateColor(wr) }}>
                       {wr.toFixed(2)}%
                     </div>
-                    <div className="whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
-                      <span className="text-[var(--text-muted)]">{formatCompactBattles(battles)}</span>
-                      <span className="text-[var(--text-muted)] opacity-60"> · </span>
-                      <span className="text-[var(--text-muted)]">…</span>
+                    <div className="whitespace-nowrap text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
+                      {formatCompactBattles(battles)} · …
                     </div>
                   </>
                 );
@@ -547,7 +495,7 @@ export const LiveRadarView: React.FC<Props> = ({
                 );
               }
             } else if (key === "ship" && st === "first_battle") {
-              cellTitle = `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} 0`;
+              cellTitle = `${zh ? "单船" : "Ship"} · 0`;
               content = (
                 <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
                   {zh ? "首次" : "New"}
@@ -556,13 +504,13 @@ export const LiveRadarView: React.FC<Props> = ({
             } else {
               content = (
                 <>
-                  <div className="font-bold" style={{ color: winRateColor(wr) }}>
+                  <div className="font-semibold" style={{ color: winRateColor(wr) }}>
                     {wr !== null ? `${wr.toFixed(key === "acct" ? 2 : 1)}%` : "-"}
                   </div>
                   <div className="whitespace-nowrap" style={{ fontSize: `${m.subStatFs}px` }}>
                     <span className="text-[var(--text-muted)]">{formatCompactBattles(battles)}</span>
                     <span className="text-[var(--text-muted)] opacity-60"> · </span>
-                    <span className="font-semibold" style={{ color: prColor(pr) }}>
+                    <span className="font-medium" style={{ color: prColor(pr) }}>
                       {pr ? pr : "-"}
                     </span>
                   </div>
@@ -573,7 +521,7 @@ export const LiveRadarView: React.FC<Props> = ({
             return (
               <div
                 key={key}
-                className="text-center leading-[1.18] shrink-0 tnum whitespace-nowrap"
+                className="text-center leading-[1.18] shrink-0 num whitespace-nowrap"
                 style={{ width: `${width}px`, fontSize: `${m.statFs}px` }}
                 title={cellTitle}
               >
@@ -600,23 +548,23 @@ export const LiveRadarView: React.FC<Props> = ({
             p.account_wr,
             p.account_battles,
             primaryAcctPr != null ? Math.round(primaryAcctPr) : null,
-            `${zh ? "账号" : "Account"} · ${zh ? "场次" : "Battles"} ${p.account_battles ?? "-"} · ${acctPrTooltip}`
+            `${zh ? "账号" : "Account"} · ${p.account_battles ?? "-"} · ${acctPrTooltip}`
           );
           const shipCell = statCell(
             "ship",
             p.ship_wr,
             p.ship_battles,
             p.ship_pr,
-            `${zh ? "单船" : "Ship"} · ${zh ? "场次" : "Battles"} ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"} (${shipBaselineNote})`
+            `${zh ? "单船" : "Ship"} · ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"} (${shipBaselineNote})`
           );
 
           const dmgCell = (
             <div
-              className="text-center font-bold shrink-0 tnum whitespace-nowrap"
+              className="text-center font-medium shrink-0 num whitespace-nowrap text-[var(--text-primary)]"
               style={{ width: `${m.dmgW}px`, fontSize: `${m.statFs}px` }}
               title={
                 st === "ready"
-                  ? `${zh ? "单船场均伤害" : "Ship avg damage"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
+                  ? `${zh ? "单船场均" : "Ship avg DMG"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
                   : st === "unavailable"
                     ? unavailableTooltip
                     : st === "retrying"
@@ -637,14 +585,15 @@ export const LiveRadarView: React.FC<Props> = ({
           );
 
           const ratingCell = <RatingBadgeCell p={p} zh={zh} metrics={m} />;
-          const hl = rowHighlight(p);
 
           return (
             <div
               key={`${p.team}-${p.nickname}-${idx}`}
               onClick={() => setSelectedPlayerKey({ team: p.team, nickname: p.nickname })}
-              style={{ ...hl.style, gap: `${m.gapPx}px` }}
-              className={`row-hover min-h-0 h-full overflow-hidden flex items-center pl-2.5 pr-1.5 cursor-pointer ${p.hidden_profile ? "opacity-80" : ""}`}
+              style={{ ...rowStyle(p), gap: `${m.gapPx}px` }}
+              className={`row-hover min-h-0 h-full overflow-hidden flex items-center pl-2.5 pr-1.5 cursor-pointer ${
+                p.hidden_profile ? "opacity-75" : ""
+              }`}
             >
               {mirrored ? (
                 <>
@@ -672,41 +621,36 @@ export const LiveRadarView: React.FC<Props> = ({
 
   function renderTableHeader(side: "friendly" | "enemy", mirrored: boolean) {
     const m = rosterMetrics;
-    const title =
-      side === "friendly" ? (zh ? "友方玩家 / 战舰" : "Ally Player / Ship") : zh ? "敌方玩家 / 战舰" : "Enemy Player / Ship";
+    const count = side === "friendly" ? friendlyRows.length : enemyRows.length;
+    const label = side === "friendly" ? (zh ? "友方" : "Ally") : zh ? "敌方" : "Enemy";
     const cells = [
-      <div key="acct" style={{ width: `${m.acctW}px` }} className="text-center shrink-0 whitespace-nowrap" title={zh ? "胜率 / 场次 · PR" : "WR / battles · PR"}>
+      <div key="acct" style={{ width: `${m.acctW}px` }} className="text-center shrink-0 whitespace-nowrap">
         {zh ? "账号" : "Acct"}
       </div>,
-      <div key="ship" style={{ width: `${m.shipW}px` }} className="text-center shrink-0 whitespace-nowrap" title={zh ? "胜率 / 场次 · PR" : "WR / battles · PR"}>
+      <div key="ship" style={{ width: `${m.shipW}px` }} className="text-center shrink-0 whitespace-nowrap">
         {zh ? "单船" : "Ship"}
       </div>,
       <div key="dmg" style={{ width: `${m.dmgW}px` }} className="text-center shrink-0 whitespace-nowrap">
-        {zh ? "场均" : "Avg DMG"}
+        {zh ? "场均" : "DMG"}
       </div>,
-      <div key="pred" style={{ width: `${m.badgeW}px` }} className="text-center shrink-0 whitespace-nowrap text-[var(--text-primary)]">
-        {zh ? "成分" : "Pred"}
+      <div key="pred" style={{ width: `${m.badgeW}px` }} className="text-center shrink-0 whitespace-nowrap">
+        {zh ? "评分" : "Pred"}
       </div>,
     ];
     const name = (
       <div key="name" className={`min-w-0 flex-1 flex items-center gap-1.5 ${mirrored ? "justify-end" : ""}`}>
-        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: `var(--${side})` }} />
-        <span style={{ color: `var(--${side})` }} className="font-bold truncate whitespace-nowrap">
-          {title}
+        {!mirrored && <span className="team-mark" data-side={side} />}
+        <span style={{ color: `var(--${side})` }} className="font-semibold whitespace-nowrap">
+          {label}
         </span>
-        <span className="text-[var(--text-muted)] tnum shrink-0 whitespace-nowrap">
-          ({side === "friendly" ? friendlyRows.length : enemyRows.length})
-        </span>
+        {count > 0 && <span className="text-[var(--text-muted)] num shrink-0">{count}</span>}
+        {mirrored && <span className="team-mark" data-side={side} />}
       </div>
     );
     return (
       <div
-        className="shrink-0 flex items-center pl-2.5 pr-1.5 py-1.5 bg-[var(--bg-subtle)] border-b border-[var(--border-color)] font-semibold text-[var(--text-muted)]"
-        style={{
-          boxShadow: `inset 0 2px 0 var(--${side})`,
-          gap: `${m.gapPx}px`,
-          fontSize: `${m.headerFs}px`,
-        }}
+        className="shrink-0 flex items-center pl-2.5 pr-1.5 py-1.5 border-b border-[var(--border-color)] font-medium text-[var(--text-muted)]"
+        style={{ gap: `${m.gapPx}px`, fontSize: `${m.headerFs}px` }}
       >
         {mirrored ? [...cells].reverse().concat(name) : [name, ...cells]}
       </div>
@@ -716,74 +660,156 @@ export const LiveRadarView: React.FC<Props> = ({
   const fs = match?.summary.friendly;
   const es = match?.summary.enemy;
   const diff = match?.summary.rating_diff ?? 0;
-  // Map rating diff (-3..+3) onto the edge meter; centre = even.
   const meterPct = Math.max(4, Math.min(96, 50 + (diff / 3) * 46));
   const pathOk = pathStatus.valid && watcherActive;
+  const latestLog = logs[0] || null;
 
   return (
     <div ref={captureRef} className="flex flex-col h-full gap-2.5 p-3 overflow-hidden bg-[var(--bg-app)]">
-      {/* Toolbar: path / watcher status (always clickable, even mid-match) + realm. Doubles as a window drag zone. */}
-      <div data-tauri-drag-region className="chrome-safe-r flex items-center gap-2 min-h-[30px] -mt-0.5">
-        <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
-          <RadarIcon className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
-          <h1 data-tauri-drag-region className="text-[15px] font-bold tracking-tight shrink-0">
-            {zh ? "实时雷达" : "Live Radar"}
-          </h1>
-        </div>
-        <button
-          type="button"
-          onClick={onPickWowsFolder}
-          disabled={pathBusy}
-          className="pill min-w-0 max-w-[460px]"
-          style={{
-            color: pathOk ? "var(--success)" : "var(--warning)",
-            borderColor: `color-mix(in srgb, ${pathOk ? "var(--success)" : "var(--warning)"} 35%, transparent)`,
-            background: `color-mix(in srgb, ${pathOk ? "var(--success)" : "var(--warning)"} 8%, transparent)`,
-          }}
-          title={
-            (pathStatus.path ? `${pathStatus.path}\n` : "") +
-            (zh ? "点击选择 / 更换游戏目录" : "Click to choose / change the game folder")
-          }
-          aria-label={zh ? "选择游戏目录" : "Choose game folder"}
-        >
-          {pathBusy ? (
-            <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-          ) : (
-            <span className="relative flex w-1.5 h-1.5 shrink-0">
-              {pathOk && <span className="absolute inset-0 rounded-full bg-[var(--success)] opacity-60 animate-ping" />}
-              <span className="relative w-1.5 h-1.5 rounded-full" style={{ background: "currentColor" }} />
+      {/* Compact single-row toolbar (window drag region) */}
+      <div data-tauri-drag-region className="chrome-safe-r flex items-center gap-2 min-h-[30px]">
+        {pathStatus.valid && (
+          <button
+            type="button"
+            onClick={onPickWowsFolder}
+            disabled={pathBusy}
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+            title={
+              (pathStatus.path ? `${pathStatus.path}\n` : "") +
+              (zh ? "点击更换游戏目录" : "Click to change game folder")
+            }
+            aria-label={zh ? "游戏目录状态" : "Game folder status"}
+          >
+            {pathBusy ? (
+              <Loader2 className="w-3 h-3 animate-spin text-[var(--text-muted)]" />
+            ) : (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ background: pathOk ? "var(--success)" : "var(--warning)" }}
+              />
+            )}
+            <span className="font-medium">
+              {pathOk ? (zh ? "监听中" : "Watching") : zh ? "未监听" : "Idle"}
             </span>
-          )}
-          <span className="shrink-0">
-            {pathOk
-              ? zh
-                ? "游戏路径已设置 · 监听中"
-                : "Game path ready · watching"
-              : pathStatus.valid
-                ? zh
-                  ? "游戏路径已设置 · 监听未启动"
-                  : "Game path set · watcher idle"
-                : zh
-                  ? "未检测到游戏路径"
-                  : "Game path not set"}
-          </span>
-          {pathStatus.valid && pathStatus.path && (
-            <span className="font-mono font-normal text-[10.5px] opacity-75 truncate">{pathStatus.path}</span>
-          )}
-          <FolderOpen className="w-3 h-3 shrink-0 opacity-80" />
-        </button>
-        <div data-tauri-drag-region className="flex-1 self-stretch" />
+          </button>
+        )}
+
         <select
           value={realm}
           onChange={(e) => onChangeRealm(e.target.value as Realm)}
-          className="field py-1 font-semibold shrink-0"
-          title="NA / EU / ASIA (CN & RU unsupported)"
+          className="field !py-1 !px-2 text-[12px] font-medium shrink-0"
+          title="NA / EU / ASIA"
           aria-label={zh ? "服务器" : "Realm"}
         >
-          <option value="na">NA (美服)</option>
-          <option value="eu">EU (欧服)</option>
-          <option value="asia">ASIA (亚服)</option>
+          <option value="na">NA</option>
+          <option value="eu">EU</option>
+          <option value="asia">ASIA</option>
         </select>
+
+        <div data-tauri-drag-region className="flex-1 self-stretch" />
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={busy}
+            className="btn !px-2 !py-1"
+            title={zh ? "刷新对局" : "Refresh"}
+            aria-label={zh ? "刷新对局" : "Refresh"}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${busy ? "animate-spin" : ""}`} />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenReplay}
+            className="btn !px-2 !py-1"
+            title={zh ? "打开回放" : "Open Replay"}
+            aria-label={zh ? "打开回放" : "Open Replay"}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleScreenshot}
+            className="btn !px-2 !py-1"
+            title={zh ? "截图保存" : "Capture PNG"}
+            aria-label={zh ? "截图保存" : "Capture PNG"}
+          >
+            <Camera className="w-3.5 h-3.5" />
+          </button>
+
+          {/* View options popover */}
+          <div ref={viewMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setViewMenuOpen((v) => !v)}
+              aria-expanded={viewMenuOpen}
+              className="btn !px-2.5 !py-1"
+              data-testid="radar-view-menu-btn"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>{zh ? "视图" : "View"}</span>
+            </button>
+            {viewMenuOpen && (
+              <div
+                className="absolute right-0 mt-1.5 w-60 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-3 space-y-2.5 z-40"
+                style={{ boxShadow: "var(--shadow-popover)" }}
+              >
+                {[
+                  {
+                    label: zh ? "显示风格" : "Layout",
+                    value: displayStyle,
+                    set: (v: string) => setDisplayStyle(v as "mirror" | "standard"),
+                    opts: [
+                      ["mirror", zh ? "镜像" : "Mirror"],
+                      ["standard", zh ? "并排" : "Standard"],
+                    ],
+                  },
+                  {
+                    label: zh ? "排序" : "Sort",
+                    value: sortMode,
+                    set: (v: string) => setSortMode(v as RadarSortMode),
+                    opts: [
+                      ["class_tier_wr", zh ? "舰种 / 等级 / 胜率" : "Class / Tier / WR"],
+                      ["class_tier_rating", zh ? "舰种 / 等级 / 评分" : "Class / Tier / Rating"],
+                      ["rating_desc", zh ? "预测评分" : "Pred Rating"],
+                      ["wr_desc", zh ? "加权胜率" : "Weighted WR"],
+                    ],
+                  },
+                  {
+                    label: zh ? "玩家名称" : "Names",
+                    value: hideNames ? "hide" : "show",
+                    set: (v: string) => setHideNames(v === "hide"),
+                    opts: [
+                      ["show", zh ? "显示" : "Show"],
+                      ["hide", zh ? "隐藏" : "Hide"],
+                    ],
+                  },
+                  {
+                    label: zh ? "图表指标" : "Chart",
+                    value: chartMetric,
+                    set: (v: string) => setChartMetric(v as "wr" | "rating"),
+                    opts: [
+                      ["wr", zh ? "胜率" : "Win Rate"],
+                      ["rating", zh ? "评分" : "Rating"],
+                    ],
+                  },
+                ].map((ctl) => (
+                  <label key={ctl.label} className="block space-y-1">
+                    <span className="block text-[11px] font-medium text-[var(--text-muted)]">{ctl.label}</span>
+                    <select value={ctl.value} onChange={(e) => ctl.set(e.target.value)} className="field w-full !py-1 !px-2">
+                      {ctl.opts.map(([v, l]) => (
+                        <option key={v} value={v}>
+                          {l}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {pathNotice && (
@@ -801,37 +827,39 @@ export const LiveRadarView: React.FC<Props> = ({
         <WowsSetupPrompt lang={lang} onPick={onPickWowsFolder} busy={pathBusy} />
       )}
 
-      {/* Top Team Summary Strip matching 海猴雷达 */}
-      <div className="card shrink-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_clamp(260px,26%,360px)] items-stretch overflow-hidden">
+      {/* Clean Team Summary Strip (no gradients, no zero-count "可见 X · 隐藏 0") */}
+      <div
+        className="card shrink-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_clamp(240px,25%,340px)] items-stretch overflow-hidden"
+        data-testid="radar-summary-strip"
+      >
         {(["friendly", "enemy"] as const).map((side) => {
           const s = side === "friendly" ? fs : es;
+          const hiddenCount = s?.hidden_count ?? 0;
           return (
             <div
               key={side}
-              className="flex items-center justify-between gap-2 xl:gap-3 px-3 xl:px-4 py-1.5 xl:py-2 border-r border-[var(--border-color)] min-w-0"
-              style={{ background: `linear-gradient(90deg, var(--${side}-soft), transparent 55%)` }}
+              className="flex items-center justify-between gap-2 xl:gap-3 px-3 xl:px-4 py-2 border-r border-[var(--border-color)] min-w-0"
             >
-              <div className="min-w-0">
-                <div className="text-sm font-extrabold" style={{ color: `var(--${side})` }}>
-                  {side === "friendly" ? (zh ? "友方" : "Friendly") : zh ? "敌方" : "Enemy"}
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] tnum whitespace-nowrap">
-                  {s
-                    ? `${zh ? "可见" : "Obs"} ${s.observed_count} · ${zh ? "隐藏" : "Hid"} ${s.hidden_count}`
-                    : side === "friendly"
-                      ? zh
-                        ? "等待进入对局..."
-                        : "Waiting for match..."
-                      : "-"}
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="team-mark" data-side={side} />
+                <div className="min-w-0">
+                  <div className="text-[13px] font-semibold" style={{ color: `var(--${side})` }}>
+                    {side === "friendly" ? (zh ? "友方" : "Ally") : zh ? "敌方" : "Enemy"}
+                  </div>
+                  {hiddenCount > 0 && (
+                    <div className="meta num whitespace-nowrap">
+                      {hiddenCount} {zh ? "隐藏" : "hidden"}
+                    </div>
+                  )}
                 </div>
               </div>
               <div className="flex items-center gap-2.5 xl:gap-3.5 shrink-0">
-                <TeamStat label={zh ? "账号" : "Acct WR"} value={s ? `${s.avg_account_wr.toFixed(2)}%` : "-"} />
-                <TeamStat label={zh ? "加权" : "Weighted"} value={s ? `${s.avg_weighted_wr.toFixed(2)}%` : "-"} />
-                <TeamStat label={zh ? "场次" : "Battles"} value={s ? s.avg_battles.toFixed(0) : "-"} />
-                <div className="text-center pl-2.5 xl:pl-3 border-l border-[var(--border-color)]">
-                  <div className="text-[10px] text-[var(--text-muted)] whitespace-nowrap">{zh ? "成分均分" : "Pred 0-10"}</div>
-                  <div className="text-lg font-black tnum leading-tight" style={{ color: `var(--${side})` }}>
+                <TeamStat label={zh ? "账号" : "WR"} value={s ? `${s.avg_account_wr.toFixed(1)}%` : "-"} />
+                <TeamStat label={zh ? "加权" : "W-WR"} value={s ? `${s.avg_weighted_wr.toFixed(1)}%` : "-"} />
+                <TeamStat label={zh ? "场次" : "Games"} value={s ? formatCompactBattles(s.avg_battles) : "-"} />
+                <div className="text-right pl-2.5 xl:pl-3 border-l border-[var(--border-color)]">
+                  <div className="text-[11px] text-[var(--text-muted)] whitespace-nowrap">{zh ? "均分" : "Avg"}</div>
+                  <div className="text-[20px] font-bold num leading-tight" style={{ color: `var(--${side})` }}>
                     {s?.avg_predicted_rating?.toFixed(2) ?? "-"}
                   </div>
                 </div>
@@ -840,44 +868,39 @@ export const LiveRadarView: React.FC<Props> = ({
           );
         })}
 
-        <div className="flex items-center justify-between gap-3 px-3 xl:px-4 py-1.5 xl:py-2 min-w-0">
+        <div className="flex items-center px-3 xl:px-4 py-2 min-w-0">
           <div className="min-w-0 flex-1">
             {match ? (
               <>
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-xs font-bold truncate" style={{ color: edgeMeta.color }}>
+                  <span className="text-[12px] font-semibold truncate" style={{ color: edgeMeta.color }}>
                     {zh ? edgeMeta.zh : edgeMeta.en}
                   </span>
-                  <span className="text-xs font-bold tnum shrink-0" style={{ color: edgeMeta.color }}>
+                  <span className="text-[12px] font-semibold num shrink-0" style={{ color: edgeMeta.color }}>
                     {diff >= 0 ? "+" : ""}
                     {diff.toFixed(2)}
                   </span>
                 </div>
-                <div
-                  className="relative mt-1.5 h-1.5 rounded-full"
-                  style={{ background: "linear-gradient(90deg, var(--enemy), var(--border-color) 50%, var(--friendly))" }}
-                >
+                <div className="relative mt-1.5 h-1.5 rounded-full bg-[var(--bg-subtle)]">
+                  <div className="absolute left-1/2 top-0 bottom-0 w-px bg-[var(--border-color)]" />
                   <span
-                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full border-2 border-[var(--bg-surface)] shadow transition-[left] duration-500"
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full border-2 border-[var(--bg-surface)] transition-[left] duration-500"
                     style={{ left: `${meterPct}%`, background: edgeMeta.color }}
                   />
                 </div>
-                <div className="mt-1 text-[10.5px] text-[var(--text-muted)] truncate">
+                <div className="mt-1 meta truncate">
                   {match.map_display_name || match.map_name} · {match.match_group}
                 </div>
               </>
             ) : (
-              <div className="text-xs text-[var(--text-muted)] leading-relaxed">
-                <div className="font-semibold text-[var(--text-secondary)]">{zh ? "等待对局" : "No active match"}</div>
-                {zh ? "进入战斗后自动显示双方实力对比" : "Team edge appears once a battle loads"}
-              </div>
+              <div className="text-[12px] text-[var(--text-muted)]">{zh ? "等待对局" : "Waiting for match"}</div>
             )}
           </div>
         </div>
       </div>
 
-      {/* Main Split Workspace: Friendly Table | Enemy Table | Right Analytics Panel (dynamic scaling, zero scrolling) */}
-      <div className="flex-1 min-h-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_clamp(260px,26%,360px)] gap-2.5 overflow-hidden">
+      {/* Main Split Workspace */}
+      <div className="flex-1 min-h-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_clamp(240px,25%,340px)] gap-2.5 overflow-hidden">
         {/* Friendly Roster */}
         <div className="card flex flex-col min-h-0 overflow-hidden">
           {renderTableHeader("friendly", false)}
@@ -886,19 +909,7 @@ export const LiveRadarView: React.FC<Props> = ({
               renderTeamTable(friendlyRows, false)
             ) : (
               <div className="empty-state h-full">
-                <div className="empty-state-icon relative overflow-hidden">
-                  <div
-                    className="absolute inset-0 radar-sweep"
-                    style={{ background: "conic-gradient(from 0deg, transparent 0 75%, var(--accent-soft) 100%)" }}
-                  />
-                  <RadarIcon className="w-5 h-5 relative" />
-                </div>
-                <div className="font-semibold text-[var(--text-secondary)]">{zh ? "等待战斗开始" : "Waiting for battle"}</div>
-                <div className="max-w-[260px] leading-relaxed">
-                  {zh
-                    ? "进入战斗加载界面后将自动监听 tempArenaInfo.json，或点击右下角「录像」加载历史录像。"
-                    : "Enter a battle to auto-detect tempArenaInfo.json, or click Replay in the bottom-right corner."}
-                </div>
+                <span>{zh ? "等待对局" : "Waiting for match"}</span>
               </div>
             )}
           </div>
@@ -912,93 +923,18 @@ export const LiveRadarView: React.FC<Props> = ({
               renderTeamTable(enemyRows, displayStyle === "mirror")
             ) : (
               <div className="empty-state h-full">
-                <div className="empty-state-icon" style={{ background: "var(--enemy-soft)", color: "var(--enemy)" }}>
-                  <Users className="w-5 h-5" />
-                </div>
-                <div>{zh ? "暂无敌方阵容数据" : "No enemy roster loaded"}</div>
+                <span>{zh ? "等待对局" : "Waiting for match"}</span>
               </div>
             )}
           </div>
         </div>
 
-        {/* Right Analytics Sidebar matching 海猴雷达 */}
-        <div className="flex flex-col gap-2 min-h-0 overflow-y-auto pr-0.5">
-          <div className="card shrink-0 grid grid-cols-2 gap-x-2 gap-y-1.5 p-2 text-xs">
-            {[
-              {
-                label: zh ? "显示风格" : "Layout",
-                value: displayStyle,
-                set: (v: string) => setDisplayStyle(v as "mirror" | "standard"),
-                opts: [
-                  ["mirror", zh ? "镜像" : "Mirror"],
-                  ["standard", zh ? "并排" : "Standard"],
-                ],
-              },
-              {
-                label: zh ? "排序方式" : "Sort",
-                value: sortMode,
-                set: (v: string) => setSortMode(v as RadarSortMode),
-                opts: [
-                  ["class_tier_wr", zh ? "舰种/等级/胜率↓" : "Class/Tier/WR↓"],
-                  ["class_tier_rating", zh ? "舰种/等级/评分↓" : "Class/Tier/Rating↓"],
-                  ["rating_desc", zh ? "预测评分↓" : "Pred Rating↓"],
-                  ["wr_desc", zh ? "加权胜率↓" : "Weighted WR↓"],
-                ],
-              },
-              {
-                label: zh ? "玩家名称" : "Names",
-                value: hideNames ? "hide" : "show",
-                set: (v: string) => setHideNames(v === "hide"),
-                opts: [
-                  ["show", zh ? "显示" : "Show"],
-                  ["hide", zh ? "隐藏（直播模式）" : "Hide (Streamer)"],
-                ],
-              },
-              {
-                label: zh ? "统计图指标" : "Chart",
-                value: chartMetric,
-                set: (v: string) => setChartMetric(v as "wr" | "rating"),
-                opts: [
-                  ["wr", zh ? "折线图: 胜率↑" : "Line: Win Rate↑"],
-                  ["rating", zh ? "折线图: 预测评分↑" : "Line: Pred Rating↑"],
-                ],
-              },
-            ].map((ctl) => (
-              <label key={ctl.label} className="block min-w-0">
-                <span className="block text-[10px] font-semibold text-[var(--text-muted)] mb-0.5 truncate">{ctl.label}</span>
-                <select value={ctl.value} onChange={(e) => ctl.set(e.target.value)} className="field w-full py-1 px-2">
-                  {ctl.opts.map(([v, l]) => (
-                    <option key={v} value={v}>
-                      {l}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ))}
-          </div>
-
-          {/* Chart 1: Sorted Team Line Chart */}
-          <div className="card p-2.5 flex-[3] min-h-[100px] flex flex-col overflow-hidden">
-            <div className="shrink-0 flex items-center justify-between gap-2 mb-1">
-              <div className="text-[11px] font-semibold text-[var(--text-secondary)] truncate">
-                {chartMetric === "wr"
-                  ? zh
-                    ? "双方加权胜率排序对比（仅可见玩家）"
-                    : "Sorted Weighted WR (Observed Only)"
-                  : zh
-                    ? "双方 0-10 预测评分排序对比（仅可见玩家）"
-                    : "Sorted 0-10 Predicted Rating (Observed)"}
-              </div>
-              <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)] shrink-0">
-                <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-0.5 rounded" style={{ background: tokens.friendly }} />
-                  {zh ? "友方" : "Ally"}
-                </span>
-                <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-0.5 rounded" style={{ background: tokens.enemy }} />
-                  {zh ? "敌方" : "Enemy"}
-                </span>
-              </div>
+        {/* Right Analytics Sidebar */}
+        <div className="flex flex-col gap-2 min-h-0 overflow-y-auto">
+          {/* Chart 1: Sorted Comparison */}
+          <div className="card p-2.5 flex-[3] min-h-[110px] flex flex-col overflow-hidden">
+            <div className="shrink-0 section-label mb-1">
+              {chartMetric === "wr" ? (zh ? "胜率" : "Win Rate") : zh ? "评分" : "Rating"}
             </div>
             <div className="flex-1 min-h-0">
               <ResponsiveContainer width="100%" height="100%">
@@ -1017,9 +953,9 @@ export const LiveRadarView: React.FC<Props> = ({
                     dataKey="friendly"
                     name={zh ? "友方" : "Ally"}
                     stroke={tokens.friendly}
-                    strokeWidth={2.2}
-                    dot={{ r: 2.6, fill: tokens.friendly, strokeWidth: 0 }}
-                    activeDot={{ r: 4 }}
+                    strokeWidth={2}
+                    dot={{ r: 2.2, fill: tokens.friendly, strokeWidth: 0 }}
+                    activeDot={{ r: 3.5 }}
                     isAnimationActive={false}
                   />
                   <Line
@@ -1027,9 +963,9 @@ export const LiveRadarView: React.FC<Props> = ({
                     dataKey="enemy"
                     name={zh ? "敌方" : "Enemy"}
                     stroke={tokens.enemy}
-                    strokeWidth={2.2}
-                    dot={{ r: 2.6, fill: tokens.enemy, strokeWidth: 0 }}
-                    activeDot={{ r: 4 }}
+                    strokeWidth={2}
+                    dot={{ r: 2.2, fill: tokens.enemy, strokeWidth: 0 }}
+                    activeDot={{ r: 3.5 }}
                     isAnimationActive={false}
                   />
                 </LineChart>
@@ -1037,24 +973,12 @@ export const LiveRadarView: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Chart 2: Smooth KDE Density Distribution */}
-          <div className="card p-2.5 flex-[2] min-h-[78px] flex flex-col overflow-hidden">
-            <div className="shrink-0 text-[11px] font-semibold text-[var(--text-secondary)] mb-1 truncate">
-              {zh ? "双方实力核密度分布 (KDE)" : "Team Skill Density (KDE)"}
-            </div>
+          {/* Chart 2: KDE Density (flat 12% fills, no linearGradient) */}
+          <div className="card p-2.5 flex-[2] min-h-[90px] flex flex-col overflow-hidden">
+            <div className="shrink-0 section-label mb-1">{zh ? "分布 (KDE)" : "Density (KDE)"}</div>
             <div className="flex-1 min-h-0">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={kdeSeries} margin={{ top: 4, right: 8, left: 8, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="kde-friendly" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor={tokens.friendly} stopOpacity={0.35} />
-                      <stop offset="100%" stopColor={tokens.friendly} stopOpacity={0.02} />
-                    </linearGradient>
-                    <linearGradient id="kde-enemy" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor={tokens.enemy} stopOpacity={0.32} />
-                      <stop offset="100%" stopColor={tokens.enemy} stopOpacity={0.02} />
-                    </linearGradient>
-                  </defs>
                   <XAxis dataKey="x" tick={axisTick} axisLine={{ stroke: tokens.chartGrid }} tickLine={false} />
                   <YAxis hide />
                   <Tooltip {...tooltip} />
@@ -1063,8 +987,9 @@ export const LiveRadarView: React.FC<Props> = ({
                     dataKey="friendly"
                     name={zh ? "友方" : "Ally"}
                     stroke={tokens.friendly}
-                    fill="url(#kde-friendly)"
-                    strokeWidth={2}
+                    fill={tokens.friendly}
+                    fillOpacity={0.12}
+                    strokeWidth={1.8}
                     isAnimationActive={false}
                   />
                   <Area
@@ -1072,8 +997,9 @@ export const LiveRadarView: React.FC<Props> = ({
                     dataKey="enemy"
                     name={zh ? "敌方" : "Enemy"}
                     stroke={tokens.enemy}
-                    fill="url(#kde-enemy)"
-                    strokeWidth={2}
+                    fill={tokens.enemy}
+                    fillOpacity={0.12}
+                    strokeWidth={1.8}
                     isAnimationActive={false}
                   />
                 </AreaChart>
@@ -1081,91 +1007,68 @@ export const LiveRadarView: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Copyable Tactical Briefing Box */}
-          <div className="card p-2.5 flex-[2] min-h-[86px] flex flex-col overflow-hidden">
+          {/* Copyable Tactical Callout */}
+          <div className="card p-2.5 flex-[2] min-h-[90px] flex flex-col overflow-hidden">
             <div className="shrink-0 flex items-center justify-between mb-1">
-              <span className="text-[11px] font-semibold text-[var(--text-secondary)] truncate">
-                {zh ? "局内战情播报（可复制）" : "Tactical Callout (Chat-Ready)"}
-              </span>
+              <span className="section-label">{zh ? "播报" : "Callout"}</span>
               <button
+                type="button"
                 onClick={handleCopyBriefing}
                 disabled={!briefing}
-                className="btn py-0.5 px-2 text-[11px] shrink-0"
-                style={copied ? { color: "var(--success)", borderColor: "var(--success)" } : undefined}
+                className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-40 transition-colors"
+                style={copied ? { color: "var(--success)" } : undefined}
+                title={copied ? (zh ? "已复制" : "Copied") : zh ? "复制" : "Copy"}
+                aria-label={zh ? "复制播报" : "Copy callout"}
               >
-                <Copy className="w-3 h-3" />
-                {copied ? (zh ? "已复制" : "Copied") : zh ? "复制" : "Copy"}
+                <Copy className="w-3.5 h-3.5" />
               </button>
             </div>
             <textarea
               readOnly
               value={briefing}
-              placeholder={zh ? "加载对局后自动生成上等马/下等马/隐藏马播报..." : "Tactical summary appears when a match loads..."}
-              className="field w-full flex-1 min-h-0 resize-none p-2 leading-relaxed"
+              className="field w-full flex-1 min-h-0 resize-none p-2 leading-relaxed text-[12px]"
             />
           </div>
         </div>
       </div>
 
-      {/* Bottom row: activity log under the team tables, action dock under the side panel (same column grid). */}
-      <div className="shrink-0 grid grid-cols-[minmax(0,1fr)_clamp(260px,26%,360px)] gap-2.5 items-stretch">
-        <div className="card h-[84px] min-w-0 flex flex-col overflow-hidden text-[11px]">
-          <div className="flex items-center gap-1.5 px-2.5 py-1 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[10.5px] font-semibold text-[var(--text-muted)]">
-            <ScrollText className="w-3 h-3" />
-            {zh ? "运行日志" : "Activity Log"}
-            {busy && <RefreshCw className="w-3 h-3 animate-spin text-[var(--accent-text)] ml-auto" />}
+      {/* Expandable 1-line Activity Status Bar */}
+      <div className="card shrink-0 overflow-hidden text-[11px]">
+        <button
+          type="button"
+          onClick={() => setLogExpanded((v) => !v)}
+          aria-expanded={logExpanded}
+          className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+        >
+          {busy && <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />}
+          {latestLog ? (
+            <>
+              <span className="font-mono text-[var(--text-muted)] shrink-0">{latestLog.time.slice(11)}</span>
+              <span className="truncate text-[var(--text-secondary)] flex-1">{latestLog.message}</span>
+            </>
+          ) : (
+            <span className="text-[var(--text-muted)] flex-1">{zh ? "就绪" : "Ready"}</span>
+          )}
+          {logs.length > 1 && (
+            <span className="text-[var(--text-muted)] shrink-0 inline-flex items-center">
+              {logExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+            </span>
+          )}
+        </button>
+        {logExpanded && logs.length > 0 && (
+          <div className="max-h-36 overflow-y-auto border-t border-[var(--border-color)] px-3 py-1.5 space-y-0.5">
+            {logs.map((l, i) => (
+              <div key={i} className="flex gap-2 text-[11px]">
+                <span className="font-mono text-[var(--text-muted)] shrink-0">{l.time.slice(11)}</span>
+                <span className={i === 0 ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}>
+                  {l.message}
+                </span>
+              </div>
+            ))}
           </div>
-          <div className="flex-1 overflow-y-auto">
-            {logs.length === 0 ? (
-              <div className="px-2.5 py-1.5 text-[var(--text-muted)]">{zh ? "暂无日志" : "No activity yet"}</div>
-            ) : (
-              <table className="w-full">
-                <tbody>
-                  {logs.map((l, i) => (
-                    <tr key={i} className={i === 0 ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}>
-                      <td className="pl-2.5 pr-2 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)] whitespace-nowrap align-top w-[1%]">
-                        {l.time.slice(11)}
-                      </td>
-                      <td className="pr-2.5 py-0.5">{l.message}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </div>
-
-        <div className="card h-[84px] p-2 flex flex-col gap-1.5">
-          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))_auto] gap-1.5 flex-1 min-h-0">
-            <button onClick={onRefresh} disabled={busy} className="btn radar-action" title={zh ? "刷新对局数据" : "Refresh match data"}>
-              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${busy ? "animate-spin" : ""}`} />
-              <span className="truncate">{zh ? "刷新" : "Refresh"}</span>
-            </button>
-            <button onClick={onOpenReplay} className="btn radar-action" title={zh ? "打开历史录像" : "Open a replay file"}>
-              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{zh ? "录像" : "Replay"}</span>
-            </button>
-            <button onClick={handleScreenshot} className="btn radar-action" title={zh ? "截图保存" : "Save PNG"}>
-              <Camera className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{zh ? "截图" : "Capture"}</span>
-            </button>
-            <button
-              onClick={onOpenSettings}
-              className="btn radar-action w-[30px] !px-0"
-              title={zh ? "设置" : "Settings"}
-              aria-label={zh ? "设置" : "Settings"}
-            >
-              <Settings className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <button onClick={onOpenPostGame} className="btn btn-primary radar-action w-full flex-1 min-h-0">
-            <Trophy className="w-3.5 h-3.5" />
-            {zh ? "战后总结" : "Post-Game"}
-          </button>
-        </div>
+        )}
       </div>
 
-      {/* Player Rating Breakdown Drawer */}
       <PlayerBreakdownDrawer
         player={selectedPlayer}
         mode="pregame"

@@ -5,6 +5,7 @@ import {
   HISTORY_RAIL_MIN_WIDTH,
   SIDE_BY_SIDE_MIN_WIDTH,
   areAllRowsExpanded,
+  coverageExceptions,
   damageBreakdownTitle,
   formatFragsLabel,
   formatSurvivalCell,
@@ -107,14 +108,14 @@ describe("resolveBoardDensity & container thresholds", () => {
 describe("sliceVisibleTags", () => {
   const tags = ["mvp", "damage_king", "reaper", "tank", "survivor"];
 
-  it("caps tags at 3 in wide mode and 2 in medium/narrow modes", () => {
-    expect(maxTagsForDensity("wide")).toBe(3);
+  it("caps tags at 2 across all densities", () => {
+    expect(maxTagsForDensity("wide")).toBe(2);
     expect(maxTagsForDensity("medium")).toBe(2);
     expect(maxTagsForDensity("narrow")).toBe(2);
 
     expect(sliceVisibleTags(tags, "wide", false)).toEqual({
-      visible: ["mvp", "damage_king", "reaper"],
-      hiddenCount: 2,
+      visible: ["mvp", "damage_king"],
+      hiddenCount: 3,
       canExpand: true,
       canCollapse: false,
     });
@@ -231,5 +232,45 @@ describe("cell formatting helpers", () => {
     const sunk = makePlayer({ post_source: "replay", actual_survived: false, actual_life_time_sec: 485 });
     expect(formatSurvivalCell(sunk, true)).toBe("8:05");
     expect(formatSurvivalCell(sunk, false, true)).toBe("8:05");
+  });
+});
+
+describe("coverageExceptions", () => {
+  it("returns empty array for a 24/24 exact match and only non-zero exceptions otherwise", () => {
+    expect(
+      coverageExceptions(
+        {
+          total_humans: 24,
+          exact_count: 24,
+          diluted_count: 0,
+          hidden_count: 0,
+          pending_count: 0,
+          unresolved_count: 0,
+          unsupported_mode: false,
+          coverage_pct: 100,
+        },
+        true
+      )
+    ).toEqual([]);
+
+    expect(
+      coverageExceptions(
+        {
+          total_humans: 24,
+          exact_count: 20,
+          diluted_count: 1,
+          hidden_count: 2,
+          pending_count: 1,
+          unresolved_count: 0,
+          unsupported_mode: false,
+          coverage_pct: 83,
+        },
+        true
+      )
+    ).toEqual([
+      { key: "diluted", label: "多局稀释", n: 1 },
+      { key: "pending", label: "等待", n: 1 },
+      { key: "hidden", label: "隐藏", n: 2 },
+    ]);
   });
 });

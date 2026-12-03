@@ -17,9 +17,9 @@ interface Props {
 }
 
 const POOL_META: Array<{ key: PoolKey; titleZh: string; titleEn: string; accent: string }> = [
-  { key: "rare", titleZh: "X 级与稀有战舰池", titleEn: "Tier X & Rare Pool", accent: "#d97706" },
-  { key: "uncommon", titleZh: "VIII–IX 级战舰池", titleEn: "Tier VIII–IX Pool", accent: "#0284c7" },
-  { key: "common", titleZh: "V–VII 级战舰池", titleEn: "Tier V–VII Pool", accent: "#0d9488" },
+  { key: "rare", titleZh: "X 级与稀有战舰池", titleEn: "Tier X & Rare Pool", accent: "var(--warning)" },
+  { key: "uncommon", titleZh: "VIII–IX 级战舰池", titleEn: "Tier VIII–IX Pool", accent: "var(--accent)" },
+  { key: "common", titleZh: "V–VII 级战舰池", titleEn: "Tier V–VII Pool", accent: "var(--friendly)" },
 ];
 
 export const SantaPoolTab: React.FC<Props> = ({

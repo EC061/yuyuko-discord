@@ -604,17 +604,9 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
       <div className="p-5 space-y-4 max-w-[1200px] mx-auto">
         {/* Header */}
         <div data-tauri-drag-region className="chrome-safe-r flex items-center justify-between gap-3 animate-in">
-          <div data-tauri-drag-region className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center">
-              <ShieldCheck className="w-4.5 h-4.5" />
-            </div>
-            <div>
-              <h1 className="text-[17px] font-bold tracking-tight leading-tight">{zh ? "管理后台" : "Admin Console"}</h1>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                {zh ? "用户审批、会话、邀请码与审计日志" : "Approvals, sessions, invite codes and audit log"}
-              </p>
-            </div>
-          </div>
+          <h1 data-tauri-drag-region className="text-[20px] font-semibold tracking-tight leading-tight">
+            {zh ? "管理后台" : "Admin Console"}
+          </h1>
           <button type="button" className="btn" onClick={refreshAll} disabled={usersLoading}>
             <RefreshCw className={`w-3.5 h-3.5 ${usersLoading ? "animate-spin" : ""}`} />
             {zh ? "刷新" : "Refresh"}
@@ -624,14 +616,12 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         {/* KPI cards */}
         <div className="grid grid-cols-3 xl:grid-cols-6 gap-3">
           {kpis.map((k) => (
-            <div key={k.label} className="card p-3.5 flex flex-col gap-2 min-w-0">
+            <div key={k.label} className="card p-3.5 flex flex-col gap-1.5 min-w-0">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] font-medium text-[var(--text-muted)] truncate">{k.label}</span>
-                <span className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0" style={toneStyle(k.tone)}>
-                  {k.icon}
-                </span>
+                <span className="meta truncate">{k.label}</span>
+                <span className="text-[var(--text-muted)] shrink-0">{k.icon}</span>
               </div>
-              <div className={typeof k.value === "string" ? "text-[15px] font-bold tracking-tight truncate" : "kpi-value"}>
+              <div className={typeof k.value === "string" ? "text-[15px] font-semibold tracking-tight truncate" : "kpi-value"}>
                 {k.value === undefined || k.value === null ? (
                   <span className="inline-block w-10 h-5 rounded bg-[var(--bg-subtle)] animate-pulse align-middle" />
                 ) : typeof k.value === "number" ? (
