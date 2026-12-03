@@ -208,8 +208,65 @@ describe("PostGameSpotlight AI Review", () => {
     await act(async () => {
       fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
     });
-    expect(screen.getByText("AI review unavailable")).toBeTruthy();
+    expect(screen.getByText("AI review not enabled")).toBeTruthy();
     expect(screen.queryByText("Minotaur carries with radar ambushes")).toBeNull();
+  });
+
+  it("restarts polling when clicking Refresh after timeout and still pending", async () => {
+    vi.useFakeTimers();
+    const selfP = mkPlayer();
+    const pendingRes = {
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "pending", generator_kind: "none", summary: null }),
+    };
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 202,
+      ok: true,
+      body: mkResp({ status: "pending", generator_kind: "none", summary: null }),
+    });
+    // Exhaust all 36 poll attempts + 1 pending Refresh GET, then resolve ready on the resumed poll
+    vi.mocked(getPlayerPostGameSummary)
+      .mockResolvedValue(pendingRes);
+
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+
+    // Advance past 36 poll attempts (37 * 3500ms) so timeout triggers
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(37 * 3600);
+    });
+    expect(screen.getByText("Refresh")).toBeTruthy();
+
+    // Refresh GET still returns pending, then next poll returns ready
+    vi.mocked(getPlayerPostGameSummary)
+      .mockResolvedValueOnce(pendingRes)
+      .mockResolvedValueOnce({
+        status: 200,
+        ok: true,
+        body: mkResp({ status: "ready", generator_kind: "llm" }),
+      });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+    expect(screen.getByText("Generating…")).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3600);
+    });
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
   });
 
   it("shows fallback review with Fallback badge only when endpoint failed (failed_cooldown)", async () => {
@@ -264,7 +321,9 @@ describe("PostGameSpotlight AI Review", () => {
       />
     );
 
+    const whyArea = screen.getByTestId("spotlight-why-SelfPlayer");
     const aiBtn = screen.getByTestId("spotlight-ai-review-SelfPlayer");
+    expect(whyArea.contains(aiBtn)).toBe(false);
     fireEvent.keyDown(aiBtn, { key: "Enter" });
     await act(async () => {
       fireEvent.click(aiBtn);
@@ -272,12 +331,13 @@ describe("PostGameSpotlight AI Review", () => {
     expect(onOpenBreakdown).not.toHaveBeenCalled();
 
     const backBtn = screen.getByTestId("spotlight-ai-back-SelfPlayer");
+    expect(whyArea.contains(backBtn)).toBe(false);
     fireEvent.keyDown(backBtn, { key: "Enter" });
     fireEvent.click(backBtn);
     expect(onOpenBreakdown).not.toHaveBeenCalled();
 
     // Clicking the card stats body itself still opens the breakdown drawer
-    fireEvent.click(screen.getByTestId("spotlight-why-SelfPlayer"));
+    fireEvent.click(whyArea);
     expect(onOpenBreakdown).toHaveBeenCalledTimes(1);
   });
 

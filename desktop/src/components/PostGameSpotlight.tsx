@@ -178,9 +178,10 @@ function SpotlightCard({
 
   const [aiByLang, setAiByLang] = useState<Partial<Record<Lang, PostGameSummaryResponse>>>({});
   const [reviewView, setReviewView] = useState<"short" | "ai">("short");
+  const [pollNonce, setPollNonce] = useState(0);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiTimedOut, setAiTimedOut] = useState(false);
-  const [aiUnavailable, setAiUnavailable] = useState(false);
+  const [aiUnavailable, setAiUnavailable] = useState<null | "disabled" | "temporarily_unavailable">(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [showTip, setShowTip] = useState(false);
   const reqGenRef = useRef(0);
@@ -197,7 +198,7 @@ function SpotlightCard({
     setReviewView("short");
     setAiLoading(false);
     setAiTimedOut(false);
-    setAiUnavailable(false);
+    setAiUnavailable(null);
     setAiError(null);
     setShowTip(false);
   }, [matchId, p.account_id]);
@@ -213,7 +214,7 @@ function SpotlightCard({
     });
     setAiLoading(false);
     setAiTimedOut(false);
-    setAiUnavailable(false);
+    setAiUnavailable(null);
     setAiError(null);
     setShowTip(false);
   }, [lang]);
@@ -255,13 +256,23 @@ function SpotlightCard({
               delete next[targetLang];
               return next;
             });
-            setAiUnavailable(true);
+            setAiUnavailable(res.body.llm_enabled === false ? "disabled" : "temporarily_unavailable");
             setAiLoading(false);
             setAiTimedOut(false);
             return;
           } else if (hasDisplayableReview(res.body)) {
             setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
             setReviewView("ai");
+            setAiLoading(false);
+            setAiTimedOut(false);
+            return;
+          } else {
+            setAiByLang((prev) => {
+              const next = { ...prev };
+              delete next[targetLang];
+              return next;
+            });
+            setAiError(targetLang === "zh" ? "AI 复盘获取失败，请稍后重试。" : "Failed to load AI review — please retry.");
             setAiLoading(false);
             setAiTimedOut(false);
             return;
@@ -280,7 +291,7 @@ function SpotlightCard({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [aiResp?.status, matchId, p.account_id, lang]);
+  }, [aiResp?.status, pollNonce, matchId, p.account_id, lang]);
 
   const handleSwitchView = (next: "short" | "ai") => {
     setShowTip(false);
@@ -295,7 +306,7 @@ function SpotlightCard({
     const targetLang = lang;
     setAiLoading(true);
     setAiTimedOut(false);
-    setAiUnavailable(false);
+    setAiUnavailable(null);
     setAiError(null);
     try {
       const res = refreshOnly
@@ -322,10 +333,16 @@ function SpotlightCard({
       }
       if (res.body.status === "pending") {
         setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+        setPollNonce((n) => n + 1);
         return;
       }
       if (isLlmUnavailableResponse(res.body)) {
-        setAiUnavailable(true);
+        setAiByLang((prev) => {
+          const next = { ...prev };
+          delete next[targetLang];
+          return next;
+        });
+        setAiUnavailable(res.body.llm_enabled === false ? "disabled" : "temporarily_unavailable");
         setAiLoading(false);
         return;
       }
@@ -372,6 +389,7 @@ function SpotlightCard({
       <div
         role={resolved ? "button" : undefined}
         tabIndex={resolved ? 0 : undefined}
+        aria-label={resolved ? (zh ? `查看 ${p.nickname} 评分明细` : `Open ${p.nickname} breakdown`) : undefined}
         onClick={resolved ? () => onOpenBreakdown(p) : undefined}
         onKeyDown={
           resolved
@@ -687,9 +705,14 @@ function SpotlightCard({
                   )
                 )}
               </div>
-              {aiUnavailable && (
+              {aiUnavailable === "disabled" && (
                 <p className="text-[11px] text-[var(--text-muted)]">
-                  {zh ? "AI 复盘未启用" : "AI review unavailable"}
+                  {zh ? "AI 复盘未启用" : "AI review not enabled"}
+                </p>
+              )}
+              {aiUnavailable === "temporarily_unavailable" && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "AI 复盘暂不可用，请稍后重试。" : "AI review temporarily unavailable — please retry later."}
                 </p>
               )}
               {aiTimedOut && (
