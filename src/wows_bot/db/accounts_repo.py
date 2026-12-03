@@ -13,7 +13,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from wows_bot.config import Realm
+from wows_bot.db.history_codec import decode_history, encode_history, split_radar_players
 from wows_bot.db.schema import DatabaseManager
+
+# Keep owner checks and the shared payload lookup in the same SQLite statement.
+_LIVE_MATCH_COLUMNS = """
+    live_matches.*,
+    (SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared_players
+"""
 
 
 class AccountConflictError(ValueError):
@@ -1662,8 +1669,8 @@ class AccountsRepository:
     ) -> dict[str, Any] | None:
         conn = tx if tx is not None else self.db
         rows = conn.query(
-            """
-            SELECT * FROM live_matches
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
             WHERE owner_account_id = ? AND ingest_idempotency_key = ?
             """,
             [owner_account_id, ingest_idempotency_key],
@@ -1675,8 +1682,8 @@ class AccountsRepository:
     ) -> dict[str, Any] | None:
         cutoff = int(time.time()) - within_seconds
         rows = self.db.query(
-            """
-            SELECT * FROM live_matches
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
             WHERE correlation_key = ? AND started_at >= ?
             ORDER BY updated_at DESC LIMIT 1
             """,
@@ -1694,14 +1701,17 @@ class AccountsRepository:
             )
             if not owner_exists:
                 return
+            players_payload, shared_key = self._radar_players_payload(
+                cur_tx, match.get("players") or [], match["realm"], match.get("coverage") or {}
+            )
             cur_tx.execute(
                 """
                 INSERT INTO live_matches (
                     id, owner_account_id, ingest_idempotency_key, correlation_key, realm,
                     map_name, map_display_name, match_group, game_logic, started_at,
                     ended_at, deadline_at, status, outcome, rating_model_version,
-                    coverage_json, summary_json, players_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    coverage_json, summary_json, players_json, created_at, updated_at, shared_players_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     ended_at = excluded.ended_at,
                     deadline_at = excluded.deadline_at,
@@ -1711,6 +1721,7 @@ class AccountsRepository:
                     coverage_json = excluded.coverage_json,
                     summary_json = excluded.summary_json,
                     players_json = excluded.players_json,
+                    shared_players_key = excluded.shared_players_key,
                     updated_at = excluded.updated_at
                 """,
                 [
@@ -1731,9 +1742,10 @@ class AccountsRepository:
                     match.get("rating_model_version", "v1"),
                     json.dumps(match.get("coverage") or {}, separators=(",", ":")),
                     json.dumps(match.get("summary") or {}, separators=(",", ":")),
-                    json.dumps(match.get("players") or [], separators=(",", ":")),
+                    players_payload,
                     int(match.get("created_at") or now),
                     now,
+                    shared_key,
                 ],
             )
 
@@ -1742,6 +1754,34 @@ class AccountsRepository:
         else:
             with self.db.transaction() as new_tx:
                 _write(new_tx)
+
+    def _radar_players_payload(
+        self, tx: Any, players: list[dict[str, Any]], realm: str, coverage: dict[str, Any]
+    ) -> tuple[str | bytes, str | None]:
+        if not self.dbm.compact_history:
+            return encode_history(players, compact=False), None
+        arena_id = int(coverage.get("replay_arena_unique_id") or 0)
+        split = split_radar_players(players, realm, arena_id) if arena_id > 0 else None
+        if split is None:
+            return encode_history(players, compact=True), None
+
+        key, shared, local = split
+        tx.execute(
+            "INSERT INTO radar_shared_players (key, players_blob) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+            [key, encode_history(shared, compact=True)],
+        )
+        return encode_history(local, compact=True), key
+
+    def compact_live_match(self, tx: Any, row: dict[str, Any]) -> None:
+        if row["shared_players_key"] is not None or isinstance(row["players_json"], bytes):
+            return
+        players, key = self._radar_players_payload(
+            tx, decode_history(row["players_json"]), row["realm"], json.loads(row["coverage_json"])
+        )
+        tx.execute(
+            "UPDATE live_matches SET players_json = ?, shared_players_key = ? WHERE rowid = ?",
+            [players, key, row["history_rowid"]],
+        )
 
     def upsert_player_match_scores(self, rows: list[dict[str, Any]]) -> int:
         """Persist normalized public score fields for each player and match."""
@@ -1861,20 +1901,20 @@ class AccountsRepository:
     ) -> dict[str, Any] | None:
         conn = tx if tx is not None else self.db
         rows = conn.query(
-            "SELECT * FROM live_matches WHERE id = ? AND owner_account_id = ?",
+            f"SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches WHERE id = ? AND owner_account_id = ?",
             [match_id, owner_account_id],
         )
         return self._decode_live_match(rows[0]) if rows else None
 
     def get_live_match_internal(self, match_id: str, *, tx: Any | None = None) -> dict[str, Any] | None:
         conn = tx if tx is not None else self.db
-        rows = conn.query("SELECT * FROM live_matches WHERE id = ?", [match_id])
+        rows = conn.query(f"SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches WHERE id = ?", [match_id])
         return self._decode_live_match(rows[0]) if rows else None
 
     def list_live_matches_for_owner(self, owner_account_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
         rows = self.db.query(
-            """
-            SELECT * FROM live_matches
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
             WHERE owner_account_id = ?
             ORDER BY started_at DESC, created_at DESC
             LIMIT ?
@@ -1888,8 +1928,8 @@ class AccountsRepository:
     ) -> list[dict[str, Any]]:
         conn = tx if tx is not None else self.db
         rows = conn.query(
-            """
-            SELECT * FROM live_matches
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
             WHERE owner_account_id = ? AND realm = ? AND started_at >= ? AND started_at <= ?
             ORDER BY started_at DESC LIMIT 50
             """,
@@ -1939,8 +1979,8 @@ class AccountsRepository:
         """All owners' matches in a realm within `[since, until]` (for cross-squad replay sharing)."""
         if until is not None:
             rows = self.db.query(
-                """
-                SELECT * FROM live_matches
+                f"""
+                SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
                 WHERE realm = ? AND started_at >= ? AND started_at <= ?
                 ORDER BY started_at DESC LIMIT 500
                 """,
@@ -1948,7 +1988,7 @@ class AccountsRepository:
             )
         else:
             rows = self.db.query(
-                "SELECT * FROM live_matches WHERE realm = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 500",
+                f"SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches WHERE realm = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 500",
                 [realm, since],
             )
         return [self._decode_live_match(r) for r in rows]
@@ -1975,7 +2015,7 @@ class AccountsRepository:
                 """,
                 [roster_key],
             )
-        return json.loads(rows[0]["results_json"]) if rows else None
+        return decode_history(rows[0]["results_json"]) if rows else None
 
     def list_replay_results_for_roster(
         self,
@@ -1994,7 +2034,7 @@ class AccountsRepository:
             """,
             [roster_key, int(started_at) - int(window_seconds), int(started_at) + int(window_seconds)],
         )
-        return [json.loads(r["results_json"]) for r in rows]
+        return [decode_history(r["results_json"]) for r in rows]
 
     def merge_and_save_replay_results(
         self,
@@ -2021,7 +2061,7 @@ class AccountsRepository:
                 """,
                 [roster_key, arena_id],
             )
-            existing = json.loads(rows[0]["results_json"]) if rows else None
+            existing = decode_history(rows[0]["results_json"]) if rows else None
             effective_started_at = (
                 int(rows[0]["match_started_at"])
                 if rows and int(rows[0]["match_started_at"]) > 0
@@ -2047,7 +2087,7 @@ class AccountsRepository:
                     effective_started_at,
                     int(game_build),
                     int(constants_build),
-                    json.dumps(merged, separators=(",", ":")),
+                    encode_history(merged, compact=self.dbm.compact_history),
                     now,
                     now,
                 ],
@@ -2090,15 +2130,13 @@ class AccountsRepository:
                     started,
                     int(game_build),
                     int(constants_build),
-                    json.dumps(results, separators=(",", ":")),
+                    encode_history(results, compact=self.dbm.compact_history),
                     now,
                     now,
                 ],
             )
 
-    def prune_account_tables(
-        self, *, live_match_days: int = 60, name_cache_days: int = 30, player_match_score_days: int = 180
-    ) -> None:
+    def prune_expired_credentials(self) -> None:
         now = int(time.time())
         with self.db.transaction() as tx:
             tx.execute(
@@ -2109,25 +2147,13 @@ class AccountsRepository:
                 "DELETE FROM email_action_tokens WHERE expires_at < ?",
                 [now - 86400],
             )
-            tx.execute(
-                "DELETE FROM player_name_cache WHERE updated_at < ?",
-                [now - name_cache_days * 86400],
-            )
-            tx.execute(
-                "DELETE FROM live_matches WHERE created_at < ?",
-                [now - live_match_days * 86400],
-            )
-            tx.execute(
-                "DELETE FROM radar_replay_results WHERE created_at < ?",
-                [now - live_match_days * 86400],
-            )
-            tx.execute(
-                "DELETE FROM radar_player_match_scores WHERE played_at < ?",
-                [now - player_match_score_days * 86400],
-            )
 
     @staticmethod
     def _decode_live_match(r: dict[str, Any]) -> dict[str, Any]:
+        players = decode_history(r["players_json"])
+        if r["shared_players_key"] is not None:
+            shared = decode_history(r["shared_players"])
+            players = [({**shared[index], **local} if index >= 0 else local) for index, local in players]
         return {
             "id": str(r["id"]),
             "owner_account_id": str(r["owner_account_id"]),
@@ -2146,7 +2172,7 @@ class AccountsRepository:
             "rating_model_version": str(r["rating_model_version"]),
             "coverage": json.loads(r["coverage_json"]),
             "summary": json.loads(r["summary_json"]),
-            "players": json.loads(r["players_json"]),
+            "players": players,
             "created_at": int(r["created_at"]),
             "updated_at": int(r["updated_at"]),
         }
