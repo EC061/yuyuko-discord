@@ -1,4 +1,12 @@
-import type { ParsedArenaInfo, ReplayMatchQuery, ReplayScanOutcome, WowsPathStatus } from "../types";
+import type {
+  Lang,
+  ParsedArenaInfo,
+  PostGameAISummary,
+  PostGameSummaryResponse,
+  ReplayMatchQuery,
+  ReplayScanOutcome,
+  WowsPathStatus,
+} from "../types";
 
 export interface ApiEnvelope<T = unknown> {
   status: number;
@@ -109,6 +117,61 @@ export async function apiRequest<T = any>(
   });
   const parsed = await resp.json().catch(() => ({}));
   return { status: resp.status, ok: resp.ok, body: parsed as T };
+}
+
+function playerSummaryPath(matchId: string, accountDbId: number, lang: Lang): string {
+  return `/api/v1/radar/matches/${encodeURIComponent(matchId)}/players/${encodeURIComponent(String(accountDbId))}/summary?lang=${lang}`;
+}
+
+export function isValidPostGameSummary(raw: unknown): raw is PostGameAISummary {
+  if (!raw || typeof raw !== "object") return false;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.headline !== "string" || typeof s.summary !== "string") return false;
+  if (s.claims !== undefined) {
+    if (!Array.isArray(s.claims)) return false;
+    for (const c of s.claims) {
+      if (!c || typeof c !== "object" || typeof (c as Record<string, unknown>).text !== "string") {
+        return false;
+      }
+    }
+  }
+  if (s.role_fit !== undefined) {
+    if (
+      !s.role_fit ||
+      typeof s.role_fit !== "object" ||
+      typeof (s.role_fit as Record<string, unknown>).note !== "string"
+    ) {
+      return false;
+    }
+  }
+  if (s.coaching_tip !== undefined && typeof s.coaching_tip !== "string") return false;
+  return true;
+}
+
+export async function getPlayerPostGameSummary(
+  matchId: string,
+  accountDbId: number,
+  lang: Lang
+): Promise<ApiEnvelope<PostGameSummaryResponse>> {
+  return apiRequest<PostGameSummaryResponse>("GET", playerSummaryPath(matchId, accountDbId, lang));
+}
+
+export async function triggerPlayerPostGameSummary(
+  matchId: string,
+  accountDbId: number,
+  lang: Lang
+): Promise<ApiEnvelope<PostGameSummaryResponse>> {
+  return apiRequest<PostGameSummaryResponse>("POST", playerSummaryPath(matchId, accountDbId, lang));
+}
+
+export async function extractReplayTimeline(filePath: string): Promise<Record<string, unknown> | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await tauriInvoke<Record<string, unknown> | null>("extract_replay_timeline", { filePath });
+  } catch (err) {
+    console.warn("extract_replay_timeline skipped:", err);
+    return null;
+  }
 }
 
 export async function detectWowsPath(): Promise<WowsPathStatus> {

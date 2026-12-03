@@ -1,6 +1,7 @@
 mod auth_vault;
 mod replay_results;
 mod replay_scan;
+mod replay_timeline;
 mod wows;
 
 use auth_vault::{ApiResponseEnvelope, AuthVault};
@@ -184,6 +185,16 @@ async fn inspect_replay_for_match(
         .map_err(|e| format!("Task join failed: {e}"))
 }
 
+#[tauri::command]
+async fn extract_replay_timeline(
+    file_path: String,
+) -> Result<Option<replay_timeline::CombatTimelineV1>, String> {
+    let path = validate_replay_path(&file_path)?;
+    tokio::task::spawn_blocking(move || replay_timeline::extract_timeline_from_file(&path))
+        .await
+        .map_err(|e| format!("Task join failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -228,6 +239,7 @@ pub fn run() {
             read_replay_battle_results,
             scan_replay_for_match,
             inspect_replay_for_match,
+            extract_replay_timeline,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WoWS Stats Police desktop client");

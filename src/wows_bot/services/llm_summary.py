@@ -1,0 +1,491 @@
+"""Local Qwen 3.8 Flash LLM summary client, 6-check Evidence-Ref Grounding Gate & battle-scoped worker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+import uuid
+from typing import Any
+
+import httpx
+from loguru import logger
+
+from wows_bot.services.llm_prompts import (
+    POSTGAME_SUMMARY_JSON_SCHEMA,
+    PROMPT_VERSION,
+    build_llm_messages,
+)
+from wows_bot.services.postgame_analyzer import (
+    FACT_SHEET_SCHEMA_VERSION,
+    build_deterministic_summary_v2,
+)
+from wows_bot.services.ship_profiles import ResolvedShipProfile
+
+MAX_LLM_RESPONSE_BYTES = 64 * 1024
+_CONTROL_AND_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_HTML_TAG_RE = re.compile(r"<[^>]{1,80}>")
+_NEG_ZH = re.compile(r"(没有|无|未带|无法|不能|不具备|缺少|没带|并非|无烟|没有烟|非)")
+_NEG_EN = re.compile(r"\b(no|without|lacks?|cannot|can't|doesn't have|don't have|unequipped|not equipped)\b", re.I)
+_TIMESTAMP_RE = re.compile(r"(\b\d{1,2}:\d{2}\b|第\s*\d+\s*分|\b\d+\s*min(ute)?s?\b)", re.I)
+_PURSUIT_ZH = re.compile(r"(追击|被追|追杀|拖刀逃|逃跑)")
+_PURSUIT_EN = re.compile(r"\b(chasing|being chased|pursuing|pursued|fleeing)\b", re.I)
+_LARGE_NUM_RE = re.compile(r"(?<!\d)(\d+(?:,\d{3})+|\d+(?:\.\d+)?)\s*(万|k|K|m|M)?(?!\d)")
+
+
+def _extract_numeric_values(obj: Any) -> list[float]:
+    nums: list[float] = []
+    if isinstance(obj, bool) or obj is None:
+        return nums
+    if isinstance(obj, (int, float)):
+        nums.append(float(obj))
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            nums.extend(_extract_numeric_values(v))
+    elif isinstance(obj, list):
+        for v in obj:
+            nums.extend(_extract_numeric_values(v))
+    return nums
+
+
+def _extract_claim_large_quantities(text: str) -> list[float]:
+    out: list[float] = []
+    for m in _LARGE_NUM_RE.finditer(text):
+        raw_num = m.group(1).replace(",", "")
+        unit = m.group(2) or ""
+        try:
+            val = float(raw_num)
+        except ValueError:
+            continue
+        if unit == "万":
+            val *= 10_000.0
+        elif unit in ("k", "K"):
+            val *= 1_000.0
+        elif unit in ("m", "M"):
+            val *= 1_000_000.0
+        if val >= 1000.0:
+            out.append(val)
+    return out
+
+
+def _sanitize_text(text: str) -> str:
+    cleaned = _CONTROL_AND_BIDI_RE.sub("", text or "")
+    cleaned = _HTML_TAG_RE.sub("", cleaned)
+    cleaned = cleaned.replace("PLAYER_SELF", "")
+    return cleaned.strip()
+
+
+def _has_affirmative(text: str, pat: re.Pattern[str], lang: str) -> bool:
+    neg = _NEG_ZH if lang == "zh" else _NEG_EN
+    for m in pat.finditer(text):
+        window = text[max(0, m.start() - 20) : m.start()]
+        if not neg.search(window):
+            return True
+    return False
+
+
+def validate_llm_summary(
+    raw: dict[str, Any],
+    fact_sheet: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """6-check deterministic Evidence-Ref Grounding Gate.
+
+    Returns `(sanitized_summary, [])` on pass, or `(None, reasons)` on rejection.
+    """
+    reasons: list[str] = []
+    if not isinstance(raw, dict):
+        return None, ["not_a_dict"]
+
+    lang = str(fact_sheet.get("lang") or "zh")
+    data_tier = str(fact_sheet.get("data_tier") or "wg_api_exact")
+    evidence = fact_sheet.get("evidence") or []
+    valid_ids = {str(e.get("id")) for e in evidence if e.get("id")}
+    evidence_kinds = {str(e.get("kind")) for e in evidence}
+
+    # 1. Schema & bounds + sanitization
+    headline = _sanitize_text(str(raw.get("headline") or ""))
+    summary = _sanitize_text(str(raw.get("summary") or ""))
+    coaching_tip = _sanitize_text(str(raw.get("coaching_tip") or ""))
+    tone = str(raw.get("tone") or "")
+    role_fit_raw = raw.get("role_fit")
+    claims_raw = raw.get("claims")
+
+    if not (4 <= len(headline) <= 90):
+        reasons.append("headline_bounds")
+    if not (8 <= len(summary) <= 400):
+        reasons.append("summary_bounds")
+    if not (4 <= len(coaching_tip) <= 220):
+        reasons.append("coaching_tip_bounds")
+    if tone not in ("positive", "neutral", "negative"):
+        reasons.append("invalid_tone")
+
+    if not isinstance(role_fit_raw, dict):
+        reasons.append("missing_role_fit")
+        role_fit = {"verdict": "mixed", "note": ""}
+    else:
+        verdict = str(role_fit_raw.get("verdict") or "")
+        note = _sanitize_text(str(role_fit_raw.get("note") or ""))
+        if verdict not in ("exemplary", "solid", "mixed", "off_role") or not note:
+            reasons.append("invalid_role_fit")
+        role_fit = {"verdict": verdict, "note": note}
+
+    # 2. Evidence Reference Check + per-claim timestamp & numeric grounding
+    ev_by_id = {str(e.get("id")): e for e in evidence if e.get("id")}
+    claims: list[dict[str, Any]] = []
+    if not isinstance(claims_raw, list) or not (1 <= len(claims_raw) <= 3):
+        reasons.append("invalid_claims_count")
+    else:
+        for c in claims_raw:
+            if not isinstance(c, dict):
+                reasons.append("invalid_claim_item")
+                continue
+            ctext = _sanitize_text(str(c.get("text") or ""))
+            refs = c.get("fact_refs")
+            if not ctext or not isinstance(refs, list) or not refs:
+                reasons.append("empty_claim_or_refs")
+                continue
+            ref_strs = [str(r) for r in refs]
+            bad_refs = [r for r in ref_strs if r not in valid_ids]
+            if bad_refs:
+                reasons.append(f"unknown_fact_refs:{','.join(bad_refs)}")
+            else:
+                cited_evs = [ev_by_id[r] for r in ref_strs]
+                cited_has_time = any(
+                    any(k in e for k in ("at_sec", "start_sec", "start_ms", "kill_t_sec", "duration_sec"))
+                    for e in cited_evs
+                )
+                if not cited_has_time and _TIMESTAMP_RE.search(ctext):
+                    reasons.append("claim_hallucinated_timestamp")
+                cited_nums = _extract_numeric_values(cited_evs)
+                for q in _extract_claim_large_quantities(ctext):
+                    if cited_nums and not any(
+                        abs(q - n) <= max(500.0, abs(n) * 0.15) for n in cited_nums
+                    ):
+                        reasons.append(f"claim_ungrounded_number:{int(q)}")
+            claims.append({"text": ctext, "fact_refs": ref_strs})
+
+    full_text = " ".join([headline, summary, *(c["text"] for c in claims), role_fit["note"], coaching_tip])
+
+    # 3. Time-window & pursuit attribution honesty check
+    if data_tier in ("wg_api_exact", "wg_api_diluted", "replay_results"):
+        # Only allow timestamps if death/kill_t_sec exists in replay_results, never on wg_api
+        has_time_ev = any(
+            any(k in e for k in ("at_sec", "start_sec", "start_ms", "kill_t_sec")) for e in evidence
+        )
+        if not has_time_ev and _TIMESTAMP_RE.search(full_text):
+            reasons.append("hallucinated_timestamp")
+
+    if "pursuit_direction" not in evidence_kinds:
+        pat = _PURSUIT_ZH if lang == "zh" else _PURSUIT_EN
+        if _has_affirmative(full_text, pat, lang):
+            reasons.append("hallucinated_pursuit")
+
+    # 4. Negation-aware capability & unknown-slot lexicon check
+    ship_prof = fact_sheet.get("ship_profile") or {}
+    anti = set(str(x) for x in (ship_prof.get("anti_capabilities") or []))
+    unknown = set(str(x) for x in (ship_prof.get("unknown_slots") or []))
+    forbid_smoke = (
+        "no_smoke" in anti
+        or "no_smoke_equipped" in anti
+        or any("smoke" in u for u in unknown)
+    )
+    if forbid_smoke:
+        pat = re.compile(r"(拉烟|烟雾|发烟)") if lang == "zh" else re.compile(r"\b(smoke|smokescreen)\b", re.I)
+        if _has_affirmative(full_text, pat, lang):
+            reasons.append("anti_cap_smoke")
+
+    if "no_he_shells" in anti:
+        pat = re.compile(r"(起火|点火|HE弹|高爆)") if lang == "zh" else re.compile(r"\b(HE shells?|set fires?|starting fires?)\b", re.I)
+        if _has_affirmative(full_text, pat, lang):
+            reasons.append("anti_cap_he")
+
+    if "no_torpedoes" in anti:
+        pat = re.compile(r"(用鱼雷|发射鱼雷|雷击敌)") if lang == "zh" else re.compile(r"\b(your torp|launch torp|torpedo strike)\b", re.I)
+        if _has_affirmative(full_text, pat, lang):
+            reasons.append("anti_cap_torp_dealt")
+
+    forbid_radar = "no_radar" in anti or "no_radar_equipped" in anti or any("radar" in u for u in unknown)
+    if forbid_radar:
+        pat = re.compile(r"(雷达)") if lang == "zh" else re.compile(r"\bradar\b", re.I)
+        if _has_affirmative(full_text, pat, lang):
+            reasons.append("anti_cap_radar")
+
+    if "no_heal" in anti:
+        pat = re.compile(r"(大保健|回血|维修小组)") if lang == "zh" else re.compile(r"\b(repair party|superheal)\b", re.I)
+        if _has_affirmative(full_text, pat, lang):
+            reasons.append("anti_cap_heal")
+
+    # 5. Tone consistency vs rating_0_10
+    rating = (fact_sheet.get("subject") or {}).get("rating_0_10")
+    if isinstance(rating, (int, float)):
+        if rating >= 7.5 and tone == "negative":
+            reasons.append("tone_mismatch_high_rating")
+        elif rating <= 3.0 and tone == "positive":
+            reasons.append("tone_mismatch_low_rating")
+
+    if reasons:
+        return None, reasons
+
+    return {
+        "headline": headline,
+        "summary": summary,
+        "claims": claims,
+        "role_fit": role_fit,
+        "coaching_tip": coaching_tip,
+        "tone": tone,
+    }, []
+
+
+class LLMSummaryService:
+    """Async OpenAI-compatible / LiteLLM summary synthesizer with circuit breaker & battle-scoped dedup."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout_seconds: float = 90.0,
+        max_concurrency: int = 1,
+        temperature: float = 0.35,
+        reasoning_effort: str = "default",
+        max_tokens: int = 1200,
+        deployment_scope: str = "prod",
+    ) -> None:
+        self.enabled = bool(enabled and base_url and api_key and model)
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.timeout_seconds = float(timeout_seconds)
+        self.temperature = float(temperature)
+        self.reasoning_effort = str(reasoning_effort or "default").strip().lower()
+        self.max_tokens = int(max_tokens)
+        self.deployment_scope = str(deployment_scope or "prod")
+        self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        self._client: httpx.AsyncClient | None = None
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout_seconds, connect=10.0),
+                follow_redirects=False,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+
+    def is_circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    def _record_success(self) -> None:
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+
+    def _record_failure(self) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 3:
+            self._circuit_open_until = time.monotonic() + 60.0
+            logger.warning("LLM summary circuit breaker opened for 60s after {} failures", self._consecutive_failures)
+
+    async def synthesize(
+        self,
+        fact_sheet: dict[str, Any],
+        profile: ResolvedShipProfile,
+    ) -> tuple[dict[str, Any], str]:
+        """Return `(summary_dict, generator_kind)` where generator_kind is `'llm'` or `'deterministic_v2'`."""
+        if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted" or self.is_circuit_open():
+            return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+
+        lang = str(fact_sheet.get("lang") or "zh")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": build_llm_messages(fact_sheet, lang),
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "postgame_summary_v2",
+                    "strict": True,
+                    "schema": POSTGAME_SUMMARY_JSON_SCHEMA,
+                },
+            },
+        }
+        if self.reasoning_effort and self.reasoning_effort != "default":
+            payload["reasoning_effort"] = self.reasoning_effort
+
+        async with self._sem:
+            if self.is_circuit_open():
+                return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+            try:
+                client = self._get_client()
+
+                async def _do_stream() -> tuple[int, bytes]:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/chat/completions",
+                        json=payload,
+                        headers={
+                            "Authorization": f"Bearer {self.api_key}",
+                            "Content-Type": "application/json",
+                        },
+                    ) as resp:
+                        buf = bytearray()
+                        async for chunk in resp.aiter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) > MAX_LLM_RESPONSE_BYTES:
+                                raise ValueError("llm_response_too_large")
+                        return resp.status_code, bytes(buf)
+
+                status_code, raw_bytes = await asyncio.wait_for(_do_stream(), timeout=self.timeout_seconds)
+                if status_code in (429, 502, 503, 504):
+                    logger.warning("LLM summary upstream HTTP {}", status_code)
+                    self._record_failure()
+                    return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+                if status_code >= 400:
+                    logger.warning("LLM summary HTTP {}: {}", status_code, raw_bytes[:200].decode("utf-8", "replace"))
+                    self._record_failure()
+                    return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+
+                body = json.loads(raw_bytes.decode("utf-8"))
+                choices = body.get("choices") if isinstance(body, dict) else None
+                choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+                finish_reason = choice.get("finish_reason")
+                msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                content = msg.get("content") or ""
+                if finish_reason != "stop" or not isinstance(content, str) or not content:
+                    logger.warning("LLM summary incomplete (finish_reason={})", finish_reason)
+                    self._record_failure()
+                    return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+
+                parsed = json.loads(content)
+                validated, issues = validate_llm_summary(parsed, fact_sheet)
+                if validated is None:
+                    logger.warning("LLM summary rejected by grounding gate: {}", issues)
+                    return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+
+                self._record_success()
+                return validated, "llm"
+            except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+                logger.warning("LLM summary call failed ({}): {}", type(exc).__name__, exc)
+                self._record_failure()
+                return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+
+    async def generate_and_cache(
+        self,
+        *,
+        accounts_repo: Any,
+        battle_key: str,
+        subject_account_db_id: int,
+        fact_sheet: dict[str, Any],
+        profile: ResolvedShipProfile,
+        input_revision: str,
+        events: Any | None = None,
+        realm: str | None = None,
+        correlation_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Battle-scoped deduplicated generation: 1 LLM call per (battle_key, subject, lang, input_revision)."""
+        lang = str(fact_sheet.get("lang") or "zh")
+        model_id = self.model if self.enabled else "deterministic_v2"
+        lease_token = uuid.uuid4().hex
+
+        claimed, existing = await asyncio.to_thread(
+            accounts_repo.claim_ai_summary_job,
+            deployment_scope=self.deployment_scope,
+            battle_key=battle_key,
+            subject_account_db_id=subject_account_db_id,
+            lang=lang,
+            input_revision=input_revision,
+            model_id=model_id,
+            prompt_version=PROMPT_VERSION,
+            schema_version=FACT_SHEET_SCHEMA_VERSION,
+            lease_token=lease_token,
+            lease_ttl_seconds=int(self.timeout_seconds) + 30,
+        )
+        if not claimed:
+            if existing and existing.get("status") == "ready" and existing.get("summary"):
+                return {
+                    "status": "ready",
+                    "generator_kind": existing.get("generator_kind") or "llm",
+                    "model_id": model_id,
+                    "input_revision": input_revision,
+                    "summary": existing["summary"],
+                }
+            # Another squadmate/client is currently generating or in cooldown: serve instant fallback
+            return {
+                "status": (existing or {}).get("status") or "pending",
+                "generator_kind": "deterministic_v2",
+                "model_id": model_id,
+                "input_revision": input_revision,
+                "summary": build_deterministic_summary_v2(fact_sheet, profile),
+            }
+
+        summary, kind = await self.synthesize(fact_sheet, profile)
+        if kind == "llm" or not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted":
+            published = await asyncio.to_thread(
+                accounts_repo.publish_ai_summary,
+                deployment_scope=self.deployment_scope,
+                battle_key=battle_key,
+                subject_account_db_id=subject_account_db_id,
+                lang=lang,
+                input_revision=input_revision,
+                model_id=model_id,
+                prompt_version=PROMPT_VERSION,
+                schema_version=FACT_SHEET_SCHEMA_VERSION,
+                lease_token=lease_token,
+                generator_kind=kind,
+                summary=summary,
+            )
+            if published and events is not None and realm and correlation_key:
+                owner_matches = await asyncio.to_thread(
+                    accounts_repo.list_owner_matches_by_correlation, realm, correlation_key
+                )
+                for om in owner_matches:
+                    events.publish_to_account(
+                        om["owner_account_id"],
+                        {
+                            "type": "radar.summary_ready",
+                            "match_id": om["match_id"],
+                            "account_db_id": subject_account_db_id,
+                            "lang": lang,
+                            "input_revision": input_revision,
+                            "status": "ready",
+                            "generator_kind": kind,
+                        },
+                    )
+            return {
+                "status": "ready",
+                "generator_kind": kind,
+                "model_id": model_id,
+                "input_revision": input_revision,
+                "summary": summary,
+            }
+
+        # Transient LLM failure: record short cooldown so fallback never permanently suppresses LLM
+        await asyncio.to_thread(
+            accounts_repo.fail_ai_summary_cooldown,
+            deployment_scope=self.deployment_scope,
+            battle_key=battle_key,
+            subject_account_db_id=subject_account_db_id,
+            lang=lang,
+            input_revision=input_revision,
+            model_id=model_id,
+            prompt_version=PROMPT_VERSION,
+            schema_version=FACT_SHEET_SCHEMA_VERSION,
+            lease_token=lease_token,
+            cooldown_seconds=60,
+        )
+        return {
+            "status": "failed_cooldown",
+            "generator_kind": "deterministic_v2",
+            "model_id": model_id,
+            "input_revision": input_revision,
+            "summary": summary,
+        }

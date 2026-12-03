@@ -528,7 +528,7 @@ def test_v3_poisoned_xp_verified_healed_on_merge_and_read() -> None:
             row[idx["exp"]] = raw_xp
 
     v4_incoming = normalize_results(raw, consts)
-    assert v4_incoming["normalization_version"] == NORMALIZATION_VERSION == 4
+    assert v4_incoming["normalization_version"] == NORMALIZATION_VERSION == 5
     assert v4_incoming["xp_verified"] is True
 
     # Simulate v0.0.7 stored v3 row with poisoned xp_verified=False
@@ -541,7 +541,7 @@ def test_v3_poisoned_xp_verified_healed_on_merge_and_read() -> None:
 
     # Re-upload merge heals stored JSON from v3 -> v4 and flips xp_verified to True
     merged = merge_results(v3_stored, v4_incoming)
-    assert merged["normalization_version"] == 4
+    assert merged["normalization_version"] == 5
     assert merged["xp_verified"] is True
 
 
