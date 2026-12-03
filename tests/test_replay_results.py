@@ -1655,6 +1655,21 @@ def test_remained_hp_buffed_overkill_and_strict_bounds() -> None:
     assert merged_rev["uploader_account_db_ids"] == [1015, 1021]
     assert next(p for p in merged_rev["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
 
+    # Same-version v5 merge still backfills other v5 fields (e.g. killer_weapon, received_module_crits)
+    sparse_v5 = copy.deepcopy(norm_neg)
+    rich_v5 = copy.deepcopy(norm_zero)
+    p_sparse = next(p for p in sparse_v5["players"] if p["account_db_id"] == 1008)
+    p_rich = next(p for p in rich_v5["players"] if p["account_db_id"] == 1008)
+    p_sparse["killer_weapon"] = None
+    p_sparse["received_module_crits"] = {}
+    p_rich["killer_weapon"] = "AP_SHELL"
+    p_rich["received_module_crits"] = {"crits_engine": 2}
+    merged_v5 = merge_results(sparse_v5, rich_v5)
+    p_merged = next(p for p in merged_v5["players"] if p["account_db_id"] == 1008)
+    assert p_merged["killer_weapon"] == "AP_SHELL"
+    assert p_merged["received_module_crits"] == {"crits_engine": 2}
+    assert p_merged["healed_hp_min"] is None
+
     raw_diff_hp = _raw()
     raw_diff_hp["accountDBID"] = 1021
     raw_diff_hp["playersPublicInfo"][_row_key(raw_diff_hp, 1008)][idx["remained_hp"]] = buffed_hp

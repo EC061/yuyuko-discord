@@ -1262,17 +1262,20 @@ def _backfill_newer_normalization(
             for field in V3_PLAYER_RECOMPUTED_FIELDS:
                 if field in src:
                     out[field] = copy.deepcopy(src[field]) if isinstance(src[field], dict) else src[field]
-        if old_ver < 5 <= new_ver:
+        if new_ver >= 5:
             for field in V5_PLAYER_BACKFILL_FIELDS:
+                if field == "healed_hp_min" and old_ver >= 5:
+                    # Preserve suppressed `healed_hp_min = None` across same-version merges in either order
+                    # (e.g. a clamped negative-overkill upload merging with a genuine-zero upload).
+                    if "healed_hp_min" in src and (
+                        out.get("healed_hp_min") is None or src.get("healed_hp_min") is None
+                    ):
+                        out["healed_hp_min"] = None
+                    continue
                 cur_val = out.get(field)
                 inc_val = src.get(field)
                 if inc_val is not None and (cur_val is None or (isinstance(cur_val, dict) and not cur_val and inc_val)):
                     out[field] = copy.deepcopy(inc_val) if isinstance(inc_val, (dict, list)) else inc_val
-        elif old_ver >= 5 and new_ver >= 5:
-            # Preserve suppressed `healed_hp_min = None` across same-version merges in either upload order
-            # (e.g. a clamped negative-overkill upload merging with a genuine-zero upload).
-            if "healed_hp_min" in src and (out.get("healed_hp_min") is None or src.get("healed_hp_min") is None):
-                out["healed_hp_min"] = None
         players.append(out)
     merged["players"] = players
     if old_ver < 3 <= new_ver and "damage_mismatches" in incoming:
