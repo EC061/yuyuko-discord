@@ -178,6 +178,7 @@ export interface FestiveSnapshotResponse {
     mode: "authorized" | "approximate";
     auth_status: string;
     stale: boolean;
+    refreshing?: boolean;
     fetched_at: number;
     cache_ttl_s: number;
     hidden_profile: boolean;

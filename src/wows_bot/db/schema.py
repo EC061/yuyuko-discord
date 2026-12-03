@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -559,6 +559,149 @@ MIGRATION_V8_SQL: tuple[str, ...] = (
     """,
 )
 
+MIGRATION_V9_SQL: tuple[str, ...] = (
+    # Persistent WG public account + ship stats + clan cache for instant stale-while-revalidate responses
+    """
+    CREATE TABLE IF NOT EXISTS wg_account_stats_cache (
+        realm TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        account_info_json TEXT NOT NULL,
+        ships_stats_json TEXT NOT NULL,
+        clan_json TEXT,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (realm, account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wg_account_stats_cache_fetched ON wg_account_stats_cache(fetched_at)",
+)
+
+MIGRATION_V10_SQL: tuple[str, ...] = (
+    # Strictly additive origin-scoped WG OpenID tables for non-prod origins (e.g. staging/dev)
+    # so prod (wg_authorizations / wg_private_snapshots) and staging/dev sharing one SQLite DB
+    # with separate WG_TOKEN_KEYS keyrings can stay authorized simultaneously without overwriting
+    # or showing undecryptable rows to each other.
+    """
+    CREATE TABLE IF NOT EXISTS wg_origin_authorizations (
+        id TEXT PRIMARY KEY,
+        origin TEXT NOT NULL CHECK (origin != 'prod' AND length(trim(origin)) > 0),
+        wg_application_id_hash TEXT NOT NULL DEFAULT '',
+        realm TEXT NOT NULL,
+        wg_account_id INTEGER NOT NULL,
+        nickname TEXT NOT NULL DEFAULT '',
+        owner_key TEXT NOT NULL,
+        token_kid TEXT NOT NULL,
+        token_ct TEXT NOT NULL,
+        token_expires_at INTEGER NOT NULL,
+        token_gen INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'active',
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        last_prolonged_at INTEGER NOT NULL DEFAULT 0,
+        prolong_fail_count INTEGER NOT NULL DEFAULT 0,
+        first_invalid_at INTEGER,
+        last_transferred_at INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT NOT NULL DEFAULT '',
+        lease_until INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (origin, realm, wg_account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wg_origin_auth_owner ON wg_origin_authorizations(origin, owner_key)",
+    "CREATE INDEX IF NOT EXISTS idx_wg_origin_auth_maint ON wg_origin_authorizations(origin, status, token_expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS wg_origin_private_snapshots (
+        origin TEXT NOT NULL CHECK (origin != 'prod' AND length(trim(origin)) > 0),
+        realm TEXT NOT NULL,
+        wg_account_id INTEGER NOT NULL,
+        authorization_id TEXT NOT NULL,
+        payload_kid TEXT NOT NULL,
+        payload_ct TEXT NOT NULL,
+        ship_count INTEGER NOT NULL DEFAULT 0,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (origin, realm, wg_account_id)
+    )
+    """,
+    # Move existing non-prod authorizations + snapshots out of prod tables into origin-scoped tables
+    # so live v0.0.7 prod immediately stops listing undecryptable/read_only staging rows.
+    """
+    INSERT OR IGNORE INTO wg_origin_authorizations (
+        id, origin, wg_application_id_hash, realm, wg_account_id, nickname,
+        owner_key, token_kid, token_ct, token_expires_at, token_gen, status,
+        last_used_at, last_prolonged_at, prolong_fail_count, first_invalid_at,
+        last_transferred_at, lease_owner, lease_until, created_at, updated_at
+    )
+    SELECT
+        id, origin, wg_application_id_hash, realm, wg_account_id, nickname,
+        owner_key, token_kid, token_ct, token_expires_at, token_gen, status,
+        last_used_at, last_prolonged_at, prolong_fail_count, first_invalid_at,
+        last_transferred_at, lease_owner, lease_until, created_at, updated_at
+    FROM wg_authorizations
+    WHERE origin != 'prod' AND length(trim(origin)) > 0
+    """,
+    """
+    INSERT OR IGNORE INTO wg_origin_private_snapshots (
+        origin, realm, wg_account_id, authorization_id, payload_kid, payload_ct, ship_count, fetched_at
+    )
+    SELECT
+        a.origin, s.realm, s.wg_account_id, s.authorization_id, s.payload_kid, s.payload_ct, s.ship_count, s.fetched_at
+    FROM wg_private_snapshots s
+    JOIN wg_authorizations a
+      ON a.id = s.authorization_id
+     AND a.realm = s.realm
+     AND a.wg_account_id = s.wg_account_id
+    WHERE a.origin != 'prod' AND length(trim(a.origin)) > 0
+    """,
+    """
+    DELETE FROM wg_private_snapshots
+    WHERE authorization_id IN (SELECT id FROM wg_authorizations WHERE origin != 'prod')
+       OR EXISTS (
+           SELECT 1 FROM wg_authorizations a
+           WHERE a.origin != 'prod'
+             AND a.realm = wg_private_snapshots.realm
+             AND a.wg_account_id = wg_private_snapshots.wg_account_id
+       )
+    """,
+    "DELETE FROM wg_authorizations WHERE origin != 'prod'",
+    # Reconcile any drifted app:<id> owner_keys already linked to Discord in app_accounts
+    """
+    UPDATE wg_origin_authorizations
+    SET owner_key = (
+        SELECT a.discord_user_id FROM app_accounts a
+        WHERE ('app:' || a.id) = wg_origin_authorizations.owner_key
+          AND a.discord_user_id IS NOT NULL AND a.discord_user_id != ''
+    )
+    WHERE owner_key LIKE 'app:%'
+      AND EXISTS (
+          SELECT 1 FROM app_accounts a
+          WHERE ('app:' || a.id) = wg_origin_authorizations.owner_key
+            AND a.discord_user_id IS NOT NULL AND a.discord_user_id != ''
+      )
+    """,
+    # Triggers keep wg_origin_* atomically synchronized even when live v0.0.7 prod mutates app_accounts
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_app_accounts_link_discord_wg_origin
+    AFTER UPDATE OF discord_user_id ON app_accounts
+    WHEN NEW.discord_user_id IS NOT NULL AND NEW.discord_user_id != ''
+    BEGIN
+        UPDATE wg_origin_authorizations
+        SET owner_key = NEW.discord_user_id, updated_at = NEW.updated_at
+        WHERE owner_key = ('app:' || NEW.id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_app_accounts_delete_wg_origin
+    AFTER DELETE ON app_accounts
+    BEGIN
+        DELETE FROM wg_origin_private_snapshots
+        WHERE authorization_id IN (
+            SELECT id FROM wg_origin_authorizations WHERE owner_key = ('app:' || OLD.id)
+        );
+        DELETE FROM wg_origin_authorizations
+        WHERE owner_key = ('app:' || OLD.id);
+    END
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -568,6 +711,8 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     6: MIGRATION_V6_SQL,
     7: MIGRATION_V7_SQL,
     8: MIGRATION_V8_SQL,
+    9: MIGRATION_V9_SQL,
+    10: MIGRATION_V10_SQL,
 }
 
 

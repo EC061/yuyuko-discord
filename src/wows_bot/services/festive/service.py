@@ -43,6 +43,9 @@ class FestiveService:
     def get_catalog(self, season_id: str | None = None) -> dict[str, Any]:
         return self.catalogs.get_season(season_id)
 
+    async def cancel_background_tasks(self) -> None:
+        await self.resolver.cancel_background_tasks()
+
     async def build_snapshot(
         self,
         *,
@@ -234,6 +237,7 @@ class FestiveService:
                 "mode": port.mode,
                 "auth_status": port.auth_status,
                 "stale": port.stale,
+                "refreshing": port.refreshing,
                 "fetched_at": port.fetched_at,
                 "cache_ttl_s": port.cache_ttl_s,
                 "hidden_profile": port.hidden_profile,

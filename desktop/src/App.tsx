@@ -38,6 +38,12 @@ import {
 } from "./lib/themes";
 import { useAppUpdater } from "./lib/updater";
 import {
+  bumpViewCacheSessionGen,
+  clearAccountViewCache,
+  clearAllViewCaches,
+  removeViewCacheByPrefix,
+} from "./lib/viewCache";
+import {
   loadAutoScanReplayPref,
   mergeMatchPreferReplay,
   projectMatchIntoHistory,
@@ -241,6 +247,8 @@ export const App: React.FC = () => {
     const me = await apiRequest<AuthMeResponse>("GET", "/api/v1/auth/me");
     if (!me.ok || !me.body?.account) {
       if (me.status === 401) {
+        bumpViewCacheSessionGen();
+        clearAllViewCaches();
         setAccount(null);
       }
       return;
@@ -371,9 +379,12 @@ export const App: React.FC = () => {
   }, [account?.is_approved, watcherActive, pathStatus.valid, matchHistory]);
 
   const handleLogout = useCallback(async () => {
+    bumpViewCacheSessionGen();
+    clearAllViewCaches();
     void stopWowsWatcher();
     await logoutSession();
     clearCurrencyCache();
+    clearAccountViewCache(account?.id);
     setCurrency("USD");
     setAccount(null);
     setActiveMatch(null);
@@ -386,8 +397,10 @@ export const App: React.FC = () => {
     liveMatchIdRef.current = null;
     startupCatchUpDoneRef.current = false;
     replayAttachRef.current.resetAll();
-  }, []);
+  }, [account?.id]);
 
+  const accountIdRef = useRef<string | undefined>(account?.id);
+  accountIdRef.current = account?.id;
   const latestIngestRef = useRef(ingestArena);
   latestIngestRef.current = ingestArena;
   const latestLangRef = useRef(lang);
@@ -423,11 +436,67 @@ export const App: React.FC = () => {
           return;
         }
         if (ev.type === "wg_auth.linked" || ev.type === "wg_auth.expired") {
+          bumpViewCacheSessionGen();
+          clearAccountViewCache(accountIdRef.current);
           setWgAuthEventSeq((n) => n + 1);
           void latestReloadRef.current();
           return;
         }
+        if ((ev as { type?: string }).type === "feed.new_match") {
+          removeViewCacheByPrefix(accountIdRef.current, "feed:items:");
+          return;
+        }
+        if (ev.type === "postgame.teammate_replay_status" && ev.match_id) {
+          const pendingNames: string[] = Array.isArray(ev.pending_teammate_replays)
+            ? ev.pending_teammate_replays
+            : [];
+          const pendingCount: number =
+            typeof ev.pending_teammate_count === "number"
+              ? ev.pending_teammate_count
+              : pendingNames.length;
+          const waitUntil: number | null =
+            typeof ev.teammate_wait_until === "number" ? ev.teammate_wait_until : null;
+          setActiveMatch((cur) => {
+            if (!cur || cur.id !== ev.match_id || cur.coverage?.result_source === "replay") return cur;
+            return {
+              ...cur,
+              coverage: {
+                ...cur.coverage,
+                pending_teammate_replays: pendingNames,
+                pending_teammate_count: pendingCount,
+                teammate_wait_until: waitUntil,
+              },
+            };
+          });
+          setMatchHistory((prev) =>
+            prev.map((item) =>
+              item.id === ev.match_id && item.coverage?.result_source !== "replay"
+                ? {
+                    ...item,
+                    coverage: {
+                      ...item.coverage,
+                      pending_teammate_replays: pendingNames,
+                      pending_teammate_count: pendingCount,
+                      teammate_wait_until: waitUntil,
+                    },
+                  }
+                : item
+            )
+          );
+          replayAttachRef.current.applyTeammateReplayStatus(
+            ev.match_id,
+            pendingNames,
+            pendingCount,
+            waitUntil
+          );
+          return;
+        }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
+          if (ev.type === "postgame.updated" && ev.match.status !== "live") {
+            removeViewCacheByPrefix(accountIdRef.current, "feed:items:");
+            removeViewCacheByPrefix(accountIdRef.current, "overview:");
+            removeViewCacheByPrefix(accountIdRef.current, "recent:");
+          }
           const prevMatchForId =
             activeMatchRef.current && activeMatchRef.current.id === ev.match.id ? activeMatchRef.current : null;
           setActiveMatch((cur) => {
@@ -478,9 +547,43 @@ export const App: React.FC = () => {
         } else if (ev.type === "radar.player_resolved") {
           setActiveMatch((cur) => {
             if (!cur || cur.id !== ev.match_id) return cur;
-            const nextPlayers = cur.players.map((p) =>
-              p.team === ev.player.team && p.nickname === ev.player.nickname ? ev.player : p
-            );
+            const evNickLow = ev.player.nickname.toLowerCase();
+            const nextPlayers = cur.players.map((p) => {
+              const samePlayer =
+                p.team === ev.player.team &&
+                p.nickname.toLowerCase() === evNickLow &&
+                (ev.player.ship_id == null || p.ship_id === ev.player.ship_id);
+              if (!samePlayer) return p;
+              // Never let a late Stage-2 pre-match event overwrite already-attached replay / post-game fields.
+              if (p.post_source) {
+                return {
+                  ...p,
+                  account_id: ev.player.account_id ?? p.account_id,
+                  clan_tag: ev.player.clan_tag || p.clan_tag,
+                  is_guildmate: ev.player.is_guildmate || p.is_guildmate,
+                  hidden_profile: p.hidden_profile || ev.player.hidden_profile,
+                  last_battle_time: ev.player.last_battle_time || p.last_battle_time,
+                  last_battle_days: ev.player.last_battle_days ?? p.last_battle_days,
+                  account_battles: ev.player.account_battles ?? p.account_battles,
+                  account_wr: ev.player.account_wr ?? p.account_wr,
+                  account_pr: ev.player.account_pr ?? p.account_pr,
+                  account_ship_norm_pr: ev.player.account_ship_norm_pr ?? p.account_ship_norm_pr,
+                  weighted_wr: ev.player.weighted_wr ?? p.weighted_wr,
+                  stats_status: ev.player.stats_status === "retrying" ? "unavailable" : ev.player.stats_status,
+                  stats_retry_at: null,
+                  ship_battles: ev.player.ship_battles ?? p.ship_battles,
+                  ship_wr: ev.player.ship_wr ?? p.ship_wr,
+                  ship_avg_damage: ev.player.ship_avg_damage ?? p.ship_avg_damage,
+                  ship_pr: ev.player.ship_pr ?? p.ship_pr,
+                  predicted_rating: ev.player.predicted_rating ?? p.predicted_rating,
+                  predicted_tier: ev.player.predicted_tier ?? p.predicted_tier,
+                  predicted_color: ev.player.predicted_color ?? p.predicted_color,
+                  predicted_confidence: ev.player.predicted_confidence ?? p.predicted_confidence,
+                  predicted_breakdown: ev.player.predicted_breakdown ?? p.predicted_breakdown,
+                };
+              }
+              return ev.player;
+            });
             return { ...cur, players: nextPlayers };
           });
         }
@@ -659,6 +762,8 @@ export const App: React.FC = () => {
     if (res.ok && res.body?.match) {
       const loaded = res.body.match;
       setActiveMatch((cur) => mergeMatchPreferReplay(cur, loaded));
+      setMatchHistory((prev) => projectMatchIntoHistory(prev, loaded));
+      replayAttachRef.current.registerMatch(loaded);
       replayAttachRef.current.notifyMatchSelected(loaded);
     }
   }
@@ -915,6 +1020,7 @@ export const App: React.FC = () => {
               onTriggerPoll={handleTriggerPostPoll}
               polling={postPolling}
               replayScanStates={replayAttach.scanStates}
+              concludedNoReplayIds={replayAttach.concludedUnavailableIds}
               onScanReplay={(m) => void replayAttach.triggerManualScan(m)}
               onPickReplayFile={(m) => void replayAttach.pickReplayFileForMatch(m)}
               onCancelAutoScan={replayAttach.cancelAutoScan}
@@ -931,6 +1037,7 @@ export const App: React.FC = () => {
                 defaultRealm={realm}
                 bindings={bindings}
                 wgAuthEventSeq={wgAuthEventSeq}
+                accountId={account.id}
                 onRefreshAccount={loadAccountAndHistory}
               />
             </div>
@@ -941,7 +1048,7 @@ export const App: React.FC = () => {
             tab === "feed" ||
             tab === "rank" ||
             tab === "clan" ||
-            tab === "roll") && <ParityViews lang={lang} tab={tab} defaultRealm={realm} />}
+            tab === "roll") && <ParityViews lang={lang} tab={tab} defaultRealm={realm} accountId={account.id} />}
           {tab === "settings" && (
             <SettingsView
               lang={lang}

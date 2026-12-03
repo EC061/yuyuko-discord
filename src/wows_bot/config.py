@@ -129,7 +129,7 @@ class Settings(BaseSettings):
     wg_auth_maintenance_enabled: bool | None = None
     wg_auth_token_ttl_days: int = Field(default=14, ge=1, le=14)
     wg_auth_logout_callback_token: bool = False
-    wg_port_cache_seconds: int = Field(default=600, ge=30, le=86400)
+    wg_port_cache_seconds: int = Field(default=300, ge=30, le=86400)
     wg_auth_redirect_base: str = ""
 
     # Bot defaults

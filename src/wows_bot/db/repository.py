@@ -167,16 +167,24 @@ class Repository:
                 [status, now],
             )
 
-    def prune_old_data(self, *, daily_retention_days: int = 95, match_retention_days: int = 30) -> None:
+    def prune_old_data(
+        self,
+        *,
+        daily_retention_days: int = 95,
+        match_retention_days: int = 30,
+        stats_cache_retention_days: int = 14,
+    ) -> None:
         now = int(time.time())
         daily_cutoff = now - daily_retention_days * 86400
         match_cutoff = now - match_retention_days * 86400
+        cache_cutoff = now - stats_cache_retention_days * 86400
         with self.db.transaction() as tx:
             tx.execute("DELETE FROM daily_snapshots WHERE created_at < ?", [daily_cutoff])
             tx.execute(
                 "DELETE FROM match_groups WHERE status IN ('posted', 'finalized') AND created_at < ?",
                 [match_cutoff],
             )
+            tx.execute("DELETE FROM wg_account_stats_cache WHERE fetched_at < ?", [cache_cutoff])
             tx.execute(
                 """
                 DELETE FROM tracked_accounts
@@ -1779,3 +1787,184 @@ class Repository:
             )
         entries.sort(key=lambda e: (e["avg_damage"], e["win_rate"]), reverse=True)
         return entries[:limit]
+
+    # ------------------------------------------------------------------
+    # Persistent WG Public Account Stats Cache (Stale-While-Revalidate)
+    # ------------------------------------------------------------------
+    def get_account_stats_cache(self, realm: Realm, account_id: int) -> dict[str, Any] | None:
+        rows = self.db.query(
+            """
+            SELECT account_info_json, ships_stats_json, clan_json, fetched_at
+            FROM wg_account_stats_cache
+            WHERE realm = ? AND account_id = ?
+            """,
+            [realm, int(account_id)],
+        )
+        if not rows:
+            return None
+        r = rows[0]
+        try:
+            account_info = json.loads(r["account_info_json"])
+            ships_stats = json.loads(r["ships_stats_json"])
+            clan = json.loads(r["clan_json"]) if r["clan_json"] else None
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(account_info, dict) or not isinstance(ships_stats, list):
+            return None
+        if clan is not None and not isinstance(clan, dict):
+            clan = None
+        return {
+            "account_info": account_info,
+            "ships_stats": ships_stats,
+            "clan": clan,
+            "fetched_at": int(r["fetched_at"]),
+        }
+
+    def get_previous_ship_battle_time(
+        self,
+        realm: Realm,
+        account_id: int,
+        ship_id: int,
+        *,
+        before_battle_time: int,
+    ) -> int | None:
+        rows = self.db.query(
+            """
+            SELECT MAX(battle_time) AS prev_bt
+            FROM battle_records
+            WHERE realm = ? AND account_id = ? AND ship_id = ? AND battle_time < ?
+            """,
+            [realm, int(account_id), int(ship_id), int(before_battle_time)],
+        )
+        if not rows or rows[0]["prev_bt"] is None:
+            return None
+        return int(rows[0]["prev_bt"])
+
+    def get_account_stats_cache_clan(
+        self, realm: Realm, account_id: int
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Lightweight read of only `clan_json` (avoids parsing full `ships_stats_json`)."""
+        rows = self.db.query(
+            """
+            SELECT clan_json
+            FROM wg_account_stats_cache
+            WHERE realm = ? AND account_id = ?
+            """,
+            [realm, int(account_id)],
+        )
+        if not rows:
+            return False, None
+        raw = rows[0]["clan_json"]
+        if not raw:
+            return True, None
+        try:
+            clan = json.loads(raw)
+        except Exception:
+            return True, None
+        return True, clan if isinstance(clan, dict) else None
+
+    def upsert_account_stats_cache(
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        account_info: dict[str, Any],
+        ships_stats: list[dict[str, Any]],
+        clan: dict[str, Any] | None,
+        fetched_at: int | None = None,
+    ) -> int:
+        ts = int(time.time()) if fetched_at is None else int(fetched_at)
+        info_json = json.dumps(account_info, separators=(",", ":"))
+        ships_json = json.dumps(ships_stats, separators=(",", ":"))
+        clan_json = json.dumps(clan, separators=(",", ":")) if clan is not None else None
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                INSERT INTO wg_account_stats_cache (
+                    realm, account_id, account_info_json, ships_stats_json, clan_json, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(realm, account_id) DO UPDATE SET
+                    account_info_json = excluded.account_info_json,
+                    ships_stats_json = excluded.ships_stats_json,
+                    clan_json = excluded.clan_json,
+                    fetched_at = excluded.fetched_at
+                WHERE excluded.fetched_at >= wg_account_stats_cache.fetched_at
+                """,
+                [realm, int(account_id), info_json, ships_json, clan_json, ts],
+            )
+        return ts
+
+    def update_account_stats_cache_ships(
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        ships_stats: list[dict[str, Any]],
+        clan: dict[str, Any] | None = None,
+        update_clan: bool = False,
+        last_battle_time: int | None = None,
+        nickname: str | None = None,
+        fetched_at: int | None = None,
+    ) -> bool:
+        """Atomically refresh ships_stats (and optionally clan/last_battle_time) on an existing non-hidden cache entry."""
+        ts = int(time.time()) if fetched_at is None else int(fetched_at)
+        ships_json = json.dumps(ships_stats, separators=(",", ":"))
+        with self.db.transaction() as tx:
+            tracked = tx.query(
+                "SELECT hidden_profile FROM tracked_accounts WHERE realm = ? AND account_id = ?",
+                [realm, int(account_id)],
+            )
+            if tracked and int(tracked[0]["hidden_profile"] or 0) == 1:
+                tx.execute(
+                    "DELETE FROM wg_account_stats_cache WHERE realm = ? AND account_id = ?",
+                    [realm, int(account_id)],
+                )
+                return False
+            rows = tx.query(
+                """
+                SELECT account_info_json, clan_json, fetched_at
+                FROM wg_account_stats_cache
+                WHERE realm = ? AND account_id = ?
+                """,
+                [realm, int(account_id)],
+            )
+            if not rows:
+                return False
+            existing_fetched_at = int(rows[0]["fetched_at"])
+            if ts < existing_fetched_at:
+                return False
+            try:
+                info = json.loads(rows[0]["account_info_json"])
+            except Exception:
+                return False
+            if not isinstance(info, dict) or info.get("hidden_profile"):
+                return False
+            if last_battle_time is not None and last_battle_time > int(info.get("last_battle_time") or 0):
+                info["last_battle_time"] = int(last_battle_time)
+            if nickname:
+                info["nickname"] = str(nickname)
+            info_json = json.dumps(info, separators=(",", ":"))
+            clan_json = (
+                (json.dumps(clan, separators=(",", ":")) if clan is not None else None)
+                if update_clan
+                else rows[0]["clan_json"]
+            )
+            tx.execute(
+                """
+                UPDATE wg_account_stats_cache
+                SET account_info_json = ?,
+                    ships_stats_json = ?,
+                    clan_json = ?,
+                    fetched_at = ?
+                WHERE realm = ? AND account_id = ? AND fetched_at <= ?
+                """,
+                [info_json, ships_json, clan_json, ts, realm, int(account_id), ts],
+            )
+        return True
+
+    def delete_account_stats_cache(self, realm: Realm, account_id: int) -> None:
+        with self.db.transaction() as tx:
+            tx.execute(
+                "DELETE FROM wg_account_stats_cache WHERE realm = ? AND account_id = ?",
+                [realm, int(account_id)],
+            )

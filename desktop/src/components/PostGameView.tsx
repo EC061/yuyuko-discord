@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   RefreshCw,
   TrendingUp,
@@ -47,6 +47,7 @@ import { SignalQualityBadge, usePrFocus } from "./SignalQualityBadge";
 import type {
   Lang,
   LiveMatch,
+  MatchCoverage,
   MatchReplayScanState,
   MatchSummaryItem,
   PrFocusMode,
@@ -63,6 +64,7 @@ interface Props {
   onTriggerPoll: (id: string) => void;
   polling: boolean;
   replayScanStates?: Record<string, MatchReplayScanState>;
+  concludedNoReplayIds?: ReadonlySet<string>;
   onScanReplay?: (match: LiveMatch) => void;
   onPickReplayFile?: (match: LiveMatch) => void;
   onCancelAutoScan?: (matchId: string) => void;
@@ -907,9 +909,80 @@ function formatScanError(code: ReplayScanErrorCode, zh: boolean): string {
   }
 }
 
+function getConcludedReplayState(
+  coverage: MatchCoverage | undefined,
+  scanState: MatchReplayScanState | undefined,
+  concludedIds: ReadonlySet<string> | undefined,
+  matchId: string,
+  nowSec: number
+): {
+  concluded: boolean;
+  waitingNames: string[];
+  waitingCount: number;
+  waitUntil: number | null;
+} {
+  const hasReplay = coverage?.result_source === "replay";
+  const scanConcluded =
+    scanState?.phase === "incomplete-replay" &&
+    !scanState.stillWriting &&
+    !scanState.awaitingBattleEnd;
+  const concluded = Boolean(
+    coverage?.local_replay_unavailable || concludedIds?.has(matchId) || scanConcluded
+  );
+  if (hasReplay || !concluded) {
+    return { concluded, waitingNames: [], waitingCount: 0, waitUntil: null };
+  }
+  const waitUntil =
+    coverage?.teammate_wait_until !== undefined
+      ? coverage.teammate_wait_until
+      : scanConcluded
+        ? (scanState.waitUntil ?? null)
+        : null;
+  if (waitUntil != null && nowSec >= waitUntil) {
+    return { concluded: true, waitingNames: [], waitingCount: 0, waitUntil };
+  }
+  const waitingNames =
+    coverage?.pending_teammate_replays ??
+    (scanConcluded ? scanState.waitingTeammates : undefined) ??
+    [];
+  const rawCount =
+    coverage?.pending_teammate_count ??
+    (scanConcluded ? scanState.waitingCount : undefined) ??
+    waitingNames.length;
+  const waitingCount = Math.max(rawCount, waitingNames.length);
+  return { concluded: true, waitingNames, waitingCount, waitUntil };
+}
+
+function formatWaitingTeammateDetail(
+  waitingNames: string[],
+  waitingCount: number,
+  zh: boolean
+): string {
+  const list = waitingNames.join(zh ? "、" : ", ");
+  if (waitingNames.length > 0 && waitingCount > waitingNames.length) {
+    const extra = waitingCount - waitingNames.length;
+    return zh
+      ? `本机回放因提前退出缺少结算块，正在等待同队队友（${list} 等 ${waitingCount} 人）上传本局回放…`
+      : `Your local replay has no results block (left early); waiting for ${waitingCount} ally replays (${list} + ${extra} more)…`;
+  }
+  if (waitingNames.length > 0) {
+    return zh
+      ? `本机回放因提前退出缺少结算块，正在等待同队队友（${list}）上传本局回放…`
+      : `Your local replay has no results block (left early); waiting for ally replay (${list})…`;
+  }
+  return zh
+    ? `本机回放因提前退出缺少结算块，正在等待 ${waitingCount} 位同队队友上传本局回放…`
+    : `Your local replay has no results block (left early); waiting for ${
+        waitingCount === 1 ? "1 ally replay" : `${waitingCount} ally replays`
+      }…`;
+}
+
 function ReplayEnrichmentBar({
   match,
   hasReplay,
+  localReplayConcluded,
+  waitingNames,
+  waitingCount,
   state,
   zh,
   onScanReplay,
@@ -920,6 +993,9 @@ function ReplayEnrichmentBar({
 }: {
   match: LiveMatch;
   hasReplay: boolean;
+  localReplayConcluded?: boolean;
+  waitingNames?: string[];
+  waitingCount?: number;
   state: MatchReplayScanState;
   zh: boolean;
   onScanReplay?: (match: LiveMatch) => void;
@@ -986,6 +1062,54 @@ function ReplayEnrichmentBar({
           >
             <X className="w-3.5 h-3.5" />
           </button>
+        )}
+      </div>
+    );
+  }
+
+  const isActiveScan =
+    state.phase === "auto-scanning" ||
+    state.phase === "manual-scanning" ||
+    state.phase === "found-and-uploading";
+  const resolvedWaitingNames = waitingNames ?? [];
+  const resolvedWaitingCount = Math.max(waitingCount ?? 0, resolvedWaitingNames.length);
+  const isConcludedLocalIncomplete =
+    !isActiveScan &&
+    state.phase !== "error" &&
+    Boolean(localReplayConcluded);
+
+  if (isConcludedLocalIncomplete) {
+    // Local replay scanning for this user is concluded (early exit / closed client).
+    // Hide the missing-replay warning unless friendly desktop teammates may still upload a replay
+    // (shown even while `match.status === "live"` so rail & detail stay consistent).
+    if (resolvedWaitingCount === 0) return null;
+    return (
+      <div
+        data-testid="replay-enrichment-bar"
+        className="px-3.5 @[560px]:px-4 py-2.5 border-t border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2.5 text-xs min-w-0"
+        style={{ background: "color-mix(in srgb, var(--accent) 7%, var(--bg-card))" }}
+      >
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <Clock className="w-3.5 h-3.5 shrink-0 animate-pulse text-[var(--accent-text)]" />
+          <span className="min-w-0 break-words text-[var(--text-secondary)]">
+            <b className="text-[var(--text-primary)]">
+              {zh ? "本机回放扫描已结束" : "Local replay scan concluded"}
+            </b>
+            {" · "}
+            {formatWaitingTeammateDetail(resolvedWaitingNames, resolvedWaitingCount, zh)}
+          </span>
+        </div>
+        {onPickReplayFile && (
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onPickReplayFile(match)}
+              className="btn py-1 px-2.5 text-[11.5px]"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              {zh ? "选择回放文件…" : "Pick Replay…"}
+            </button>
+          </div>
         )}
       </div>
     );
@@ -1070,13 +1194,9 @@ function ReplayEnrichmentBar({
                 ? zh
                   ? "已定位本局回放，等待对局完全结束写入结算数据（提前回港需等本局结束）…"
                   : "Replay located; waiting for battle to finish writing results (early exit waits for match end)…"
-                : state.stillWriting
-                  ? zh
-                    ? `本局回放${state.fileName ? `（${state.fileName}）` : ""}仍在写入或被游戏占用，请稍后点击重新检查`
-                    : `Replay${state.fileName ? ` (${state.fileName})` : ""} is still being written or locked by the game; recheck shortly`
-                  : zh
-                    ? `找到本局回放${state.fileName ? `（${state.fileName}）` : ""}，但缺少战后结算块（提前退出或关闭了游戏客户端）`
-                    : `Replay${state.fileName ? ` (${state.fileName})` : ""} has no post-battle results block (left early or closed client)`}
+                : zh
+                  ? `本局回放${state.fileName ? `（${state.fileName}）` : ""}仍在写入或被游戏占用，请稍后点击重新检查`
+                  : `Replay${state.fileName ? ` (${state.fileName})` : ""} is still being written or locked by the game; recheck shortly`}
             </span>
           </>
         )}
@@ -1252,6 +1372,7 @@ export const PostGameView: React.FC<Props> = ({
   onTriggerPoll,
   polling,
   replayScanStates,
+  concludedNoReplayIds,
   onScanReplay,
   onPickReplayFile,
   onCancelAutoScan,
@@ -1325,9 +1446,45 @@ export const PostGameView: React.FC<Props> = ({
     [match]
   );
 
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const earliestWaitUntil = useMemo(() => {
+    let minTs: number | null = null;
+    const consider = (ts: number | null | undefined) => {
+      if (typeof ts === "number" && ts > nowSec && ts - nowSec <= 24 * 3600) {
+        if (minTs === null || ts < minTs) minTs = ts;
+      }
+    };
+    consider(match?.coverage?.teammate_wait_until);
+    if (match) {
+      const st = replayScanStates?.[match.id];
+      if (st?.phase === "incomplete-replay") consider(st.waitUntil);
+    }
+    for (const item of history) {
+      consider(item.coverage?.teammate_wait_until);
+      const st = replayScanStates?.[item.id];
+      if (st?.phase === "incomplete-replay") consider(st.waitUntil);
+    }
+    return minTs;
+  }, [match, history, replayScanStates, nowSec]);
+
+  useEffect(() => {
+    if (earliestWaitUntil === null) return;
+    const delayMs = Math.max(500, (earliestWaitUntil - Math.floor(Date.now() / 1000)) * 1000 + 250);
+    const tid = window.setTimeout(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, delayMs);
+    return () => window.clearTimeout(tid);
+  }, [earliestWaitUntil]);
+
   const hasReplay = match?.coverage?.result_source === "replay";
   const activeScanState: MatchReplayScanState = (match && replayScanStates?.[match.id]) || { phase: "idle" };
   const justUpgraded = activeScanState.phase === "upgraded" && !activeScanState.dismissed;
+  const activeConcludedState = match
+    ? getConcludedReplayState(match.coverage, activeScanState, concludedNoReplayIds, match.id, nowSec)
+    : { concluded: false, waitingNames: [], waitingCount: 0, waitUntil: null };
+  const activeLocalConcluded = activeConcludedState.concluded;
+  const activeWaitingNames = activeConcludedState.waitingNames;
+  const activeWaitingCount = activeConcludedState.waitingCount;
 
   const outcomeMeta = (outcome: string, status: string) =>
     outcome === "win"
@@ -1385,6 +1542,14 @@ export const PostGameView: React.FC<Props> = ({
             itemScan?.phase === "manual-scanning" ||
             itemScan?.phase === "found-and-uploading";
           const itemJustUpgraded = itemScan?.phase === "upgraded" && !itemScan.dismissed;
+          const itemConcluded = getConcludedReplayState(
+            item.coverage,
+            itemScan,
+            concludedNoReplayIds,
+            item.id,
+            nowSec
+          );
+          const itemConcludedNoReplay = !itemHasReplay && itemConcluded.concluded;
           return (
             <button
               key={item.id}
@@ -1433,7 +1598,25 @@ export const PostGameView: React.FC<Props> = ({
                     >
                       {zh ? "已补全" : "Replay ✓"}
                     </span>
-                  ) : !itemHasReplay && item.status !== "live" ? (
+                  ) : itemConcluded.waitingCount > 0 ? (
+                    <span
+                      className="chip shrink-0"
+                      style={{
+                        height: "14px",
+                        fontSize: "9.5px",
+                        padding: "0 4px",
+                        color: "var(--accent-text)",
+                        background: "color-mix(in srgb, var(--accent) 13%, transparent)",
+                      }}
+                      title={formatWaitingTeammateDetail(
+                        itemConcluded.waitingNames,
+                        itemConcluded.waitingCount,
+                        zh
+                      )}
+                    >
+                      {zh ? "等队友回放" : "Ally replay…"}
+                    </span>
+                  ) : itemConcludedNoReplay ? null : !itemHasReplay && item.status !== "live" ? (
                     <span
                       className="chip shrink-0"
                       style={{
@@ -1629,9 +1812,13 @@ export const PostGameView: React.FC<Props> = ({
                           )}
                           <span className="min-w-0 break-words">
                             {match.coverage.unsupported_mode
-                              ? zh
-                                ? "该战斗模式不受 WG /ships/stats/ 战后差值支持（扫描本地回放可解锁完整战后数据）。"
-                                : "This battle mode is not tracked by WG /ships/stats/ (scan local replay to unlock full post-game stats)."
+                              ? activeLocalConcluded && !hasReplay
+                                ? zh
+                                  ? "该战斗模式不受 WG /ships/stats/ 战后差值支持；本机回放缺少结算块，如有队友回放可手动导入。"
+                                  : "This battle mode is not tracked by WG /ships/stats/; local replay has no results block (you can still import a teammate's replay)."
+                                : zh
+                                  ? "该战斗模式不受 WG /ships/stats/ 战后差值支持（扫描本地回放可解锁完整战后数据）。"
+                                  : "This battle mode is not tracked by WG /ships/stats/ (scan local replay to unlock full post-game stats)."
                               : hasReplay
                                 ? zh
                                   ? `本地回放精确结算 · 全员 ${match.coverage.exact_count}/${match.coverage.total_humans} 单局实测数据（含裸经验、伤害构成与勋章），点击任意行看评分明细`
@@ -1656,7 +1843,25 @@ export const PostGameView: React.FC<Props> = ({
                               lang={lang}
                             />
                           )}
+                          {!hasReplay &&
+                            activeLocalConcluded &&
+                            activeWaitingCount === 0 &&
+                            onPickReplayFile && (
+                              <button
+                                type="button"
+                                onClick={() => onPickReplayFile(match)}
+                                className="text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
+                                title={
+                                  zh
+                                    ? "本机回放扫描已结束；如有队友完整回放文件可手动导入"
+                                    : "Local replay scan concluded; manually import a teammate's complete replay file if available"
+                                }
+                              >
+                                {zh ? "导入回放…" : "Import Replay…"}
+                              </button>
+                            )}
                           {hasReplay &&
+                            !activeLocalConcluded &&
                             selfPlayer &&
                             (selfPlayer.earned_credits == null || selfPlayer.earned_xp == null) &&
                             onScanReplay && (
@@ -1675,6 +1880,9 @@ export const PostGameView: React.FC<Props> = ({
                     <ReplayEnrichmentBar
                       match={match}
                       hasReplay={hasReplay}
+                      localReplayConcluded={activeLocalConcluded}
+                      waitingNames={activeWaitingNames}
+                      waitingCount={activeWaitingCount}
                       state={activeScanState}
                       zh={zh}
                       onScanReplay={onScanReplay}
@@ -1697,6 +1905,7 @@ export const PostGameView: React.FC<Props> = ({
                 onOpenBreakdown={handleOpenBreakdown}
                 hasReplay={hasReplay}
                 justUpgraded={justUpgraded}
+                suppressReplayHint={activeLocalConcluded || match.status === "live"}
                 title={
                   spotlightPlayers.length > 1
                     ? zh

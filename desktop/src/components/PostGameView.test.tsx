@@ -508,4 +508,197 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
     expect(barAfter.textContent).toContain("Failed to parse replay file");
     expect(barAfter.textContent).not.toContain("internal_raw_error_should_not_leak");
   });
+
+  it("hides missing-replay badge and warning bar when local incomplete replay is concluded with no teammates", () => {
+    const base = makeMatch(false);
+    const match: LiveMatch = {
+      ...base,
+      coverage: {
+        ...base.coverage,
+        local_replay_unavailable: true,
+        local_replay_unavailable_reason: "replay_incomplete_no_results",
+        local_replay_file_name: "20261202_Musashi.wowsreplay",
+        pending_teammate_replays: [],
+      },
+    };
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "incomplete-replay",
+            fileName: "20261202_Musashi.wowsreplay",
+            filePath: "/replays/20261202_Musashi.wowsreplay",
+            awaitingBattleEnd: false,
+            stillWriting: false,
+            waitingTeammates: [],
+          },
+        }}
+        onScanReplay={vi.fn()}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
+    expect(screen.queryByText("缺回放")).toBeNull();
+    expect(screen.queryByText("重新检查回放")).toBeNull();
+    expect(screen.queryByText(/补全回放可解锁/)).toBeNull();
+    // Quiet inline escape hatch remains available to manually import a teammate's replay file
+    expect(screen.getByText("导入回放…")).toBeTruthy();
+  });
+
+  it("shows waiting-for-teammates indicator instead of missing-replay marker when friendly teammates may upload", () => {
+    const base = makeMatch(false);
+    const futureWait = Math.floor(Date.now() / 1000) + 1800;
+    const match: LiveMatch = {
+      ...base,
+      status: "post_pending",
+      outcome: "unknown",
+      coverage: {
+        ...base.coverage,
+        local_replay_unavailable: true,
+        pending_teammate_replays: ["kent5g"],
+        pending_teammate_count: 1,
+        teammate_wait_until: futureWait,
+      },
+    };
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        replayScanStates={{
+          [match.id]: {
+            phase: "incomplete-replay",
+            fileName: "20261202_Musashi.wowsreplay",
+            filePath: "/replays/20261202_Musashi.wowsreplay",
+            awaitingBattleEnd: false,
+            stillWriting: false,
+            waitingTeammates: ["kent5g"],
+            waitingCount: 1,
+            waitUntil: futureWait,
+          },
+        }}
+        onScanReplay={vi.fn()}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByText("缺回放")).toBeNull();
+    expect(screen.getAllByText("等队友回放").length).toBeGreaterThan(0);
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("本机回放扫描已结束");
+    expect(bar.textContent).toContain("kent5g");
+    expect(within(bar).queryByText("重新检查回放")).toBeNull();
+    expect(screen.queryByText(/补全回放可解锁/)).toBeNull();
+  });
+
+  it("shows waiting banner on live early-exit matches and uses count-only copy for non-guildmate allies", () => {
+    const base = makeMatch(false);
+    const futureWait = Math.floor(Date.now() / 1000) + 1200;
+    const match: LiveMatch = {
+      ...base,
+      status: "live",
+      outcome: "unknown",
+      coverage: {
+        ...base.coverage,
+        local_replay_unavailable: true,
+        pending_teammate_replays: [],
+        pending_teammate_count: 1,
+        teammate_wait_until: futureWait,
+      },
+    };
+    render(
+      <PostGameView
+        lang="en"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onScanReplay={vi.fn()}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByText("No Replay")).toBeNull();
+    expect(screen.getAllByText("Ally replay…").length).toBeGreaterThan(0);
+    const bar = screen.getByTestId("replay-enrichment-bar");
+    expect(bar.textContent).toContain("Local replay scan concluded");
+    expect(bar.textContent).toContain("1 ally replay");
+    expect(bar.textContent).not.toContain("()");
+  });
+
+  it("auto-expires waiting state when teammate_wait_until is in the past and hides own-earnings prompt after squad_shared", () => {
+    const base = makeMatch(false);
+    const expiredMatch: LiveMatch = {
+      ...base,
+      coverage: {
+        ...base.coverage,
+        local_replay_unavailable: true,
+        pending_teammate_replays: ["kent5g"],
+        pending_teammate_count: 1,
+        teammate_wait_until: Math.floor(Date.now() / 1000) - 60,
+      },
+    };
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={expiredMatch}
+        history={makeHistory(expiredMatch)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
+    expect(screen.queryByText("等队友回放")).toBeNull();
+    expect(screen.queryByText("缺回放")).toBeNull();
+
+    // v0.0.7 local-only concluded fallback without server coverage flags
+    const v7Match = makeMatch(false);
+    rerender(
+      <PostGameView
+        lang="zh"
+        match={v7Match}
+        history={makeHistory(v7Match)}
+        concludedNoReplayIds={new Set([v7Match.id])}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onPickReplayFile={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
+    expect(screen.queryByText("缺回放")).toBeNull();
+
+    // Squad-shared replay after local concluded hides "补全个人银币/经验"
+    const squadMatch = makeMatch(true);
+    squadMatch.coverage.replay_source = "squad_shared";
+    squadMatch.coverage.local_replay_unavailable = true;
+    squadMatch.players = squadMatch.players.map((p) =>
+      p.is_self ? { ...p, earned_credits: null, earned_xp: null } : p
+    );
+    rerender(
+      <PostGameView
+        lang="zh"
+        match={squadMatch}
+        history={makeHistory(squadMatch)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onScanReplay={vi.fn()}
+      />
+    );
+    expect(screen.queryByText("补全个人银币/经验")).toBeNull();
+  });
 });

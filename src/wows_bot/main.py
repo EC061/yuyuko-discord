@@ -117,7 +117,7 @@ async def run_app(settings: Settings) -> None:
         constants_cache_dir=settings.data_dir / "wows_constants",
     )
     renderer = CardRenderer(settings, i18n)
-    wg_auth_repo = WgAuthRepository(dbm)
+    wg_auth_repo = WgAuthRepository(dbm, origin=settings.wg_auth_origin)
 
     bot_holder: list[WoWSDiscordBot | None] = [None]
 
@@ -313,6 +313,9 @@ async def run_app(settings: Settings) -> None:
                 await cur.close()
         if worker is not None:
             await worker.stop()
+        await wg_auth.cancel_background_tasks()
+        await queries.cancel_background_tasks()
+        await festive.cancel_background_tasks()
         await renderer.close()
         await auth.aclose()
         await wg.aclose()
