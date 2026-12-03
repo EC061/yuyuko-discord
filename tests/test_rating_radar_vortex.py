@@ -2286,3 +2286,243 @@ async def test_radar_late_recovery_baseline_guard_terminal_cleanup_and_wg_disabl
     finally:
         await wg.aclose()
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cross_replica_radar_ingest_never_raises_unique_conflict_and_relays_stage2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two RadarService instances sharing one SQLite DB (prod + staging) ingesting the same battle
+    at the exact same instant must both succeed with the same match ID and relay Stage-2 updates."""
+    dbm, repo, accounts, wg1, events1, radar1, owner = _seed_retry_env(tmp_path, "race_ingest")
+    wg2 = WGApiClient("test_key", rate_per_sec=500.0)
+    events2 = EventBus()
+    radar2 = RadarService(repo, accounts, wg2, events2)
+
+    started = int(time.time()) - 30
+    both_in_stage1 = asyncio.Event()
+    entered = 0
+
+    async def _sync_search(realm: str, nicknames: list[str], *, priority: int = 0):
+        nonlocal entered
+        entered += 1
+        if entered >= 2:
+            both_in_stage1.set()
+        await asyncio.wait_for(both_in_stage1.wait(), timeout=2.0)
+        return {"racecap": {"account_id": 7001, "nickname": "RaceCap"}}
+
+    async def _fake_info(realm: str, aids: list[int], *, priority: int = 0):
+        return {
+            7001: {
+                "account_id": 7001,
+                "nickname": "RaceCap",
+                "hidden_profile": False,
+                "last_battle_time": started - 1200,
+                "statistics": {"pvp": {"battles": 1200, "wins": 650}},
+            }
+        }
+
+    async def _fake_clan(realm: str, aids: list[int], *, priority: int = 0):
+        return {7001: {"tag": "SQ8", "clan_id": 1}}
+
+    async def _fake_ships(realm: str, aid: int, **_kwargs: object):
+        return _make_ship_payload(4178523856, battles=35)
+
+    for w in (wg1, wg2):
+        monkeypatch.setattr(w, "search_accounts_exact_batch", _sync_search)
+        monkeypatch.setattr(w, "get_accounts_info_batch", _fake_info)
+        monkeypatch.setattr(w, "get_accounts_clan_batch", _fake_clan)
+        monkeypatch.setattr(w, "get_account_ships_stats", _fake_ships)
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(radar1, "_sleep", _fast_sleep)
+    monkeypatch.setattr(radar2, "_sleep", _fast_sleep)
+
+    try:
+        async with events1.subscribe(owner.id) as sub1, events2.subscribe(owner.id) as sub2:
+            kwargs = {
+                "owner_account_id": owner.id,
+                "realm": "na",
+                "map_name": "spaces/57_RioDeJaneiro",
+                "map_display_name": "57_RioDeJaneiro",
+                "match_group": "pvp",
+                "game_logic": "Domination",
+                "started_at": started,
+                "vehicles": [{"name": "RaceCap", "ship_id": 4178523856, "relation": 0}],
+                "lang": "zh",
+            }
+            doc1, doc2 = await asyncio.gather(
+                radar1.ingest_live_match(**kwargs),
+                radar2.ingest_live_match(**kwargs),
+            )
+            assert doc1["id"] == doc2["id"]
+
+            while radar1._bg_tasks or radar2._bg_tasks:
+                tasks = list(radar1._bg_tasks) + list(radar2._bg_tasks)
+                if tasks:
+                    await asyncio.gather(*tasks)
+
+            # Both replicas' WebSocket subscribers received radar.completed with resolved predictions!
+            for sub in (sub1, sub2):
+                evs: list[dict[str, object]] = []
+                while not sub.empty():
+                    evs.append(sub.get_nowait())
+                completed = [e for e in evs if e.get("type") == "radar.completed"]
+                assert completed, f"expected radar.completed event, got {evs}"
+                assert completed[-1]["match"]["players"][0]["predicted_rating"] is not None  # type: ignore[index]
+    finally:
+        await wg1.aclose()
+        await wg2.aclose()
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_poller_survives_clan_504_and_worker_disables_deleted_discord_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WG /clans/accountinfo/ 504 must not abort battle polling, and Discord 404/10003 Unknown Channel
+    must disable stale channel subscriptions without failing/retrying the render job."""
+    from unittest.mock import AsyncMock
+
+    from wows_bot.clients.pr_source import PRSourceClient
+    from wows_bot.clients.wg_api import WGApiError
+    from wows_bot.config import Settings
+    from wows_bot.services.poller import PollerService
+    from wows_bot.services.worker import WorkerRunner
+
+    dbm = DatabaseManager(tmp_path / "discord_resilience.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    settings = Settings(db_path=tmp_path / "discord_resilience.db", wg_application_id="test_key")
+    wg = WGApiClient("test_key", rate_per_sec=500.0)
+    pr_client = PRSourceClient(settings.wows_numbers_pr_url)
+    try:
+        sid = 4178523856
+        repo.upsert_ships([ShipMeta(sid, "Satsuma", "萨摩", 11, "Battleship", "japan", False, True, "", "", "")])
+        repo.upsert_pr_expected({sid: ExpectedShipValues(sid, 110000.0, 0.85, 51.0)})
+
+        # Subscribe one player to TWO channels: one healthy, one deleted (404/10003)
+        repo.set_subscription(
+            realm="na",
+            account_id=9001,
+            nickname="PushCap",
+            guild_id="g1",
+            channel_id="ch_good",
+            user_id="u1",
+            enabled=True,
+        )
+        repo.set_subscription(
+            realm="na",
+            account_id=9001,
+            nickname="PushCap",
+            guild_id="g1",
+            channel_id="ch_deleted",
+            user_id="u1",
+            enabled=True,
+        )
+        now = int(time.time())
+        repo.save_ship_snapshots(
+            "na",
+            9001,
+            {
+                sid: {
+                    "pvp_solo": {
+                        "battles": 10,
+                        "wins": 5,
+                        "survived_battles": 5,
+                        "damage_dealt": 1_000_000,
+                        "frags": 10,
+                        "xp": 15_000,
+                        "damage_scouting": 100_000,
+                        "art_agro": 5_000_000,
+                        "torpedo_agro": 0,
+                        "planes_killed": 10,
+                        "main_hits": 200,
+                        "main_shots": 600,
+                        "max_damage_dealt": 150_000,
+                        "max_frags_battle": 3,
+                    }
+                }
+            },
+            last_battle_time=now - 600,
+            old_snapshots=None,
+            nickname="PushCap",
+            clan_id=42,
+            clan_tag="SQ8",
+            mark_seeded=True,
+            daily_snapshot_date="2026-12-03",
+        )
+
+        poller = PollerService(settings, repo, wg, pr_client)
+        monkeypatch.setattr(
+            wg,
+            "get_account_clan",
+            AsyncMock(side_effect=WGApiError("WG API error (504) on na:/clans/accountinfo/: SOURCE_NOT_AVAILABLE", code=504)),
+        )
+        monkeypatch.setattr(
+            wg,
+            "get_account_ships_stats",
+            AsyncMock(
+                return_value=[
+                    {
+                        "ship_id": sid,
+                        "pvp_solo": {
+                            "battles": 11,
+                            "wins": 6,
+                            "survived_battles": 6,
+                            "damage_dealt": 1_140_000,
+                            "frags": 12,
+                            "xp": 17_200,
+                            "damage_scouting": 120_000,
+                            "art_agro": 6_000_000,
+                            "torpedo_agro": 0,
+                            "planes_killed": 12,
+                            "main_battery": {"hits": 225, "shots": 660},
+                            "max_damage_dealt": 150_000,
+                            "max_frags_battle": 3,
+                        },
+                    }
+                ]
+            ),
+        )
+
+        group_ids = await poller.process_player_diff(
+            "na", 9001, nickname="PushCap", last_battle_time=now - 60
+        )
+        assert len(group_ids) == 1
+        mg_id = group_ids[0]
+        group = repo.get_match_group_with_records(mg_id)
+        assert group is not None and group["records"][0]["clan_tag"] == "SQ8"
+
+        class _FakeNotFound(Exception):
+            status = 404
+            code = 10003
+
+        delivered: list[str] = []
+
+        async def _deliver(channel_id: str, _img: bytes, _fname: str) -> str:
+            if channel_id == "ch_deleted":
+                raise _FakeNotFound("404 Not Found (error code: 10003): Unknown Channel")
+            delivered.append(channel_id)
+            return "msg_ok_1"
+
+        fake_renderer = AsyncMock()
+        fake_renderer.render_match_group = AsyncMock(return_value=b"png")
+        worker = WorkerRunner(
+            settings=settings,
+            repo=repo,
+            poller=poller,
+            renderer=fake_renderer,
+            deliver_image=_deliver,
+            accounts_repo=accounts,
+        )
+        # Must NOT raise on 404/10003; must deliver to ch_good and disable ch_deleted!
+        await worker._handle_render_and_post(mg_id)
+        assert delivered == ["ch_good"]
+        assert repo.get_target_channels_for_match_group(mg_id) == [("g1", "ch_good")]
+    finally:
+        await wg.aclose()
+        await pr_client.aclose()
+        dbm.close()

@@ -1658,9 +1658,10 @@ class AccountsRepository:
     # Live Matches & Post-Game Summaries (per-owner access enforced)
     # ------------------------------------------------------------------
     def get_live_match_by_idempotency(
-        self, owner_account_id: str, ingest_idempotency_key: str
+        self, owner_account_id: str, ingest_idempotency_key: str, *, tx: Any | None = None
     ) -> dict[str, Any] | None:
-        rows = self.db.query(
+        conn = tx if tx is not None else self.db
+        rows = conn.query(
             """
             SELECT * FROM live_matches
             WHERE owner_account_id = ? AND ingest_idempotency_key = ?
