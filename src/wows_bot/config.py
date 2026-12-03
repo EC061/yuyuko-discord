@@ -142,6 +142,7 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=Path("/data"))
     db_path: Path | None = None
     honker_watch_interval_ms: int = 25
+    compact_history: bool = False
 
     # Polling & Division Coalescing
     poll_interval_seconds: int = 60

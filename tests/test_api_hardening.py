@@ -244,9 +244,9 @@ def test_parity_router_per_account_rate_limit(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Prune orphaned tracked_accounts
+# 3. Retain inactive players without polling them
 # ---------------------------------------------------------------------------
-def test_prune_old_data_deletes_only_orphaned_tracked_accounts(tmp_path: Path) -> None:
+def test_tracked_accounts_keep_inactive_players_out_of_polling(tmp_path: Path) -> None:
     dbm = DatabaseManager(tmp_path / "prune_test.db", watch_interval_ms=10).open()
     try:
         repo = Repository(dbm)
@@ -266,7 +266,7 @@ def test_prune_old_data_deletes_only_orphaned_tracked_accounts(tmp_path: Path) -
             enabled=True,
         )
 
-        # 3. Disabled subscription only (no binding/follow) -> MUST be pruned
+        # 3. Disabled subscription only (no binding/follow)
         repo.set_subscription(
             realm="na",
             account_id=1003,
@@ -287,19 +287,21 @@ def test_prune_old_data_deletes_only_orphaned_tracked_accounts(tmp_path: Path) -
         )
         accounts.add_follow(acc.id, "eu", 1004, "FollowedPlayer")
 
-        # 5. Completely unreferenced tracked_accounts row + same account_id on another realm -> MUST be pruned
+        # 5. Unreferenced players, including the same account ID in a different realm
         with repo.db.transaction() as tx:
             tx.execute("INSERT INTO tracked_accounts (realm, account_id, nickname) VALUES ('asia', 9999, 'Orphan')")
             tx.execute("INSERT INTO tracked_accounts (realm, account_id, nickname) VALUES ('eu', 1001, 'WrongRealm')")
 
-        repo.prune_old_data()
+        assert [a.account_id for a in repo.list_tracked_accounts("na")] == [1001, 1002]
+        assert [a.account_id for a in repo.list_tracked_accounts("eu")] == [1004]
+        assert repo.list_tracked_accounts("asia") == []
 
         assert repo.get_tracked_account("na", 1001) is not None
         assert repo.get_tracked_account("na", 1002) is not None
         assert repo.get_tracked_account("eu", 1004) is not None
-        assert repo.get_tracked_account("na", 1003) is None
-        assert repo.get_tracked_account("asia", 9999) is None
-        assert repo.get_tracked_account("eu", 1001) is None
+        assert repo.get_tracked_account("na", 1003) is not None
+        assert repo.get_tracked_account("asia", 9999) is not None
+        assert repo.get_tracked_account("eu", 1001) is not None
     finally:
         dbm.close()
 

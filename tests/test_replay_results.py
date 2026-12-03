@@ -265,8 +265,8 @@ def _match_doc(
     }
 
 
-def _build_api(tmp_path: Path) -> tuple[TestClient, ApiContainer, DatabaseManager]:
-    dbm = DatabaseManager(tmp_path / "replay_api.db").open()
+def _build_api(tmp_path: Path, *, compact_history: bool = False) -> tuple[TestClient, ApiContainer, DatabaseManager]:
+    dbm = DatabaseManager(tmp_path / "replay_api.db", compact_history=compact_history).open()
     repo = Repository(dbm)
     accounts = AccountsRepository(dbm)
     settings = Settings(
@@ -874,8 +874,9 @@ async def test_stage2_and_postgame_poll_preserve_replay_data(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> None:
-    client, container, dbm = _build_api(tmp_path)
+@pytest.mark.parametrize("compact_history", [False, True])
+async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path, compact_history: bool) -> None:
+    client, container, dbm = _build_api(tmp_path, compact_history=compact_history)
     try:
         raw = _raw()
         const = _constants()
@@ -984,8 +985,9 @@ async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_concurrent_squadmate_uploads_preserve_all_earnings(tmp_path: Path) -> None:
-    dbm = DatabaseManager(tmp_path / "concurrent.db").open()
+@pytest.mark.parametrize("compact_history", [False, True])
+async def test_concurrent_squadmate_uploads_preserve_all_earnings(tmp_path: Path, compact_history: bool) -> None:
+    dbm = DatabaseManager(tmp_path / "concurrent.db", compact_history=compact_history).open()
     repo = Repository(dbm)
     accounts = AccountsRepository(dbm)
     radar = RadarService(

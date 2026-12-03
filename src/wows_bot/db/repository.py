@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from wows_bot.config import Language, Realm
+from wows_bot.db.history_codec import decode_history, encode_history
 from wows_bot.db.schema import DatabaseManager
 from wows_bot.services.pr import ExpectedShipValues
 
@@ -151,7 +152,7 @@ class Repository:
         return self.dbm.db
 
     # ------------------------------------------------------------------
-    # Heartbeat & Retention Maintenance
+    # Worker heartbeat
     # ------------------------------------------------------------------
     def touch_heartbeat(self, status: str = "ok") -> None:
         now = int(time.time())
@@ -165,46 +166,6 @@ class Repository:
                     updated_at = excluded.updated_at
                 """,
                 [status, now],
-            )
-
-    def prune_old_data(
-        self,
-        *,
-        daily_retention_days: int = 95,
-        match_retention_days: int = 30,
-        stats_cache_retention_days: int = 14,
-    ) -> None:
-        now = int(time.time())
-        daily_cutoff = now - daily_retention_days * 86400
-        match_cutoff = now - match_retention_days * 86400
-        cache_cutoff = now - stats_cache_retention_days * 86400
-        with self.db.transaction() as tx:
-            tx.execute("DELETE FROM daily_snapshots WHERE created_at < ?", [daily_cutoff])
-            tx.execute(
-                "DELETE FROM match_groups WHERE status IN ('posted', 'finalized') AND created_at < ?",
-                [match_cutoff],
-            )
-            tx.execute("DELETE FROM wg_account_stats_cache WHERE fetched_at < ?", [cache_cutoff])
-            tx.execute(
-                """
-                DELETE FROM tracked_accounts
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM user_bindings ub
-                    WHERE ub.realm = tracked_accounts.realm
-                      AND ub.account_id = tracked_accounts.account_id
-                )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM tracked_subscriptions ts
-                    WHERE ts.realm = tracked_accounts.realm
-                      AND ts.account_id = tracked_accounts.account_id
-                      AND ts.enabled = 1
-                )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM app_follows af
-                    WHERE af.realm = tracked_accounts.realm
-                      AND af.account_id = tracked_accounts.account_id
-                )
-                """
             )
 
     # ------------------------------------------------------------------
@@ -470,15 +431,23 @@ class Repository:
             )
 
     def list_tracked_accounts(self, realm: Realm) -> list[TrackedAccount]:
+        """List players who still have a binding, enabled subscription, or follow for polling."""
         rows = self.db.query(
             """
             SELECT realm, account_id, nickname, clan_id, clan_tag,
                    last_battle_time, last_polled_at, baseline_seeded, hidden_profile
             FROM tracked_accounts
             WHERE realm = ?
+              AND account_id IN (
+                SELECT account_id FROM user_bindings WHERE realm = ?
+                UNION
+                SELECT account_id FROM tracked_subscriptions WHERE realm = ? AND enabled = 1
+                UNION
+                SELECT account_id FROM app_follows WHERE realm = ?
+              )
             ORDER BY account_id ASC
             """,
-            [realm],
+            [realm, realm, realm, realm],
         )
         return [_row_to_tracked(r) for r in rows]
 
@@ -681,11 +650,14 @@ class Repository:
                 [realm, account_id, daily_snapshot_date],
             )
             if not exists:
+                payload, base_date = self._daily_snapshot_payload(
+                    tx, realm, account_id, daily_snapshot_date, {str(k): v for k, v in snapshots.items()}
+                )
                 tx.execute(
                     """
                     INSERT INTO daily_snapshots (
-                        realm, account_id, snapshot_date, summary_json, ships_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        realm, account_id, snapshot_date, summary_json, ships_json, created_at, base_snapshot_date
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(realm, account_id, snapshot_date) DO NOTHING
                     """,
                     [
@@ -693,41 +665,103 @@ class Repository:
                         account_id,
                         daily_snapshot_date,
                         json.dumps({"last_battle_time": last_battle_time}, separators=(",", ":")),
-                        json.dumps(snapshots, separators=(",", ":")),
+                        payload,
                         now,
+                        base_date,
                     ],
                 )
+
+    def _daily_snapshot_payload(
+        self, tx: Any, realm: str, account_id: int, snapshot_date: str, ships: dict[str, Any],
+    ) -> tuple[str | bytes, str | None]:
+        full = encode_history(ships, compact=self.dbm.compact_history)
+        if not self.dbm.compact_history:
+            return full, None
+
+        # Start a new checkpoint each UTC month. Late inserts never rebase existing days.
+        previous = self._read_daily_snapshot(
+            tx, realm, account_id, snapshot_date, month_start=snapshot_date[:7] + "-01",
+        )
+        if previous is None:
+            return full, None
+        base = previous["ships"]
+        changes = {ship: value for ship, value in ships.items() if ship not in base or value != base[ship]}
+        removed = sorted(base.keys() - ships.keys())
+        delta = encode_history([changes, removed], compact=True)
+        delta_bytes = delta.encode() if isinstance(delta, str) else delta
+        full_bytes = full.encode() if isinstance(full, str) else full
+        if len(delta_bytes) + len(previous["snapshot_date"]) < len(full_bytes):
+            return delta, previous["snapshot_date"]
+        return full, None
+
+    @staticmethod
+    def _read_daily_snapshot(
+        conn: Any, realm: str, account_id: int, target_date: str, *, month_start: str | None = None,
+    ) -> dict[str, Any] | None:
+        if month_start is None:
+            target = """
+                COALESCE(
+                    (SELECT MAX(snapshot_date) FROM daily_snapshots WHERE realm = ?1 AND account_id = ?2 AND snapshot_date <= ?3),
+                    (SELECT MIN(snapshot_date) FROM daily_snapshots WHERE realm = ?1 AND account_id = ?2)
+                )
+            """
+            params = [realm, account_id, target_date]
+        else:
+            target = """
+                (SELECT MAX(snapshot_date) FROM daily_snapshots
+                 WHERE realm = ?1 AND account_id = ?2 AND snapshot_date < ?3 AND snapshot_date >= ?4)
+            """
+            params = [realm, account_id, target_date, month_start]
+        rows = conn.query(
+            f"""
+            WITH RECURSIVE chain AS (
+                SELECT snapshot_date, summary_json, ships_json, base_snapshot_date
+                FROM daily_snapshots
+                WHERE realm = ?1 AND account_id = ?2 AND snapshot_date = {target}
+                UNION ALL
+                SELECT d.snapshot_date, d.summary_json, d.ships_json, d.base_snapshot_date
+                FROM chain JOIN daily_snapshots d
+                  ON d.realm = ?1 AND d.account_id = ?2 AND d.snapshot_date = chain.base_snapshot_date
+                WHERE d.snapshot_date < chain.snapshot_date
+            )
+            SELECT * FROM chain ORDER BY snapshot_date ASC
+            """,
+            params,
+        )
+        if not rows:
+            return None
+        if rows[0]["base_snapshot_date"] is not None:
+            raise ValueError("Daily snapshot is missing its base")
+        ships = decode_history(rows[0]["ships_json"])
+        for row in rows[1:]:
+            changes, removed = decode_history(row["ships_json"])
+            for ship in removed:
+                ships.pop(ship, None)
+            ships.update(changes)
+        return {
+            "snapshot_date": rows[-1]["snapshot_date"],
+            "summary": json.loads(rows[-1]["summary_json"]),
+            "ships": ships,
+        }
 
     def get_daily_snapshot_on_or_before(
         self, realm: Realm, account_id: int, target_date: str
     ) -> dict[str, Any] | None:
-        rows = self.db.query(
-            """
-            SELECT snapshot_date, summary_json, ships_json
-            FROM daily_snapshots
-            WHERE realm = ? AND account_id = ? AND snapshot_date <= ?
-            ORDER BY snapshot_date DESC LIMIT 1
-            """,
-            [realm, account_id, target_date],
+        result = self._read_daily_snapshot(self.db, realm, account_id, target_date)
+        if result is not None:
+            result["ships"] = {int(k): v for k, v in result["ships"].items()}
+        return result
+
+    def compact_daily_snapshot(self, tx: Any, row: dict[str, Any]) -> None:
+        if row["base_snapshot_date"] is not None or isinstance(row["ships_json"], bytes):
+            return
+        payload, base_date = self._daily_snapshot_payload(
+            tx, row["realm"], row["account_id"], row["snapshot_date"], decode_history(row["ships_json"])
         )
-        if not rows:
-            rows = self.db.query(
-                """
-                SELECT snapshot_date, summary_json, ships_json
-                FROM daily_snapshots
-                WHERE realm = ? AND account_id = ?
-                ORDER BY snapshot_date ASC LIMIT 1
-                """,
-                [realm, account_id],
-            )
-        if not rows:
-            return None
-        r = rows[0]
-        return {
-            "snapshot_date": str(r["snapshot_date"]),
-            "summary": json.loads(r["summary_json"]),
-            "ships": {int(k): v for k, v in json.loads(r["ships_json"]).items()},
-        }
+        tx.execute(
+            "UPDATE daily_snapshots SET ships_json = ?, base_snapshot_date = ? WHERE rowid = ?",
+            [payload, base_date, row["history_rowid"]],
+        )
 
     # ------------------------------------------------------------------
     # Atomic Snapshot + Battle Recording + Division Coalescing + Honker Outbox
@@ -1630,6 +1664,7 @@ class Repository:
         mode: str = "pvp",
         min_ship_samples: int = 30,
         min_class_samples: int = 50,
+        since_ts: int = 0,
     ) -> dict[str, Any]:
         rows = self.db.query(
             """
@@ -1643,11 +1678,11 @@ class Repository:
                        ) AS position
                 FROM radar_player_match_scores
                 WHERE model_version = ? AND mode = ? AND signal_tier = 'replay_verified'
-                  AND is_afk = 0 AND short_game = 0 AND actual_raw_xp > 0
+                  AND is_afk = 0 AND short_game = 0 AND actual_raw_xp > 0 AND played_at >= ?
             )
             SELECT * FROM verified WHERE position = 1
             """,
-            [model_version, mode],
+            [model_version, mode, since_ts],
         )
         arenas: set[tuple[str, int | str]] = set()
         cohorts: dict[tuple[str, str], list[tuple[float, tuple[str, int | str], int]]] = defaultdict(list)

@@ -147,6 +147,20 @@ When a newer version upgrades `SCHEMA_VERSION`, `DatabaseManager` automatically 
 > - Store `WG_TOKEN_KEYS` in a separate secret backup outside `/data` so DB backups alone cannot decrypt `wg_authorizations` or `wg_private_snapshots`.
 > - If you run a **staging** instance against a shared SQLite database, set `WG_AUTH_ORIGIN=staging` and `WG_AUTH_MAINTENANCE_ENABLED=false` in staging `.env` so staging cannot rotate, overwrite, or revoke production WG tokens.
 
+### Compact player and match history
+
+History has no age limit. To reduce SQLite growth, deploy the updated image to **every container that shares the database** before setting `COMPACT_HISTORY=true` on those containers. The new code reads both storage formats. Older builds cannot read compact rows, even after the flag is turned off.
+
+With the flag enabled, new daily player snapshots store compressed checkpoints or changes from an earlier snapshot in the same UTC month. Radar reports and normalized replay results are compressed. Reports for the same verified arena can share identical public replay facts while keeping each owner's report and private fields separate.
+
+To convert existing rows, take a SQLite backup and run the command against the same mounted data volume with the updated image:
+
+```bash
+docker compose exec wows-discord-bot wows-bot --compact-history
+```
+
+The command processes small transactions and can be rerun after interruption. Freed SQLite pages are available for new records. To return free pages to the filesystem, run SQLite `VACUUM` during a maintenance window with all database writers stopped and room for a temporary copy.
+
 ### Upgrades & Migrations
 
 To upgrade to the latest image without tearing down the network or volume:

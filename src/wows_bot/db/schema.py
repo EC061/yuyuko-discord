@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -702,6 +702,32 @@ MIGRATION_V10_SQL: tuple[str, ...] = (
     """,
 )
 
+MIGRATION_V11_SQL = (
+    "ALTER TABLE daily_snapshots ADD COLUMN base_snapshot_date TEXT",
+    "CREATE TABLE radar_shared_players (key TEXT PRIMARY KEY, players_blob BLOB NOT NULL)",
+    "ALTER TABLE live_matches ADD COLUMN shared_players_key TEXT REFERENCES radar_shared_players(key)",
+    "CREATE INDEX idx_live_matches_shared_players ON live_matches(shared_players_key) WHERE shared_players_key IS NOT NULL",
+    """
+    CREATE TRIGGER trg_live_matches_release_shared_players_after_update
+    AFTER UPDATE OF shared_players_key ON live_matches
+    WHEN OLD.shared_players_key IS NOT NULL AND OLD.shared_players_key IS NOT NEW.shared_players_key
+    BEGIN
+        DELETE FROM radar_shared_players WHERE key = OLD.shared_players_key
+          AND NOT EXISTS (SELECT 1 FROM live_matches WHERE shared_players_key = OLD.shared_players_key);
+    END
+    """,
+    """
+    CREATE TRIGGER trg_live_matches_release_shared_players_after_delete
+    AFTER DELETE ON live_matches
+    WHEN OLD.shared_players_key IS NOT NULL
+    BEGIN
+        DELETE FROM radar_shared_players WHERE key = OLD.shared_players_key
+          AND NOT EXISTS (SELECT 1 FROM live_matches WHERE shared_players_key = OLD.shared_players_key);
+    END
+    """,
+)
+
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -713,16 +739,18 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     8: MIGRATION_V8_SQL,
     9: MIGRATION_V9_SQL,
     10: MIGRATION_V10_SQL,
+    11: MIGRATION_V11_SQL,
 }
 
 
 class DatabaseManager:
     """Owns the single SQLite WAL file + Honker queues."""
 
-    def __init__(self, db_path: Path, watch_interval_ms: int = 25) -> None:
+    def __init__(self, db_path: Path, watch_interval_ms: int = 25, *, compact_history: bool = False) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.watch_interval_ms = watch_interval_ms
+        self.compact_history = compact_history
         self._db: honker.Database | None = None
         self.poll_queue: honker.Queue | None = None
         self.match_queue: honker.Queue | None = None
