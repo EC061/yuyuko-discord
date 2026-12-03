@@ -14,6 +14,7 @@ import respx
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import ShipMeta
 from wows_bot.db.schema import DatabaseManager
+from wows_bot.services.llm_prompts import PROMPT_VERSION
 from wows_bot.services.llm_summary import LLMSummaryService, validate_llm_summary
 from wows_bot.services.postgame_analyzer import (
     FACT_SHEET_SCHEMA_VERSION,
@@ -22,7 +23,6 @@ from wows_bot.services.postgame_analyzer import (
     compute_battle_key,
     validate_and_derive_timeline,
 )
-from wows_bot.services.llm_prompts import PROMPT_VERSION
 from wows_bot.services.replay_results import (
     BUNDLED_DIR,
     NORMALIZATION_VERSION,
