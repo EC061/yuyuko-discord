@@ -191,7 +191,7 @@ async def test_constants_store_fetches_and_caches_new_build(tmp_path: Path) -> N
         data, used = await store.get(new_build)
         assert route.called
     assert used == new_build and "EXTRA" not in data
-    assert (tmp_path / f"{new_build}.json").exists()
+    assert (tmp_path / "v2" / f"{new_build}.json").exists()
 
 
 def _player_doc(row: dict[str, Any], *, team: str, is_self: bool, hidden: bool) -> dict[str, Any]:
@@ -1461,7 +1461,7 @@ def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
 
 def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
     out = normalize_results(_raw(), _constants())
-    assert out["normalization_version"] == NORMALIZATION_VERSION == 4
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 5
     by_id = {p["account_db_id"]: p for p in out["players"]}
 
     me = by_id[out["uploader_account_db_id"]]
@@ -1496,6 +1496,7 @@ def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
         "pve_operation_id": 0,
         "event_operation_id": 0,
         "win_type_id": 13,
+        "finish_reason": "TIMEOUT",
         "team_objectives": team_obj,
     }
 

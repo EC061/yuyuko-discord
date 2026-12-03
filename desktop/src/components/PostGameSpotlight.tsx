@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { Ban, BarChart2, Clock, Sparkles, TrendingDown, TrendingUp, Zap } from "lucide-react";
+import { getPlayerPostGameSummary, isValidPostGameSummary, triggerPlayerPostGameSummary } from "../lib/bridge";
 import { composeComment } from "../lib/postgameComments";
 import { computeTeamBaseXpRanks, resolveBaseXp, resolveRowPrPair } from "../lib/postgameLayout";
 import { TAG_META, tagsFor, type PlayerTag } from "../lib/postgameTags";
@@ -7,9 +8,18 @@ import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPredict
 import { damageSegments, formatDuration, isReplaySourced, mainAccuracy, topRibbons } from "../lib/replayStats";
 import { PlayerBreakdownDrawer, normalizeBreakdownFactors } from "./PlayerBreakdownDrawer";
 import { SignalQualityBadge, isExpectedFallback, resolvePlayerSignalTier, usePrFocus } from "./SignalQualityBadge";
-import type { Lang, PrFocusMode, RadarPlayer } from "../types";
+import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "../types";
 
 const HERO_TAGS = new Set(["mvp", "svp", "xp_ace"]);
+
+function formatModelLabel(modelId: string): string {
+  if (!modelId) return "AI";
+  if (modelId.toLowerCase().includes("qwen3.8-flash")) return "Qwen 3.8 Flash";
+  return modelId;
+}
+
+const POLL_DELAY_MS = 3500;
+const MAX_POLL_ATTEMPTS = 36; // ~126s (> 90s LLM timeout + 30s lease buffer)
 
 export function TagPill({ tag, zh, size = "md" }: { tag: PlayerTag; zh: boolean; size?: "sm" | "md" }) {
   const m = TAG_META[tag.id];
@@ -88,8 +98,128 @@ function SpotlightCard({
   const exact = p.post_status === "exact" && p.actual_rating !== null;
   const resolved = (p.post_status === "exact" || p.post_status === "diluted") && p.actual_rating !== null;
   const comment = composeComment(p, tags, outcome, matchId, lang);
+  const [aiByLang, setAiByLang] = useState<Partial<Record<Lang, PostGameSummaryResponse>>>({});
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiTimedOut, setAiTimedOut] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [showTip, setShowTip] = useState(false);
+  const reqGenRef = useRef(0);
+  const tipPanelId = useId();
+
+  const aiResp = aiByLang[lang] ?? null;
+  const canAiReview = exact && Boolean(p.account_id) && (p.is_self || p.team === "friendly");
+  const effectiveTone = aiResp?.status === "ready" && aiResp.summary?.tone ? aiResp.summary.tone : comment.tone;
+
+  useEffect(() => {
+    reqGenRef.current += 1;
+    setAiByLang({});
+    setAiLoading(false);
+    setAiTimedOut(false);
+    setAiError(null);
+    setShowTip(false);
+  }, [matchId, p.account_id]);
+
+  useEffect(() => {
+    setAiError(null);
+    setAiTimedOut(false);
+  }, [lang]);
+
+  useEffect(() => {
+    if (!aiResp || aiResp.status !== "pending" || !p.account_id) return;
+    let cancelled = false;
+    let timerId: number | null = null;
+    const gen = reqGenRef.current;
+    const targetMatch = matchId;
+    const targetAccount = p.account_id;
+    const targetLang = lang;
+    let attempts = 0;
+
+    const pollOnce = async () => {
+      attempts += 1;
+      if (attempts > MAX_POLL_ATTEMPTS) {
+        if (!cancelled && reqGenRef.current === gen) {
+          setAiLoading(false);
+          setAiTimedOut(true);
+        }
+        return;
+      }
+      try {
+        const res = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+        if (cancelled || reqGenRef.current !== gen) return;
+        if (
+          res.ok &&
+          res.body &&
+          res.body.match_id === targetMatch &&
+          res.body.account_db_id === targetAccount &&
+          res.body.lang === targetLang &&
+          isValidPostGameSummary(res.body.summary)
+        ) {
+          setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+          if (res.body.status !== "pending") {
+            setAiLoading(false);
+            setAiTimedOut(false);
+            return;
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+      if (!cancelled && reqGenRef.current === gen) {
+        timerId = window.setTimeout(pollOnce, POLL_DELAY_MS);
+      }
+    };
+
+    timerId = window.setTimeout(pollOnce, POLL_DELAY_MS);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [aiResp?.status, matchId, p.account_id, lang]);
+
+  const handleRequestAiReview = async (refreshOnly = false) => {
+    if (!p.account_id || aiLoading) return;
+    const gen = ++reqGenRef.current;
+    const targetMatch = matchId;
+    const targetAccount = p.account_id;
+    const targetLang = lang;
+    setAiLoading(true);
+    setAiTimedOut(false);
+    setAiError(null);
+    try {
+      const res = refreshOnly
+        ? await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang)
+        : await triggerPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+      if (reqGenRef.current !== gen) return;
+      if (res.status === 429) {
+        setAiError(zh ? "AI 复盘请求过于频繁，请稍后再试。" : "AI review quota reached — please try again later.");
+        setAiLoading(false);
+        return;
+      }
+      if (!res.ok || !res.body || !isValidPostGameSummary(res.body.summary)) {
+        setAiError(zh ? "AI 复盘获取失败，请稍后重试。" : "Failed to load AI review — please retry.");
+        setAiLoading(false);
+        return;
+      }
+      if (
+        res.body.match_id !== targetMatch ||
+        res.body.account_db_id !== targetAccount ||
+        res.body.lang !== targetLang
+      ) {
+        setAiLoading(false);
+        return;
+      }
+      setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+      if (res.body.status !== "pending") setAiLoading(false);
+    } catch {
+      if (reqGenRef.current === gen) {
+        setAiError(zh ? "网络异常，无法获取 AI 复盘。" : "Network error while loading AI review.");
+        setAiLoading(false);
+      }
+    }
+  };
+
   const accent =
-    comment.tone === "positive" ? "var(--success)" : comment.tone === "negative" ? "var(--danger)" : "var(--accent)";
+    effectiveTone === "positive" ? "var(--success)" : effectiveTone === "negative" ? "var(--danger)" : "var(--accent)";
   const ratingColor = p.actual_color || "var(--accent)";
   const delta = exact ? p.rating_delta : null;
   const replay = exact && isReplaySourced(p);
@@ -417,9 +547,103 @@ function SpotlightCard({
             )}
           </span>
         </div>
-        <p className="flex-1 min-w-0 px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--text-primary)] break-words">
-          {comment.text}
-        </p>
+        <div className="flex-1 min-w-0 px-3 py-2.5 space-y-1.5" aria-live="polite">
+          {aiResp?.summary && aiResp.status !== "pending" ? (
+            <>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[12.5px] font-bold text-[var(--text-primary)] leading-snug break-words">
+                  {aiResp.summary.headline}
+                </span>
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-semibold bg-[var(--bg-subtle)] border border-[var(--border-color)] text-[var(--text-muted)]">
+                  <Sparkles className="w-2.5 h-2.5" />
+                  {aiResp.status === "failed_cooldown" || aiResp.status === "unavailable"
+                    ? zh
+                      ? "本地回退"
+                      : "Fallback"
+                    : aiResp.generator_kind === "llm"
+                      ? formatModelLabel(aiResp.model_id)
+                      : zh
+                        ? "舰船感知引擎"
+                        : "Ship-Aware"}
+                </span>
+              </div>
+              <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
+                {aiResp.summary.summary}
+              </p>
+              {aiResp.summary.claims && aiResp.summary.claims.length > 0 && (
+                <ul className="space-y-0.5 text-[11px] text-[var(--text-secondary)] list-disc pl-4">
+                  {aiResp.summary.claims.slice(0, 3).map((c, idx) => (
+                    <li key={idx} className="break-words">{c.text}</li>
+                  ))}
+                </ul>
+              )}
+              {aiResp.summary.role_fit?.note && (
+                <p className="text-[11px] text-[var(--text-muted)] break-words">
+                  <span className="font-semibold text-[var(--text-secondary)]">{zh ? "定位契合：" : "Role fit: "}</span>
+                  {aiResp.summary.role_fit.note}
+                </p>
+              )}
+              {aiResp.summary.coaching_tip && (
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    aria-expanded={showTip}
+                    aria-controls={tipPanelId}
+                    onClick={() => setShowTip((v) => !v)}
+                    className="text-[10.5px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    {showTip ? (zh ? "收起战术建议" : "Hide coaching tip") : zh ? "查看战术建议" : "Coaching tip"}
+                  </button>
+                  {showTip && (
+                    <p
+                      id={tipPanelId}
+                      className="mt-1 text-[11px] text-[var(--text-secondary)] bg-[var(--bg-subtle)] px-2 py-1 rounded border border-[var(--border-color)] break-words"
+                    >
+                      {aiResp.summary.coaching_tip}
+                    </p>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-1">
+              <div className="flex items-start justify-between gap-2">
+                <p className="flex-1 min-w-0 text-[12.5px] leading-relaxed text-[var(--text-primary)] break-words">
+                  {comment.text}
+                </p>
+                {canAiReview && (
+                  <button
+                    type="button"
+                    onClick={() => handleRequestAiReview(aiTimedOut)}
+                    disabled={aiLoading}
+                    data-testid={`spotlight-ai-review-${p.nickname}`}
+                    className="shrink-0 inline-flex items-center gap-1 h-[22px] px-2 rounded-md text-[10.5px] font-bold border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent-text)] hover:border-[var(--accent)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
+                    title={zh ? "使用战局深度数据与本地模型生成复盘" : "Generate deep ship-aware AI post-game review"}
+                  >
+                    <Sparkles className="w-3 h-3 shrink-0" />
+                    {aiLoading
+                      ? zh
+                        ? "生成中…"
+                        : "Generating…"
+                      : aiTimedOut
+                        ? zh
+                          ? "刷新结果"
+                          : "Refresh"
+                        : zh
+                          ? "AI 复盘"
+                          : "AI Review"}
+                  </button>
+                )}
+              </div>
+              {aiTimedOut && (
+                <p className="text-[10.5px] text-[var(--warning)]">
+                  {zh ? "仍在后台生成中，请点击刷新获取结果。" : "Still generating in background — click Refresh to check."}
+                </p>
+              )}
+              {aiError && <p className="text-[10.5px] text-[var(--danger)]">{aiError}</p>}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -481,7 +705,7 @@ export function SquadSpotlight({
       <div className={`grid grid-cols-1 ${cols} gap-3 items-stretch min-w-0`}>
         {players.map((p) => (
           <SpotlightCard
-            key={`${p.team}-${p.nickname}-${p.ship_id}`}
+            key={`${matchId}-${p.team}-${p.nickname}-${p.ship_id}`}
             p={p}
             tags={tagsFor(tagMap, p)}
             outcome={outcome}

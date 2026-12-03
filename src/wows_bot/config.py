@@ -160,6 +160,20 @@ class Settings(BaseSettings):
     yuyuko_api_base: str = "https://v3-api.wows.shinoaki.com"
     wows_numbers_pr_url: str = "https://api.wows-numbers.com/personal/rating/expected/json/"
 
+    # Post-Game LLM Summary (OpenAI-compatible / LiteLLM -> local Qwen 3.8 Flash)
+    llm_summary_enabled: bool = False
+    llm_base_url: str = "https://llm.edwardcheng.net/v1"
+    llm_api_key: str = ""
+    llm_model: str = "qwen3.8-flash-next"
+    llm_timeout_seconds: float = Field(default=90.0, ge=5.0, le=180.0)
+    llm_job_max_age_seconds: int = Field(default=300, ge=30, le=3600)
+    llm_max_concurrency: int = Field(default=1, ge=1, le=8)
+    llm_temperature: float = Field(default=0.35, ge=0.0, le=1.5)
+    llm_reasoning_effort: Literal["default", "none", "low", "medium", "high"] = "default"
+    llm_max_tokens: int = Field(default=1200, ge=256, le=4096)
+    llm_auto_generate_self: bool = True
+    llm_discord_blurb_enabled: bool = False
+
     log_level: LogLevel = "INFO"
 
     @field_validator("log_level", mode="before")

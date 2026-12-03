@@ -30,6 +30,7 @@ from wows_bot.i18n import I18n
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
 from wows_bot.services.festive.service import FestiveService
+from wows_bot.services.llm_summary import LLMSummaryService
 from wows_bot.services.mailer import MailerService
 from wows_bot.services.poller import PollerService
 from wows_bot.services.queries import QueryService
@@ -143,6 +144,18 @@ async def run_app(settings: Settings) -> None:
         dm_notifier=_send_discord_dm,
     )
     festive = FestiveService(repo=repo, wg=wg, wg_auth=wg_auth)
+    llm_summary = LLMSummaryService(
+        enabled=settings.llm_summary_enabled,
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key,
+        model=settings.llm_model,
+        timeout_seconds=settings.llm_timeout_seconds,
+        max_concurrency=settings.llm_max_concurrency,
+        temperature=settings.llm_temperature,
+        reasoning_effort=settings.llm_reasoning_effort,
+        max_tokens=settings.llm_max_tokens,
+        deployment_scope=settings.wg_auth_origin,
+    )
 
     def _build_bot() -> WoWSDiscordBot:
         return WoWSDiscordBot(
@@ -237,6 +250,7 @@ async def run_app(settings: Settings) -> None:
             health_provider=_health_extra,
             wg_auth=wg_auth,
             festive=festive,
+            llm_summary=llm_summary,
         )
         api_app = create_api_app(api_container)
         uv_config = uvicorn.Config(
@@ -321,6 +335,7 @@ async def run_app(settings: Settings) -> None:
         await festive.cancel_background_tasks()
         await renderer.close()
         await auth.aclose()
+        await llm_summary.aclose()
         await wg.aclose()
         await pr_client.aclose()
         await yuyuko_rank.aclose()
