@@ -156,6 +156,13 @@ async def test_query_service_persistent_5min_swr_cache(tmp_path: Path) -> None:
         qs4 = QueryService(repo, wg4, yuyuko, accounts_repo=accounts)
         ov_fallback = await qs4.get_player_overview("na", aid, lang="en", force_refresh=True)
         assert ov_fallback["pvp"]["battles"] == 15
+        with dbm.db.transaction() as tx:
+            tx.execute(
+                "UPDATE wg_account_stats_cache SET fetched_at = ? WHERE realm = 'na' AND account_id = ?",
+                [now - 15 * 86400, aid],
+            )
+        with pytest.raises(WGApiError, match="wg_down"):
+            await qs4.get_player_overview("na", aid, lang="en", force_refresh=True)
         await qs3.cancel_background_tasks()
     finally:
         dbm.close()

@@ -22,6 +22,7 @@ from wows_bot.clients.wg_api import WGApiClient
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Settings
 from wows_bot.db.accounts_repo import AccountsRepository
+from wows_bot.db.history_compaction import compact_existing_history
 from wows_bot.db.repository import Repository
 from wows_bot.db.schema import DatabaseManager
 from wows_bot.db.wg_auth_repo import WgAuthRepository
@@ -92,7 +93,9 @@ async def run_app(settings: Settings) -> None:
     if not run_discord and not run_api:
         raise RuntimeError("Either DISCORD_BOT_TOKEN (with DISCORD_ENABLED=true) or API_ENABLED=true is required")
 
-    dbm = DatabaseManager(settings.resolved_db_path, settings.honker_watch_interval_ms).open()
+    dbm = DatabaseManager(
+        settings.resolved_db_path, settings.honker_watch_interval_ms, compact_history=settings.compact_history
+    ).open()
     repo = Repository(dbm)
     accounts_repo = AccountsRepository(dbm)
     i18n = I18n(settings.locales_dir, default_lang=settings.default_language)
@@ -341,12 +344,25 @@ async def run_app(settings: Settings) -> None:
 
 def cli() -> None:
     parser = argparse.ArgumentParser(description="Self-hosted WoWS Discord Bot & Desktop API")
-    parser.add_argument("--healthcheck", action="store_true", help="Verify SQLite WAL + heartbeat")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--healthcheck", action="store_true", help="Verify SQLite WAL + heartbeat")
+    mode.add_argument("--compact-history", action="store_true", help="Compact existing player and match history")
     args = parser.parse_args()
 
     settings = Settings()
     if args.healthcheck:
         sys.exit(_run_healthcheck(settings))
+    if args.compact_history:
+        if not settings.compact_history:
+            parser.error("--compact-history requires COMPACT_HISTORY=true")
+        dbm = DatabaseManager(
+            settings.resolved_db_path, settings.honker_watch_interval_ms, compact_history=True
+        ).open()
+        try:
+            compact_existing_history(dbm)
+        finally:
+            dbm.close()
+        return
 
     asyncio.run(run_app(settings))
 

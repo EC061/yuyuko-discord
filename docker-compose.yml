@@ -72,6 +72,7 @@ services:
       DATA_DIR: /data
       DB_PATH: /data/wows_bot.db
       HONKER_WATCH_INTERVAL_MS: ${HONKER_WATCH_INTERVAL_MS:-25}
+      COMPACT_HISTORY: ${COMPACT_HISTORY:-false}
       # Polling & squad coalescing
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
       SQUAD_RECHECK_DELAY_SECONDS: ${SQUAD_RECHECK_DELAY_SECONDS:-12}

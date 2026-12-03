@@ -244,9 +244,9 @@ def test_parity_router_per_account_rate_limit(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Prune orphaned tracked_accounts
+# 3. Retain inactive players without polling them
 # ---------------------------------------------------------------------------
-def test_prune_old_data_deletes_only_orphaned_tracked_accounts(tmp_path: Path) -> None:
+def test_tracked_accounts_keep_inactive_players_out_of_polling(tmp_path: Path) -> None:
     dbm = DatabaseManager(tmp_path / "prune_test.db", watch_interval_ms=10).open()
     try:
         repo = Repository(dbm)
@@ -266,7 +266,7 @@ def test_prune_old_data_deletes_only_orphaned_tracked_accounts(tmp_path: Path) -
             enabled=True,
         )
 
-        # 3. Disabled subscription only (no binding/follow) -> MUST be pruned
+        # 3. Disabled subscription only (no binding/follow)
         repo.set_subscription(
             realm="na",
             account_id=1003,
@@ -287,19 +287,71 @@ def test_prune_old_data_deletes_only_orphaned_tracked_accounts(tmp_path: Path) -
         )
         accounts.add_follow(acc.id, "eu", 1004, "FollowedPlayer")
 
-        # 5. Completely unreferenced tracked_accounts row + same account_id on another realm -> MUST be pruned
+        # 5. Unreferenced players, including the same account ID in a different realm
         with repo.db.transaction() as tx:
             tx.execute("INSERT INTO tracked_accounts (realm, account_id, nickname) VALUES ('asia', 9999, 'Orphan')")
             tx.execute("INSERT INTO tracked_accounts (realm, account_id, nickname) VALUES ('eu', 1001, 'WrongRealm')")
 
-        repo.prune_old_data()
+        assert [a.account_id for a in repo.list_tracked_accounts("na")] == [1001, 1002]
+        assert [a.account_id for a in repo.list_tracked_accounts("eu")] == [1004]
+        assert repo.list_tracked_accounts("asia") == []
 
         assert repo.get_tracked_account("na", 1001) is not None
         assert repo.get_tracked_account("na", 1002) is not None
         assert repo.get_tracked_account("eu", 1004) is not None
-        assert repo.get_tracked_account("na", 1003) is None
-        assert repo.get_tracked_account("asia", 9999) is None
-        assert repo.get_tracked_account("eu", 1001) is None
+        assert repo.get_tracked_account("na", 1003) is not None
+        assert repo.get_tracked_account("asia", 9999) is not None
+        assert repo.get_tracked_account("eu", 1001) is not None
+    finally:
+        dbm.close()
+
+
+@pytest.mark.parametrize("tracking", ["binding", "follow", "subscription"])
+def test_returning_player_reseeds_without_losing_history(tmp_path: Path, tracking: str) -> None:
+    dbm = DatabaseManager(tmp_path / "returning.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    owner = accounts.create_email_account(
+        email="tracker@example.com", password_hash="dummy", display_name="Tracker", is_approved=True,
+    )
+    old_ships = {101: {"pvp": {"battles": 200}}}
+
+    def change_tracking(enabled: bool) -> None:
+        if tracking == "subscription":
+            repo.set_subscription(
+                realm="na", account_id=1001, nickname="Captain",
+                guild_id="guild", channel_id="channel", user_id="tracker", enabled=enabled,
+            )
+        elif tracking == "follow":
+            if enabled:
+                accounts.add_follow(owner.id, "na", 1001, "Captain")
+            else:
+                accounts.remove_follow(owner.id, "na", 1001)
+        elif enabled:
+            repo.bind_account(discord_user_id="tracker", realm="na", account_id=1001, nickname="Captain")
+        else:
+            with dbm.db.transaction() as tx:
+                tx.execute("DELETE FROM user_bindings WHERE discord_user_id = 'tracker'")
+
+    try:
+        change_tracking(True)
+        repo.save_ship_snapshots("na", 1001, old_ships, last_battle_time=1000, daily_snapshot_date="2026-01-01")
+        assert repo.get_tracked_account("na", 1001).baseline_seeded
+        assert repo.get_local_ship_leaderboard("na", 101)[0]["battles"] == 200
+
+        # Duplicate activation while another reference is still active doesn't reset the baseline.
+        change_tracking(True)
+        assert repo.get_tracked_account("na", 1001).baseline_seeded
+        change_tracking(False)
+        assert repo.get_local_ship_leaderboard("na", 101) == []
+        assert repo.list_tracked_accounts("na") == []
+        assert repo.get_tracked_account("na", 1001).last_battle_time == 1000
+
+        change_tracking(True)
+        assert not repo.get_tracked_account("na", 1001).baseline_seeded
+        assert repo.get_local_ship_leaderboard("na", 101) == []
+        assert repo.get_ship_snapshots("na", 1001) == old_ships
+        assert repo.get_daily_snapshot_on_or_before("na", 1001, "2026-01-01")["ships"] == old_ships
     finally:
         dbm.close()
 
