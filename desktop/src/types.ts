@@ -465,3 +465,38 @@ export interface LogEntry {
   time: string;
   message: string;
 }
+
+export interface PostGameSummaryClaim {
+  text: string;
+  fact_refs: string[];
+}
+
+export interface PostGameAISummary {
+  headline: string;
+  summary: string;
+  claims: PostGameSummaryClaim[];
+  role_fit: {
+    verdict: "exemplary" | "solid" | "mixed" | "off_role";
+    note: string;
+  };
+  coaching_tip: string;
+  tone: "positive" | "neutral" | "negative";
+}
+
+export interface PostGameSummaryResponse {
+  match_id: string;
+  battle_key: string;
+  account_db_id: number;
+  lang: Lang;
+  data_tier: "replay_timeline" | "replay_results" | "wg_api_exact" | "wg_api_diluted";
+  input_revision: string;
+  status: "ready" | "pending" | "unavailable" | "failed_cooldown";
+  generator_kind: "llm" | "deterministic_v2" | "none";
+  model_id: string;
+  llm_enabled?: boolean;
+  summary: PostGameAISummary | null;
+  verified_tags: string[];
+  ship_profile: Record<string, unknown>;
+  evidence: Array<Record<string, unknown>>;
+  hp_curve?: Array<{ t_ms: number; hp: number }>;
+}

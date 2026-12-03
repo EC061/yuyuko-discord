@@ -21,6 +21,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,27 @@ KEEP_KEYS = (
     "INIT_ECONOMICS_INDICES",
     "SUBTOTAL_ECONOMICS_INDICES",
     "COMMON_ECONOMICS_INDICES",
+    "CLIENT_VEH_INTERACTION_DETAILS",
+    "DEATH_REASONS",
+    "FINISH_REASONS",
+    "CONSUMABLE_IDS",
 )
+CONSTANTS_CACHE_SUBDIR = "v2"
+_SAFE_CONSTANTS_IDENT_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+DEATH_REASON_ALLOWLIST: frozenset[str] = frozenset({
+    "NONE", "ARTILLERY", "ATBA", "TORPEDO", "BOMB", "TBOMB", "BURNING", "RAM",
+    "TERRAIN", "FLOOD", "MIRROR", "SEA_MINE", "SPECIAL", "DBOMB", "ROCKET",
+    "DETONATE", "HEALTH", "AP_SHELL", "HE_SHELL", "CS_SHELL", "SKIP_BOMB",
+    "SECTOR_WAVE", "ADBOMB", "MISSILE",
+})
+FINISH_REASON_ALLOWLIST: frozenset[str] = frozenset({
+    "MAIN_TASK_COMPLETE", "SCORE_EXCESS", "TECHNICAL", "UNKNOWN",
+    "MAIN_TASK_FAILED", "TARGET_PULLED_TO_DESTINATION", "EXTERMINATION",
+    "FAILURE", "PROTECTED_TARGETS_DESTROYED", "BASE",
+    "PROTECTED_TARGETS_SURVIVED", "TIMEOUT", "TARGET_REACHED_DESTINATION",
+    "SCORE_ZERO", "SCORE", "SCORE_ON_TIMEOUT",
+})
 REQUIRED_PUBLIC_FIELDS = (
     "account_db_id",
     "name",
@@ -91,7 +112,11 @@ RAW_XP_TOLERANCE = 2
 # v3: ASW airstrike damage_adbomb / damage_dbomb_airsupport deduplicated and categorized under
 #     depth_charge; received_damage_adbomb / received_damage_dbomb_airsupport deduplicated via alias.
 # v4: Fixed falsy team_id == 0 check in _verify_xp_multiplier; xp_verified recomputed cleanly.
-NORMALIZATION_VERSION = 4
+# v5: Tier A deep extraction — vehicle_id, potential_breakdown, received_damage_breakdown,
+#     received_threat_subtypes (sub homing torp / Dutch & ASW airstrikes / DoT), healed_hp_min,
+#     killer_veh_id, killer_weapon, received_module_crits, Tier A kill_feed / team_alive_curve,
+#     finish_reason, and perspective-scoped validated interactions_dealt.
+NORMALIZATION_VERSION = 5
 
 # Public per-player fields first extracted in v2; merge_results() backfills them into v1 rows.
 V2_PLAYER_BACKFILL_FIELDS = (
@@ -106,6 +131,27 @@ V2_PLAYER_BACKFILL_FIELDS = (
     "prebattle_id",
     "killer_db_id",
     "team_damage",
+)
+V5_PLAYER_BACKFILL_FIELDS = (
+    "vehicle_id",
+    "potential_breakdown",
+    "received_damage_breakdown",
+    "received_threat_subtypes",
+    "healed_hp_min",
+    "killer_veh_id",
+    "killer_weapon",
+    "received_module_crits",
+)
+# Explicit v4 allowlist for canonical_public_fingerprint() so v5 enrichment or perspective-scoped
+# fields never cause false HTTP 409 conflicts across squadmate uploads.
+V4_FINGERPRINT_PLAYER_FIELDS = (
+    "account_db_id", "name", "clan_tag", "ship_id", "team_id", "is_hidden",
+    "damage", "frags", "xp", "raw_xp", "spotting", "potential", "planes",
+    "survived", "life_time_sec", "damage_received", "max_health", "remained_hp",
+    "capture_points", "dropped_capture_points", "cp_capture_points", "cp_dropped_points",
+    "first_ships_spotted_by_ship", "first_ships_spotted_by_plane", "tpds_spotted",
+    "prebattle_id", "killer_db_id", "team_damage", "damage_breakdown",
+    "shots_main", "hits_main", "shots_torpedo", "hits_torpedo", "ribbons",
 )
 # Derived fields whose newer definition supersedes older versions (same raw inputs, corrected rollup).
 V2_PLAYER_RECOMPUTED_FIELDS = ("potential",)
@@ -206,14 +252,22 @@ def _is_valid_constants(data: Any) -> bool:
         common = data["COMMON_RESULTS"]
         if not isinstance(common, list) or not all(isinstance(x, str) for x in common):
             return False
-    return True
+    if "CLIENT_VEH_INTERACTION_DETAILS" in data:
+        cvid = data["CLIENT_VEH_INTERACTION_DETAILS"]
+        if not isinstance(cvid, list) or not all(
+            isinstance(x, str) and bool(_SAFE_CONSTANTS_IDENT_RE.match(x)) for x in cvid
+        ):
+            return False
+    if "DEATH_REASONS" in data and not isinstance(data["DEATH_REASONS"], dict):
+        return False
+    return not ("FINISH_REASONS" in data and not isinstance(data["FINISH_REASONS"], dict))
 
 
 class ReplayConstantsStore:
     """Field-name lists per game build: memory -> disk cache -> wows-constants -> bundled."""
 
     def __init__(self, cache_dir: Path, *, base_url: str = CONSTANTS_BASE_URL) -> None:
-        self.cache_dir = cache_dir
+        self.cache_dir = cache_dir / CONSTANTS_CACHE_SUBDIR
         self.base_url = base_url.rstrip("/")
         self._mem: dict[int, dict[str, Any]] = {}
         self._failed_at: dict[str, float] = {}
@@ -391,6 +445,27 @@ def _bounded_int(
     return val
 
 
+def _parse_remained_hp(v: Any) -> tuple[int, bool]:
+    """Validate and normalize `remained_hp`, returning `(clamped_hp, was_negative)`.
+
+    WoWS replays can report `remained_hp > max_health` (Arms Race / HP buff modifiers / rounding)
+    or negative overkill values when sunk. We validate strict finite bounds BEFORE rounding
+    (`-MAX_PLAYER_HEALTH <= raw <= MAX_PLAYER_HEALTH`), preserve above-max values, and clamp
+    validated negative overkill values to `0`.
+    """
+    if v is None:
+        return 0, False
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ReplayResultsError("invalid_number:remained_hp")
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ReplayResultsError("non_finite_number:remained_hp")
+    if v < -MAX_PLAYER_HEALTH or v > MAX_PLAYER_HEALTH:
+        raise ReplayResultsError("value_out_of_bounds:remained_hp")
+    was_negative = v < 0
+    rounded = v if isinstance(v, int) else int(round(v))
+    return (0 if rounded < 0 else rounded), was_negative
+
+
 def _bounded_sum(
     values: list[Any], *, field: str, max_val: int
 ) -> int:
@@ -456,6 +531,199 @@ def _received_damage_keys(indices: dict[str, int]) -> list[str]:
     return keys
 
 
+def _received_category(key: str) -> str:
+    return _category(key.removeprefix("received_"))
+
+
+def _resolve_death_reason(weapon_id: Any, constants: dict[str, Any]) -> str | None:
+    if weapon_id is None or isinstance(weapon_id, bool):
+        return None
+    reasons = constants.get("DEATH_REASONS")
+    if not isinstance(reasons, dict):
+        return None
+    entry = reasons.get(str(weapon_id))
+    if isinstance(entry, dict):
+        name = str(entry.get("name") or "").upper()
+    elif isinstance(entry, str):
+        name = entry.upper()
+    else:
+        return None
+    return name if name in DEATH_REASON_ALLOWLIST else None
+
+
+def _resolve_finish_reason(win_type_id: int | None, constants: dict[str, Any]) -> str | None:
+    if win_type_id is None:
+        return None
+    reasons = constants.get("FINISH_REASONS")
+    if not isinstance(reasons, dict):
+        return None
+    entry = reasons.get(str(win_type_id))
+    name = str(entry or "").upper() if isinstance(entry, str) else ""
+    return name if name in FINISH_REASON_ALLOWLIST else None
+
+
+def _extract_received_threat_subtypes(row: list[Any], indices: dict[str, int]) -> dict[str, int]:
+    """Non-double-counted threat sub-channels (sub homing torps, Dutch/ASW airstrikes, CV air, DoT)."""
+    def val(k: str) -> int:
+        if k not in indices:
+            return 0
+        return int(round(_finite_num(row[indices[k]], field=k)))
+
+    out: dict[str, int] = {}
+    sub_torp = val("received_damage_tpd_alter")
+    surf_torp = val("received_damage_tpd_normal")
+    deep_torp = val("received_damage_tpd_deep")
+    dutch_air = val("received_damage_bomb_airsupport")
+    asw_air = val("received_damage_adbomb") or val("received_damage_dbomb_airsupport")
+    airsupport_sum = (
+        val("received_damage_bomb_airsupport")
+        + val("received_damage_tbomb_airsupport")
+        + val("received_damage_rocket_airsupport")
+        + val("received_damage_skip_airsupport")
+    )
+    air_parent_sum = (
+        val("received_damage_bomb")
+        + val("received_damage_tbomb")
+        + val("received_damage_rocket")
+        + val("received_damage_skip")
+    )
+    cv_air = max(0, air_parent_sum - airsupport_sum)
+    fire = val("received_damage_fire")
+    flood = val("received_damage_flood")
+    mine = val("received_damage_sea_mine")
+
+    for k, v in (
+        ("sub_homing_torp", sub_torp),
+        ("surface_torp", surf_torp),
+        ("deepwater_torp", deep_torp),
+        ("dutch_airstrike", dutch_air),
+        ("asw_airstrike", asw_air),
+        ("cv_aircraft", cv_air),
+        ("fire", fire),
+        ("flood", flood),
+        ("sea_mine", mine),
+    ):
+        if v > 0:
+            out[k] = min(v, MAX_PLAYER_DAMAGE)
+    return out
+
+
+def _extract_interactions_dealt(
+    raw_interactions: Any,
+    cvid: list[str],
+    *,
+    expected_total_damage: int,
+    team_damage: int,
+) -> list[dict[str, Any]] | None:
+    """Parse sparse per-target interaction rows; returns None if malformed or sum check fails."""
+    if not isinstance(raw_interactions, dict) or not raw_interactions or not cvid:
+        return None
+    idx = {name: i for i, name in enumerate(cvid)}
+    dmg_keys = _counted_damage_keys(idx)
+    if not dmg_keys:
+        return None
+
+    edges: list[dict[str, Any]] = []
+    sum_dmg = 0
+    for target_key, entry in raw_interactions.items():
+        if not isinstance(entry, list):
+            return None
+        try:
+            target_veh_id = int(target_key)
+        except (TypeError, ValueError):
+            continue
+        by_type: dict[str, int] = {}
+        t_dmg = 0
+        for k in dmg_keys:
+            pos = idx[k]
+            if pos >= len(entry):
+                continue
+            v = _finite_num(entry[pos], field=f"interaction.{k}")
+            if v > MAX_PLAYER_DAMAGE:
+                return None
+            if v > 0:
+                iv = int(round(v))
+                cat = _category(k)
+                by_type[cat] = by_type.get(cat, 0) + iv
+                t_dmg += iv
+
+        def _int_at(name: str, row_entry: list[Any] = entry) -> int:
+            pos = idx.get(name)
+            if pos is None or pos >= len(row_entry) or row_entry[pos] is None:
+                return 0
+            return _bounded_int(row_entry[pos], field=f"interaction.{name}", max_val=MAX_PLAYER_DAMAGE)
+
+        citadels = _int_at("citadels")
+        fires = _int_at("fires")
+        floods = _int_at("floods")
+        scouting = _int_at("scouting_damage")
+        killed_pos = idx.get("is_killed") if "is_killed" in idx else idx.get("ship_killed")
+        killed = bool(entry[killed_pos]) if (killed_pos is not None and killed_pos < len(entry)) else False
+        if t_dmg == 0 and scouting == 0 and not killed and citadels == 0:
+            continue
+        sum_dmg += t_dmg
+        edge: dict[str, Any] = {
+            "target_veh_id": target_veh_id,
+            "damage_total": t_dmg,
+            "damage_by_type": by_type,
+            "killed": killed,
+        }
+        if citadels:
+            edge["citadels"] = citadels
+        if fires:
+            edge["fires"] = fires
+        if floods:
+            edge["floods"] = floods
+        if scouting:
+            edge["scouting_damage"] = scouting
+        edges.append(edge)
+
+    if not edges:
+        return None
+    # Sanity-check sum of per-target damage vs total ship damage (including when total == 0).
+    tol = max(10, int(expected_total_damage * 0.05) + team_damage)
+    if sum_dmg > expected_total_damage + tol:
+        return None
+    edges.sort(key=lambda e: (e["damage_total"], e.get("scouting_damage", 0)), reverse=True)
+    return edges[:16]
+
+
+def _build_tier_a_timeline(players: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
+    """Derive ordered kill_feed, first_blood, and team_alive_curve purely from Tier A public rows."""
+    team_totals: dict[str, int] = {}
+    deaths: list[dict[str, Any]] = []
+    for p in players:
+        t_key = str(p.get("team_id", 0))
+        team_totals[t_key] = team_totals.get(t_key, 0) + 1
+        if not p.get("survived") and int(p.get("life_time_sec") or 0) > 0:
+            deaths.append(
+                {
+                    "t": int(p["life_time_sec"]),
+                    "victim_veh_id": p.get("vehicle_id"),
+                    "victim_account_db_id": int(p["account_db_id"]),
+                    "victim_ship_id": int(p["ship_id"]),
+                    "victim_team_id": int(p["team_id"]),
+                    "killer_veh_id": p.get("killer_veh_id"),
+                    "killer_db_id": p.get("killer_db_id"),
+                    "weapon": p.get("killer_weapon"),
+                }
+            )
+    deaths.sort(key=lambda d: (d["t"], d["victim_account_db_id"]))
+    first_blood = deaths[0] if deaths else None
+
+    alive = dict(team_totals)
+    curve: list[dict[str, Any]] = [{"t": 0, "teams": dict(alive)}]
+    for d in deaths:
+        tk = str(d["victim_team_id"])
+        if tk in alive:
+            alive[tk] = max(0, alive[tk] - 1)
+        if curve[-1]["t"] == d["t"]:
+            curve[-1]["teams"] = dict(alive)
+        else:
+            curve.append({"t": d["t"], "teams": dict(alive)})
+    return deaths, first_blood, curve
+
+
 def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[str, Any]:
     """Resolve positional rows to named per-player stats and validate the mapping."""
     if not isinstance(raw, dict):
@@ -485,13 +753,20 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
     recv_keys = _received_damage_keys(indices)
     ribbon_keys = [k for k in indices if k.startswith("RIBBON_")]
     plane_keys = [k for k in indices if k.startswith("planes_killed_") and not k.startswith("planes_killed_by_")]
+    crit_keys = [k for k in indices if k.startswith(("received_module_crits_", "received_module_breaks_"))]
+    cvid: list[str] = constants.get("CLIENT_VEH_INTERACTION_DETAILS") or []
 
     players: list[dict[str, Any]] = []
+    interactions_by_account: dict[str, list[dict[str, Any]]] = {}
     team_objectives: dict[str, dict[str, float | None]] = {}
     mismatched = 0
-    for row in ppi.values():
+    for veh_key, row in ppi.items():
         if not isinstance(row, list) or len(row) <= max_index:
             raise ReplayResultsError("row_layout_mismatch")
+        try:
+            vehicle_id: int | None = int(veh_key)
+        except (TypeError, ValueError):
+            vehicle_id = None
 
         def g(name: str, row: list[Any] = row) -> Any:
             return row[indices[name]]
@@ -546,9 +821,10 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         if raw_xp is not None and raw_xp > xp + RAW_XP_TOLERANCE:
             raise ReplayResultsError("value_out_of_bounds:raw_exp")
         max_health = opt_int("max_health", MAX_PLAYER_HEALTH)
-        remained_hp = opt_int("remained_hp", MAX_PLAYER_HEALTH)
-        if remained_hp is not None and max_health is not None and remained_hp > max_health:
-            raise ReplayResultsError("value_out_of_bounds:remained_hp")
+        remained_hp: int | None = None
+        remained_hp_was_negative = False
+        if "remained_hp" in indices:
+            remained_hp, remained_hp_was_negative = _parse_remained_hp(row[indices["remained_hp"]])
         team_id = _bounded_int(g("team_id"), field="team_id", max_val=MAX_TEAM_ID)
         for field, bucket in (("team_captured_points", "captured"), ("team_dropped_points", "dropped")):
             team_val = opt_float(field, float(MAX_CAPTURE_POINTS))
@@ -559,15 +835,80 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
             prev = obj[bucket]
             obj[bucket] = team_val if prev is None else max(prev, team_val)
         potential_keys = ["agro_art", "agro_tpd", *(k for k in ("agro_air", "agro_dbomb") if k in indices)]
+        potential_breakdown: dict[str, int] = {
+            "artillery": _bounded_int(g("agro_art"), field="agro_art", max_val=MAX_PLAYER_POTENTIAL),
+            "torpedo": _bounded_int(g("agro_tpd"), field="agro_tpd", max_val=MAX_PLAYER_POTENTIAL),
+            "aircraft": _bounded_int(g("agro_air"), field="agro_air", max_val=MAX_PLAYER_POTENTIAL)
+            if "agro_air" in indices
+            else 0,
+            "depth_charge": _bounded_int(g("agro_dbomb"), field="agro_dbomb", max_val=MAX_PLAYER_POTENTIAL)
+            if "agro_dbomb" in indices
+            else 0,
+        }
+        recv_breakdown: dict[str, int] = {}
+        for rk in recv_keys:
+            rv_num = _finite_num(g(rk), field=rk)
+            if rv_num > MAX_PLAYER_DAMAGE:
+                raise ReplayResultsError(f"value_out_of_bounds:{rk}")
+            if rv_num > 0:
+                rcat = _received_category(rk)
+                recv_breakdown[rcat] = recv_breakdown.get(rcat, 0) + int(round(rv_num))
+        damage_received_total = _bounded_sum(
+            [g(k) for k in recv_keys], field="damage_received", max_val=MAX_PLAYER_DAMAGE
+        )
+        # Only derive a lower bound on repaired HP for ordinary rows (`0 <= remained_hp <= max_health`
+        # without negative overkill clamping). When HP exceeded recorded `max_health` (e.g., Arms Race /
+        # HP buffs) or went negative (overkill), HP accounting cannot guarantee a true repair lower bound.
+        healed_hp_min: int | None = None
+        if (
+            max_health is not None
+            and max_health > 0
+            and remained_hp is not None
+            and not remained_hp_was_negative
+            and remained_hp <= max_health
+        ):
+            healed_hp_min = max(0, damage_received_total - (max_health - remained_hp))
+        received_threat_subtypes = _extract_received_threat_subtypes(row, indices)
+        received_module_crits: dict[str, int] = {}
+        for ck in crit_keys:
+            cv = _bounded_int(g(ck), field=ck, max_val=MAX_RIBBON_VALUE)
+            if cv > 0:
+                short = ck.removeprefix("received_module_")
+                received_module_crits[short] = cv
+        killer_veh_id = (
+            _bounded_int(
+                g("killer_veh_id"), field="killer_veh_id", min_val=MIN_ACCOUNT_DB_ID, max_val=MAX_SQLITE_INT
+            )
+            if "killer_veh_id" in indices
+            else None
+        )
+        killer_weapon = (
+            _resolve_death_reason(g("killer_weapon"), constants) if "killer_weapon" in indices else None
+        )
+        account_db_id_val = _bounded_int(
+            g("account_db_id"),
+            field="account_db_id",
+            min_val=MIN_ACCOUNT_DB_ID,
+            max_val=MAX_SQLITE_INT,
+        )
+        team_damage_val = opt_int("team_damage", MAX_PLAYER_DAMAGE) or 0
+        if "interactions" in indices and cvid:
+            try:
+                edges = _extract_interactions_dealt(
+                    g("interactions"),
+                    cvid,
+                    expected_total_damage=total,
+                    team_damage=team_damage_val,
+                )
+            except ReplayResultsError:
+                edges = None
+            if edges:
+                interactions_by_account[str(account_db_id_val)] = edges
 
         players.append(
             {
-                "account_db_id": _bounded_int(
-                    g("account_db_id"),
-                    field="account_db_id",
-                    min_val=MIN_ACCOUNT_DB_ID,
-                    max_val=MAX_SQLITE_INT,
-                ),
+                "account_db_id": account_db_id_val,
+                "vehicle_id": vehicle_id,
                 "name": name,
                 "clan_tag": str(clan_tag_val or ""),
                 "ship_id": _bounded_int(g("vehicle_type_id"), field="vehicle_type_id", max_val=MAX_SQLITE_INT),
@@ -581,14 +922,16 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 "potential": _bounded_sum(
                     [g(k) for k in potential_keys], field="potential", max_val=MAX_PLAYER_POTENTIAL
                 ),
+                "potential_breakdown": potential_breakdown,
                 "planes": _bounded_sum([g(k) for k in plane_keys], field="planes", max_val=MAX_PLAYER_PLANES),
                 "survived": bool(g("is_alive")),
                 "life_time_sec": _bounded_int(
                     g("life_time_sec"), field="life_time_sec", max_val=MAX_BATTLE_DURATION_SEC
                 ),
-                "damage_received": _bounded_sum(
-                    [g(k) for k in recv_keys], field="damage_received", max_val=MAX_PLAYER_DAMAGE
-                ),
+                "damage_received": damage_received_total,
+                "received_damage_breakdown": recv_breakdown,
+                "received_threat_subtypes": received_threat_subtypes,
+                "healed_hp_min": healed_hp_min,
                 "max_health": max_health,
                 "remained_hp": remained_hp,
                 "capture_points": _bounded_int(
@@ -609,7 +952,10 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 )
                 if "killer_db_id" in indices
                 else None,
-                "team_damage": opt_int("team_damage", MAX_PLAYER_DAMAGE) or 0,
+                "killer_veh_id": killer_veh_id,
+                "killer_weapon": killer_weapon,
+                "received_module_crits": received_module_crits,
+                "team_damage": team_damage_val,
                 "damage_breakdown": breakdown,
                 "shots_main": pair("shots_", mb),
                 "hits_main": pair("hits_", mb),
@@ -659,14 +1005,20 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         start_dt = start_dt_raw
 
     scenario_raw = common.get("scenario_name")
+    win_type_id = _opt_context_int(common, "win_type_id")
     battle_context: dict[str, Any] = {
         "scenario_name": scenario_raw[:MAX_SCENARIO_NAME_LEN] if isinstance(scenario_raw, str) else None,
         **{name: _opt_context_int(common, name) for name in _COMMON_CONTEXT_INT_FIELDS},
+        "finish_reason": _resolve_finish_reason(win_type_id, constants),
         "team_objectives": team_objectives,
     }
     xp_verified = _verify_xp_multiplier(
         players, winner_team_id=winner_team_id, game_mode=battle_context.get("game_mode")
     )
+    kill_feed, first_blood, team_alive_curve = _build_tier_a_timeline(players)
+    perspectives: dict[str, Any] = {}
+    if interactions_by_account:
+        perspectives[str(uploader)] = {"interactions_dealt": interactions_by_account}
 
     return {
         "normalization_version": NORMALIZATION_VERSION,
@@ -677,6 +1029,10 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         "uploader_account_db_id": uploader,
         "players": players,
         "private": {str(uploader): _private_earnings(raw, constants)},
+        "perspectives": perspectives,
+        "kill_feed": kill_feed,
+        "first_blood": first_blood,
+        "team_alive_curve": team_alive_curve,
         "damage_mismatches": mismatched,
         "battle_context": battle_context,
         "xp_verified": xp_verified,
@@ -741,9 +1097,16 @@ def verify_results_xp_multiplier(results: dict[str, Any]) -> bool | None:
 
 
 def canonical_public_fingerprint(normalized: dict[str, Any]) -> str:
-    """Deterministic hash of normalized public battle results (ignores uploader identity & private earnings)."""
+    """Deterministic hash of normalized public battle results (frozen to explicit v4 allowlist).
+
+    Never hashes v5+ enrichment or perspective-scoped fields so squadmate uploads with richer
+    or perspective-specific telemetry never trigger false HTTP 409 conflicts.
+    """
     sorted_players = sorted(
-        normalized.get("players") or [],
+        (
+            {k: p[k] for k in V4_FINGERPRINT_PLAYER_FIELDS if k in p}
+            for p in (normalized.get("players") or [])
+        ),
         key=lambda p: (int(p.get("account_db_id") or 0), str(p.get("name") or "").lower(), int(p.get("ship_id") or 0)),
     )
     canonical = {
@@ -814,6 +1177,24 @@ def merge_results(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> 
                 "xp": inc_earn.get("xp") if inc_earn.get("xp") is not None else cur_earn.get("xp"),
             }
     merged["private"] = merged_private
+    merged_perspectives: dict[str, Any] = {
+        k: copy.deepcopy(v) for k, v in (existing.get("perspectives") or {}).items() if isinstance(v, dict)
+    }
+    for k, inc_p in (incoming.get("perspectives") or {}).items():
+        if not isinstance(inc_p, dict):
+            continue
+        cur_p = merged_perspectives.get(k)
+        if cur_p is None:
+            merged_perspectives[k] = copy.deepcopy(inc_p)
+        else:
+            cur_int = dict(cur_p.get("interactions_dealt") or {})
+            for aid, edges in (inc_p.get("interactions_dealt") or {}).items():
+                if edges and not cur_int.get(aid):
+                    cur_int[aid] = copy.deepcopy(edges)
+            if cur_int:
+                cur_p["interactions_dealt"] = cur_int
+    if merged_perspectives:
+        merged["perspectives"] = merged_perspectives
     prev_ids = existing.get("uploader_account_db_ids")
     if isinstance(prev_ids, list) and prev_ids:
         ids = {int(x) for x in prev_ids}
@@ -823,7 +1204,7 @@ def merge_results(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> 
         ids = set()
     ids.add(inc_id)
     merged["uploader_account_db_ids"] = sorted(ids)
-    if _version(incoming) > _version(existing) and _same_battle(existing, incoming):
+    if _version(incoming) >= _version(existing) and _same_battle(existing, incoming):
         _backfill_newer_normalization(merged, existing, incoming)
     return merged
 
@@ -881,12 +1262,31 @@ def _backfill_newer_normalization(
             for field in V3_PLAYER_RECOMPUTED_FIELDS:
                 if field in src:
                     out[field] = copy.deepcopy(src[field]) if isinstance(src[field], dict) else src[field]
+        if new_ver >= 5:
+            for field in V5_PLAYER_BACKFILL_FIELDS:
+                cur_val = out.get(field)
+                inc_val = src.get(field)
+                if inc_val is not None and (cur_val is None or (isinstance(cur_val, dict) and not cur_val and inc_val)):
+                    out[field] = copy.deepcopy(inc_val) if isinstance(inc_val, (dict, list)) else inc_val
         players.append(out)
     merged["players"] = players
     if old_ver < 3 <= new_ver and "damage_mismatches" in incoming:
         merged["damage_mismatches"] = incoming["damage_mismatches"]
     if not merged.get("battle_context") and incoming.get("battle_context"):
         merged["battle_context"] = incoming["battle_context"]
+    elif (
+        isinstance(merged.get("battle_context"), dict)
+        and isinstance(incoming.get("battle_context"), dict)
+        and not merged["battle_context"].get("finish_reason")
+        and incoming["battle_context"].get("finish_reason")
+    ):
+        merged["battle_context"] = {
+            **merged["battle_context"],
+            "finish_reason": incoming["battle_context"]["finish_reason"],
+        }
+    for key in ("kill_feed", "first_blood", "team_alive_curve"):
+        if not merged.get(key) and incoming.get(key):
+            merged[key] = copy.deepcopy(incoming[key])
     if "xp_verified" in incoming:
         merged["xp_verified"] = incoming["xp_verified"]
-    merged["normalization_version"] = new_ver
+    merged["normalization_version"] = max(old_ver, new_ver)

@@ -42,6 +42,7 @@ from wows_bot.services.replay_results import (
     BUNDLED_DIR,
     MAX_CONSTANTS_BYTES,
     MAX_FAILED_CACHE_ENTRIES,
+    MAX_PLAYER_HEALTH,
     NORMALIZATION_VERSION,
     V2_PLAYER_BACKFILL_FIELDS,
     ReplayConflictError,
@@ -191,7 +192,7 @@ async def test_constants_store_fetches_and_caches_new_build(tmp_path: Path) -> N
         data, used = await store.get(new_build)
         assert route.called
     assert used == new_build and "EXTRA" not in data
-    assert (tmp_path / f"{new_build}.json").exists()
+    assert (tmp_path / "v2" / f"{new_build}.json").exists()
 
 
 def _player_doc(row: dict[str, Any], *, team: str, is_self: bool, hidden: bool) -> dict[str, Any]:
@@ -265,8 +266,8 @@ def _match_doc(
     }
 
 
-def _build_api(tmp_path: Path) -> tuple[TestClient, ApiContainer, DatabaseManager]:
-    dbm = DatabaseManager(tmp_path / "replay_api.db").open()
+def _build_api(tmp_path: Path, *, compact_history: bool = False) -> tuple[TestClient, ApiContainer, DatabaseManager]:
+    dbm = DatabaseManager(tmp_path / "replay_api.db", compact_history=compact_history).open()
     repo = Repository(dbm)
     accounts = AccountsRepository(dbm)
     settings = Settings(
@@ -874,8 +875,9 @@ async def test_stage2_and_postgame_poll_preserve_replay_data(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> None:
-    client, container, dbm = _build_api(tmp_path)
+@pytest.mark.parametrize("compact_history", [False, True])
+async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path, compact_history: bool) -> None:
+    client, container, dbm = _build_api(tmp_path, compact_history=compact_history)
     try:
         raw = _raw()
         const = _constants()
@@ -984,8 +986,9 @@ async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_concurrent_squadmate_uploads_preserve_all_earnings(tmp_path: Path) -> None:
-    dbm = DatabaseManager(tmp_path / "concurrent.db").open()
+@pytest.mark.parametrize("compact_history", [False, True])
+async def test_concurrent_squadmate_uploads_preserve_all_earnings(tmp_path: Path, compact_history: bool) -> None:
+    dbm = DatabaseManager(tmp_path / "concurrent.db", compact_history=compact_history).open()
     repo = Repository(dbm)
     accounts = AccountsRepository(dbm)
     radar = RadarService(
@@ -1459,7 +1462,7 @@ def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
 
 def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
     out = normalize_results(_raw(), _constants())
-    assert out["normalization_version"] == NORMALIZATION_VERSION == 4
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 5
     by_id = {p["account_db_id"]: p for p in out["players"]}
 
     me = by_id[out["uploader_account_db_id"]]
@@ -1494,6 +1497,7 @@ def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
         "pve_operation_id": 0,
         "event_operation_id": 0,
         "win_type_id": 13,
+        "finish_reason": "TIMEOUT",
         "team_objectives": team_obj,
     }
 
@@ -1567,13 +1571,82 @@ def test_v2_bounds_reject_forged_values(field: str, value: Any, error: str) -> N
         normalize_results(raw, _constants())
 
 
-def test_remained_hp_above_max_health_is_rejected() -> None:
-    raw = _raw()
+def test_remained_hp_buffed_overkill_and_strict_bounds() -> None:
     idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
-    row = raw["playersPublicInfo"][_row_key(raw, 1008)]
-    row[idx["remained_hp"]] = row[idx["max_health"]] + 1
-    with pytest.raises(ReplayResultsError, match="value_out_of_bounds:remained_hp"):
-        normalize_results(raw, _constants())
+
+    # 1. Above max_health (e.g. Arms Race HP buffs) is accepted and suppresses healed_hp_min
+    raw_buff = _raw()
+    row_buff = raw_buff["playersPublicInfo"][_row_key(raw_buff, 1008)]
+    buffed_hp = int(row_buff[idx["max_health"]]) + 15_000
+    row_buff[idx["remained_hp"]] = buffed_hp
+    out_buff = normalize_results(raw_buff, _constants())
+    p_buff = next(p for p in out_buff["players"] if p["account_db_id"] == 1008)
+    assert p_buff["remained_hp"] == buffed_hp
+    assert p_buff["healed_hp_min"] is None
+
+    # Exact MAX_PLAYER_HEALTH boundary is accepted (healed_hp_min suppressed since > max_health)
+    raw_max = _raw()
+    raw_max["playersPublicInfo"][_row_key(raw_max, 1008)][idx["remained_hp"]] = MAX_PLAYER_HEALTH
+    out_max = normalize_results(raw_max, _constants())
+    p_max = next(p for p in out_max["players"] if p["account_db_id"] == 1008)
+    assert p_max["remained_hp"] == MAX_PLAYER_HEALTH
+    assert p_max["healed_hp_min"] is None
+
+    # 2. Negative overkill remained_hp is clamped to 0 and suppresses healed_hp_min
+    for neg_val in (-1, -1500, -0.4, -MAX_PLAYER_HEALTH):
+        raw_neg = _raw()
+        raw_neg["playersPublicInfo"][_row_key(raw_neg, 1008)][idx["remained_hp"]] = neg_val
+        out_neg = normalize_results(raw_neg, _constants())
+        p_neg = next(p for p in out_neg["players"] if p["account_db_id"] == 1008)
+        assert p_neg["remained_hp"] == 0
+        assert p_neg["healed_hp_min"] is None
+
+    # 3. Published null normalizes to 0 and preserves ordinary healing estimate
+    raw_null = _raw()
+    raw_null["playersPublicInfo"][_row_key(raw_null, 1008)][idx["remained_hp"]] = None
+    out_null = normalize_results(raw_null, _constants())
+    p_null = next(p for p in out_null["players"] if p["account_db_id"] == 1008)
+    assert p_null["remained_hp"] == 0
+    assert p_null["healed_hp_min"] is not None
+
+    # 4. Strict pre-rounding bounds & type checks reject out-of-range / malformed values
+    for bad_val, err in (
+        (MAX_PLAYER_HEALTH + 0.4, "value_out_of_bounds:remained_hp"),
+        (-MAX_PLAYER_HEALTH - 0.4, "value_out_of_bounds:remained_hp"),
+        (MAX_PLAYER_HEALTH + 1, "value_out_of_bounds:remained_hp"),
+        (-MAX_PLAYER_HEALTH - 1, "value_out_of_bounds:remained_hp"),
+        (True, "invalid_number:remained_hp"),
+        ("100", "invalid_number:remained_hp"),
+        (float("nan"), "non_finite_number:remained_hp"),
+        (float("inf"), "non_finite_number:remained_hp"),
+        (float("-inf"), "non_finite_number:remained_hp"),
+    ):
+        raw_bad = _raw()
+        raw_bad["playersPublicInfo"][_row_key(raw_bad, 1008)][idx["remained_hp"]] = bad_val
+        with pytest.raises(ReplayResultsError, match=err):
+            normalize_results(raw_bad, _constants())
+
+    # 5. Fingerprint semantics: clamped negative matches genuine 0, differing positive HP conflicts
+    raw_zero = _raw()
+    raw_zero["playersPublicInfo"][_row_key(raw_zero, 1008)][idx["remained_hp"]] = 0
+    raw_neg_match = _raw()
+    raw_neg_match["accountDBID"] = 1021
+    raw_neg_match["playersPublicInfo"][_row_key(raw_neg_match, 1008)][idx["remained_hp"]] = -250
+    merged_ok = merge_results(
+        normalize_results(raw_zero, _constants()),
+        normalize_results(raw_neg_match, _constants()),
+    )
+    assert merged_ok["uploader_account_db_ids"] == [1015, 1021]
+
+    raw_diff_hp = _raw()
+    raw_diff_hp["accountDBID"] = 1021
+    raw_diff_hp["playersPublicInfo"][_row_key(raw_diff_hp, 1008)][idx["remained_hp"]] = buffed_hp
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(
+            normalize_results(raw_zero, _constants()),
+            normalize_results(raw_diff_hp, _constants()),
+        )
+
     # Within rounding slack raw_xp may sit marginally above xp; exactly equal is always fine.
     ok = _raw()
     ok_row = ok["playersPublicInfo"][_row_key(ok, 1000)]

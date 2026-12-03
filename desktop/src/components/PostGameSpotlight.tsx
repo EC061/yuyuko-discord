@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   AlertTriangle,
   Anchor,
@@ -17,6 +17,7 @@ import {
   Waves,
   Zap,
 } from "lucide-react";
+import { getPlayerPostGameSummary, isValidPostGameSummary, triggerPlayerPostGameSummary } from "../lib/bridge";
 import { composeComment } from "../lib/postgameComments";
 import { computeTeamBaseXpRanks, resolveBaseXp, resolveRowPrPair } from "../lib/postgameLayout";
 import { TAG_META, tagsFor, type PlayerTag, type TagId } from "../lib/postgameTags";
@@ -24,9 +25,35 @@ import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPredict
 import { damageSegments, formatDuration, isReplaySourced, mainAccuracy, topRibbons } from "../lib/replayStats";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { isExpectedFallback, resolvePlayerSignalTier, usePrFocus } from "./SignalQualityBadge";
-import type { Lang, PrFocusMode, RadarPlayer } from "../types";
+import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "../types";
 
 const HERO_TAGS = new Set<TagId>(["mvp", "svp", "xp_ace"]);
+const POLL_DELAY_MS = 3500;
+const MAX_POLL_ATTEMPTS = 36; // ~126s (> 90s LLM timeout + 30s lease buffer)
+
+function formatModelLabel(modelId: string): string {
+  if (!modelId) return "AI";
+  if (modelId.toLowerCase().includes("qwen3.8-flash")) return "Qwen 3.8 Flash";
+  return modelId;
+}
+
+/**
+ * Only display a review when it comes from the LLM, or when the LLM endpoint actually failed
+ * (`failed_cooldown`) and returned a valid fallback summary. Never show non-LLM feedback when
+ * the LLM backend is simply disabled/unavailable.
+ */
+function hasDisplayableReview(resp: PostGameSummaryResponse | null): boolean {
+  if (!resp || resp.status === "pending" || resp.status === "unavailable") return false;
+  if (!isValidPostGameSummary(resp.summary)) return false;
+  return resp.generator_kind === "llm" || resp.status === "failed_cooldown";
+}
+
+function isLlmUnavailableResponse(resp: PostGameSummaryResponse): boolean {
+  if (resp.status === "unavailable") return true;
+  if (resp.llm_enabled === false && resp.generator_kind !== "llm") return true;
+  if (resp.status === "ready" && resp.generator_kind !== "llm") return true;
+  return false;
+}
 
 function TagIcon({ id, className }: { id: TagId; className: string }) {
   switch (id) {
@@ -148,6 +175,176 @@ function SpotlightCard({
   const exact = p.post_status === "exact" && p.actual_rating !== null;
   const resolved = (p.post_status === "exact" || p.post_status === "diluted") && p.actual_rating !== null;
   const comment = composeComment(p, tags, outcome, matchId, lang);
+
+  const [aiByLang, setAiByLang] = useState<Partial<Record<Lang, PostGameSummaryResponse>>>({});
+  const [reviewView, setReviewView] = useState<"short" | "ai">("short");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiTimedOut, setAiTimedOut] = useState(false);
+  const [aiUnavailable, setAiUnavailable] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [showTip, setShowTip] = useState(false);
+  const reqGenRef = useRef(0);
+  const tipPanelId = useId();
+
+  const aiResp = aiByLang[lang] ?? null;
+  const canAiReview = exact && Boolean(p.account_id) && (p.is_self || p.team === "friendly");
+  const reviewReady = hasDisplayableReview(aiResp);
+  const showAiView = reviewView === "ai" && reviewReady && aiResp?.summary != null;
+
+  useEffect(() => {
+    reqGenRef.current += 1;
+    setAiByLang({});
+    setReviewView("short");
+    setAiLoading(false);
+    setAiTimedOut(false);
+    setAiUnavailable(false);
+    setAiError(null);
+    setShowTip(false);
+  }, [matchId, p.account_id]);
+
+  useEffect(() => {
+    reqGenRef.current += 1;
+    setAiByLang((prev) => {
+      const next: Partial<Record<Lang, PostGameSummaryResponse>> = {};
+      for (const [k, v] of Object.entries(prev) as Array<[Lang, PostGameSummaryResponse | undefined]>) {
+        if (v && v.status !== "pending") next[k] = v;
+      }
+      return next;
+    });
+    setAiLoading(false);
+    setAiTimedOut(false);
+    setAiUnavailable(false);
+    setAiError(null);
+    setShowTip(false);
+  }, [lang]);
+
+  useEffect(() => {
+    if (!aiResp || aiResp.status !== "pending" || !p.account_id) return;
+    let cancelled = false;
+    let timerId: number | null = null;
+    const gen = reqGenRef.current;
+    const targetMatch = matchId;
+    const targetAccount = p.account_id;
+    const targetLang = lang;
+    let attempts = 0;
+
+    const pollOnce = async () => {
+      attempts += 1;
+      if (attempts > MAX_POLL_ATTEMPTS) {
+        if (!cancelled && reqGenRef.current === gen) {
+          setAiLoading(false);
+          setAiTimedOut(true);
+        }
+        return;
+      }
+      try {
+        const res = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+        if (cancelled || reqGenRef.current !== gen) return;
+        if (
+          res.ok &&
+          res.body &&
+          res.body.match_id === targetMatch &&
+          res.body.account_db_id === targetAccount &&
+          res.body.lang === targetLang
+        ) {
+          if (res.body.status === "pending") {
+            setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+          } else if (isLlmUnavailableResponse(res.body)) {
+            setAiByLang((prev) => {
+              const next = { ...prev };
+              delete next[targetLang];
+              return next;
+            });
+            setAiUnavailable(true);
+            setAiLoading(false);
+            setAiTimedOut(false);
+            return;
+          } else if (hasDisplayableReview(res.body)) {
+            setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+            setReviewView("ai");
+            setAiLoading(false);
+            setAiTimedOut(false);
+            return;
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+      if (!cancelled && reqGenRef.current === gen) {
+        timerId = window.setTimeout(pollOnce, POLL_DELAY_MS);
+      }
+    };
+
+    timerId = window.setTimeout(pollOnce, POLL_DELAY_MS);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [aiResp?.status, matchId, p.account_id, lang]);
+
+  const handleSwitchView = (next: "short" | "ai") => {
+    setShowTip(false);
+    setReviewView(next);
+  };
+
+  const handleRequestAiReview = async (refreshOnly = false) => {
+    if (!p.account_id || aiLoading) return;
+    const gen = ++reqGenRef.current;
+    const targetMatch = matchId;
+    const targetAccount = p.account_id;
+    const targetLang = lang;
+    setAiLoading(true);
+    setAiTimedOut(false);
+    setAiUnavailable(false);
+    setAiError(null);
+    try {
+      const res = refreshOnly
+        ? await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang)
+        : await triggerPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+      if (reqGenRef.current !== gen) return;
+      if (res.status === 429) {
+        setAiError(zh ? "AI 复盘请求过于频繁，请稍后再试。" : "AI review quota reached — please try again later.");
+        setAiLoading(false);
+        return;
+      }
+      if (!res.ok || !res.body) {
+        setAiError(zh ? "AI 复盘获取失败，请稍后重试。" : "Failed to load AI review — please retry.");
+        setAiLoading(false);
+        return;
+      }
+      if (
+        res.body.match_id !== targetMatch ||
+        res.body.account_db_id !== targetAccount ||
+        res.body.lang !== targetLang
+      ) {
+        setAiLoading(false);
+        return;
+      }
+      if (res.body.status === "pending") {
+        setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+        return;
+      }
+      if (isLlmUnavailableResponse(res.body)) {
+        setAiUnavailable(true);
+        setAiLoading(false);
+        return;
+      }
+      if (!hasDisplayableReview(res.body)) {
+        setAiError(zh ? "AI 复盘获取失败，请稍后重试。" : "Failed to load AI review — please retry.");
+        setAiLoading(false);
+        return;
+      }
+      setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+      setReviewView("ai");
+      setAiLoading(false);
+    } catch {
+      if (reqGenRef.current === gen) {
+        setAiError(zh ? "网络异常，无法获取 AI 复盘。" : "Network error while loading AI review.");
+        setAiLoading(false);
+      }
+    }
+  };
+
   const ratingColor = p.actual_color || "var(--text-primary)";
   const delta = exact ? p.rating_delta : null;
   const replay = exact && isReplaySourced(p);
@@ -164,29 +361,33 @@ function SpotlightCard({
   // Only show a per-card warning chip when this player's data is degraded relative to the match.
   const showDilutedWarn = signalTier === "api_diluted";
   const showFallbackWarn = fallback;
+  const showFooter = Boolean(comment.text) || canAiReview || showAiView;
 
   return (
     <div
-      role={resolved ? "button" : undefined}
-      tabIndex={resolved ? 0 : undefined}
-      onClick={resolved ? () => onOpenBreakdown(p) : undefined}
-      onKeyDown={
-        resolved
-          ? (e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                onOpenBreakdown(p);
-              }
-            }
-          : undefined
-      }
-      data-testid={`spotlight-why-${p.nickname}`}
-      className={`@container card overflow-hidden flex flex-col animate-in min-w-0 transition-colors ${
-        resolved ? "cursor-pointer hover:border-[var(--text-muted)]" : ""
-      }`}
+      className="@container card overflow-hidden flex flex-col animate-in min-w-0"
       style={p.is_self ? { boxShadow: "inset 2px 0 0 var(--accent)" } : undefined}
     >
-      <div className="p-3.5 flex-1 flex flex-col gap-2.5 min-w-0">
+      {/* Top clickable stats area (sibling to review footer so nested buttons never collide with card click/keydown) */}
+      <div
+        role={resolved ? "button" : undefined}
+        tabIndex={resolved ? 0 : undefined}
+        onClick={resolved ? () => onOpenBreakdown(p) : undefined}
+        onKeyDown={
+          resolved
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onOpenBreakdown(p);
+                }
+              }
+            : undefined
+        }
+        data-testid={`spotlight-why-${p.nickname}`}
+        className={`p-3.5 flex-1 flex flex-col gap-2.5 min-w-0 transition-colors ${
+          resolved ? "cursor-pointer hover:bg-[color-mix(in_srgb,var(--bg-subtle)_45%,transparent)]" : ""
+        }`}
+      >
         {/* Identity + Right Hero Rating & PR */}
         <div className="flex items-start justify-between gap-3 min-w-0">
           <div className="min-w-0 flex-1">
@@ -364,10 +565,141 @@ function SpotlightCard({
         )}
       </div>
 
-      {/* Quiet match comment line */}
-      {comment.text && (
-        <div className="mt-auto px-3.5 py-2 border-t border-[var(--border-color)] text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
-          {comment.text}
+      {/* Sibling match review footer */}
+      {showFooter && (
+        <div
+          className="mt-auto px-3.5 py-2.5 border-t border-[var(--border-color)] space-y-1.5"
+          aria-live="polite"
+        >
+          {showAiView && aiResp?.summary ? (
+            <>
+              <div className="flex items-start justify-between gap-2 flex-wrap">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)] leading-snug break-words min-w-0 flex-1">
+                  {aiResp.summary.headline}
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {aiResp.status === "failed_cooldown" ? (
+                    <span className="chip chip-warn">{zh ? "接口失败 · 本地回退" : "Fallback"}</span>
+                  ) : (
+                    <span className="chip chip-neutral">{formatModelLabel(aiResp.model_id)}</span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchView("short")}
+                    data-testid={`spotlight-ai-back-${p.nickname}`}
+                    className="inline-flex items-center h-[20px] px-1.5 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    {zh ? "返回" : "Short"}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
+                {aiResp.summary.summary}
+              </p>
+              {aiResp.summary.claims && aiResp.summary.claims.length > 0 && (
+                <ul className="space-y-0.5 text-[11px] text-[var(--text-secondary)] list-disc pl-4">
+                  {aiResp.summary.claims.slice(0, 2).map((c, idx) => (
+                    <li key={idx} className="break-words">
+                      {c.text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {aiResp.summary.role_fit?.note &&
+                (aiResp.summary.role_fit.verdict === "off_role" ||
+                  aiResp.summary.role_fit.verdict === "exemplary") && (
+                  <p className="text-[11px] text-[var(--text-muted)] break-words">
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {zh ? "定位契合：" : "Role fit: "}
+                    </span>
+                    {aiResp.summary.role_fit.note}
+                  </p>
+                )}
+              {aiResp.summary.coaching_tip && (
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    aria-expanded={showTip}
+                    aria-controls={tipPanelId}
+                    onClick={() => setShowTip((v) => !v)}
+                    className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    {showTip
+                      ? zh
+                        ? "收起战术建议"
+                        : "Hide coaching tip"
+                      : zh
+                        ? "查看战术建议"
+                        : "Coaching tip"}
+                  </button>
+                  {showTip && (
+                    <p
+                      id={tipPanelId}
+                      className="mt-1 text-[11px] text-[var(--text-secondary)] bg-[var(--bg-subtle)] px-2 py-1.5 rounded-[4px] border border-[var(--border-color)] break-words"
+                    >
+                      {aiResp.summary.coaching_tip}
+                    </p>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-1">
+              <div className="flex items-start justify-between gap-2.5">
+                {comment.text ? (
+                  <p className="flex-1 min-w-0 text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
+                    {comment.text}
+                  </p>
+                ) : (
+                  <span className="flex-1" />
+                )}
+                {canAiReview && (
+                  reviewReady ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchView("ai")}
+                      data-testid={`spotlight-ai-view-${p.nickname}`}
+                      className="shrink-0 inline-flex items-center h-[22px] px-2 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--accent-text)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap"
+                    >
+                      {zh ? "查看复盘" : "View review"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleRequestAiReview(aiTimedOut)}
+                      disabled={aiLoading}
+                      data-testid={`spotlight-ai-review-${p.nickname}`}
+                      className="shrink-0 inline-flex items-center h-[22px] px-2 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
+                      title={zh ? "使用战局深度数据生成 AI 复盘" : "Generate AI post-game review"}
+                    >
+                      {aiLoading
+                        ? zh
+                          ? "生成中…"
+                          : "Generating…"
+                        : aiTimedOut
+                          ? zh
+                            ? "刷新结果"
+                            : "Refresh"
+                          : zh
+                            ? "AI 复盘"
+                            : "AI Review"}
+                    </button>
+                  )
+                )}
+              </div>
+              {aiUnavailable && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "AI 复盘未启用" : "AI review unavailable"}
+                </p>
+              )}
+              {aiTimedOut && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "仍在后台生成中，请点击刷新获取结果。" : "Still generating in background — click Refresh to check."}
+                </p>
+              )}
+              {aiError && <p className="text-[11px] text-[var(--danger)]">{aiError}</p>}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -417,7 +749,7 @@ export function SquadSpotlight({
       <div className={`grid grid-cols-1 ${cols} gap-3 items-stretch min-w-0`}>
         {players.map((p) => (
           <SpotlightCard
-            key={`${p.team}-${p.nickname}-${p.ship_id}`}
+            key={`${matchId}-${p.team}-${p.nickname}-${p.ship_id}`}
             p={p}
             tags={tagsFor(tagMap, p)}
             outcome={outcome}

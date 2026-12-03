@@ -156,6 +156,13 @@ async def test_query_service_persistent_5min_swr_cache(tmp_path: Path) -> None:
         qs4 = QueryService(repo, wg4, yuyuko, accounts_repo=accounts)
         ov_fallback = await qs4.get_player_overview("na", aid, lang="en", force_refresh=True)
         assert ov_fallback["pvp"]["battles"] == 15
+        with dbm.db.transaction() as tx:
+            tx.execute(
+                "UPDATE wg_account_stats_cache SET fetched_at = ? WHERE realm = 'na' AND account_id = ?",
+                [now - 15 * 86400, aid],
+            )
+        with pytest.raises(WGApiError, match="wg_down"):
+            await qs4.get_player_overview("na", aid, lang="en", force_refresh=True)
         await qs3.cancel_background_tasks()
     finally:
         dbm.close()
@@ -528,7 +535,7 @@ def test_v3_poisoned_xp_verified_healed_on_merge_and_read() -> None:
             row[idx["exp"]] = raw_xp
 
     v4_incoming = normalize_results(raw, consts)
-    assert v4_incoming["normalization_version"] == NORMALIZATION_VERSION == 4
+    assert v4_incoming["normalization_version"] == NORMALIZATION_VERSION == 5
     assert v4_incoming["xp_verified"] is True
 
     # Simulate v0.0.7 stored v3 row with poisoned xp_verified=False
@@ -541,7 +548,7 @@ def test_v3_poisoned_xp_verified_healed_on_merge_and_read() -> None:
 
     # Re-upload merge heals stored JSON from v3 -> v4 and flips xp_verified to True
     merged = merge_results(v3_stored, v4_incoming)
-    assert merged["normalization_version"] == 4
+    assert merged["normalization_version"] == 5
     assert merged["xp_verified"] is True
 
 

@@ -1,0 +1,343 @@
+// @vitest-environment jsdom
+import React from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { SquadSpotlight } from "./PostGameSpotlight";
+import type { PostGameSummaryResponse, RadarPlayer } from "../types";
+
+vi.mock("../lib/bridge", async (orig) => {
+  const actual = await orig<typeof import("../lib/bridge")>();
+  return {
+    ...actual,
+    getPlayerPostGameSummary: vi.fn(),
+    triggerPlayerPostGameSummary: vi.fn(),
+  };
+});
+
+import { getPlayerPostGameSummary, triggerPlayerPostGameSummary } from "../lib/bridge";
+
+function mkPlayer(overrides: Partial<RadarPlayer> = {}): RadarPlayer {
+  return {
+    nickname: "SelfPlayer",
+    clan_tag: "CLAN",
+    team: "friendly",
+    is_self: true,
+    is_bot: false,
+    ship_id: 1,
+    ship_name: "Minotaur",
+    ship_name_en: "Minotaur",
+    ship_name_zh: "米诺陶",
+    ship_tier: 10,
+    ship_type: "Cruiser",
+    ship_nation: "uk",
+    account_id: 1001,
+    hidden_profile: false,
+    battles: 100,
+    win_rate: 55,
+    avg_damage: 80000,
+    pr: 1500,
+    pr_color: "#22c55e",
+    predicted_rating: 6.5,
+    predicted_color: "#22c55e",
+    actual_rating: 8.1,
+    actual_color: "#10b981",
+    actual_damage: 112000,
+    actual_frags: 2,
+    actual_spotting: 25000,
+    actual_potential: 900000,
+    actual_survived: true,
+    post_status: "exact",
+    highlight_tags: [],
+    ...overrides,
+  } as RadarPlayer;
+}
+
+function mkResp(overrides: Partial<PostGameSummaryResponse> = {}): PostGameSummaryResponse {
+  return {
+    match_id: "m1",
+    battle_key: "arena:na:rk:1",
+    account_db_id: 1001,
+    lang: "en",
+    data_tier: "replay_results",
+    input_revision: "rev1",
+    status: "ready",
+    generator_kind: "llm",
+    model_id: "qwen3.8-flash-next",
+    summary: {
+      headline: "Minotaur carries with radar ambushes",
+      summary: "Strong AP damage and DD control.",
+      claims: [{ text: "Dealt 112k damage with 2 frags", fact_refs: ["E1"] }],
+      role_fit: { verdict: "exemplary", note: "Text-book radar CL play." },
+      coaching_tip: "Keep an island escape angle.",
+      tone: "positive",
+    },
+    verified_tags: ["mvp"],
+    ship_profile: {},
+    evidence: [],
+    ...overrides,
+  };
+}
+
+describe("PostGameSpotlight AI Review", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("shows AI Review button only for exact self/friendly players and not enemy players", () => {
+    const selfP = mkPlayer({ nickname: "SelfPlayer", team: "friendly", is_self: true });
+    const enemyP = mkPlayer({ nickname: "EnemyPlayer", team: "enemy", is_self: false, account_id: 2002 });
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP, enemyP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    expect(screen.getByTestId("spotlight-ai-review-SelfPlayer")).toBeTruthy();
+    expect(screen.queryByTestId("spotlight-ai-review-EnemyPlayer")).toBeNull();
+  });
+
+  it("transitions pending -> ready via polling and renders headline, role fit, and model label", async () => {
+    vi.useFakeTimers();
+    const selfP = mkPlayer();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 202,
+      ok: true,
+      body: mkResp({ status: "pending", generator_kind: "none", summary: null }),
+    });
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "ready", generator_kind: "llm" }),
+    });
+
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+    expect(screen.getByText("Generating…")).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3600);
+    });
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
+    expect(screen.getByText("Qwen 3.8 Flash")).toBeTruthy();
+    expect(screen.getByText(/Text-book radar CL play/)).toBeTruthy();
+  });
+
+  it("toggles back to short comment and reopens cached AI review with zero extra fetches", async () => {
+    const selfP = mkPlayer();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "ready", generator_kind: "llm" }),
+    });
+
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
+    expect(vi.mocked(triggerPlayerPostGameSummary)).toHaveBeenCalledTimes(1);
+
+    // Expand coaching tip, then return to short comment
+    fireEvent.click(screen.getByText("Coaching tip"));
+    expect(screen.getByText("Keep an island escape angle.")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("spotlight-ai-back-SelfPlayer"));
+    expect(screen.queryByText("Minotaur carries with radar ambushes")).toBeNull();
+    expect(screen.getByTestId("spotlight-ai-view-SelfPlayer")).toBeTruthy();
+
+    // Toggle back to AI view without triggering another API call; tip should be collapsed
+    fireEvent.click(screen.getByTestId("spotlight-ai-view-SelfPlayer"));
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
+    expect(screen.queryByText("Keep an island escape angle.")).toBeNull();
+    expect(vi.mocked(triggerPlayerPostGameSummary)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(getPlayerPostGameSummary)).toHaveBeenCalledTimes(0);
+  });
+
+  it("never displays non-LLM feedback when LLM is disabled/unavailable", async () => {
+    const selfP = mkPlayer();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({
+        status: "unavailable",
+        llm_enabled: false,
+        generator_kind: "none",
+        model_id: "",
+        summary: null,
+      }),
+    });
+
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+    expect(screen.getByText("AI review unavailable")).toBeTruthy();
+    expect(screen.queryByText("Minotaur carries with radar ambushes")).toBeNull();
+  });
+
+  it("shows fallback review with Fallback badge only when endpoint failed (failed_cooldown)", async () => {
+    const selfP = mkPlayer();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({
+        status: "failed_cooldown",
+        llm_enabled: true,
+        generator_kind: "deterministic_v2",
+        model_id: "deterministic_v2",
+      }),
+    });
+
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
+    expect(screen.getByText("Fallback")).toBeTruthy();
+    expect(screen.getByTestId("spotlight-ai-back-SelfPlayer")).toBeTruthy();
+  });
+
+  it("clicking or pressing Enter on review controls does not open player breakdown drawer", async () => {
+    const selfP = mkPlayer();
+    const onOpenBreakdown = vi.fn();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "ready", generator_kind: "llm" }),
+    });
+
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+        onOpenBreakdown={onOpenBreakdown}
+      />
+    );
+
+    const aiBtn = screen.getByTestId("spotlight-ai-review-SelfPlayer");
+    fireEvent.keyDown(aiBtn, { key: "Enter" });
+    await act(async () => {
+      fireEvent.click(aiBtn);
+    });
+    expect(onOpenBreakdown).not.toHaveBeenCalled();
+
+    const backBtn = screen.getByTestId("spotlight-ai-back-SelfPlayer");
+    fireEvent.keyDown(backBtn, { key: "Enter" });
+    fireEvent.click(backBtn);
+    expect(onOpenBreakdown).not.toHaveBeenCalled();
+
+    // Clicking the card stats body itself still opens the breakdown drawer
+    fireEvent.click(screen.getByTestId("spotlight-why-SelfPlayer"));
+    expect(onOpenBreakdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets AI review view when matchId changes", async () => {
+    const selfP = mkPlayer();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "ready", generator_kind: "llm" }),
+    });
+
+    const { rerender } = render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
+
+    rerender(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m2"
+        lang="en"
+      />
+    );
+    expect(screen.queryByText("Minotaur carries with radar ambushes")).toBeNull();
+    expect(screen.getByTestId("spotlight-ai-review-SelfPlayer")).toBeTruthy();
+  });
+
+  it("displays explicit quota error on HTTP 429", async () => {
+    const selfP = mkPlayer();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 429,
+      ok: false,
+      body: {} as PostGameSummaryResponse,
+    });
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+      />
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
+    });
+    expect(screen.getByText(/quota reached/i)).toBeTruthy();
+  });
+});
