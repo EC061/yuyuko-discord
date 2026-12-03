@@ -33,7 +33,10 @@ def encode_history(value: Any, *, compact: bool) -> str | bytes:
 
 def decode_history(value: str | bytes) -> Any:
     if isinstance(value, bytes) and value.startswith(b"Z1"):
-        value = zlib.decompress(value[2:])
+        try:
+            value = zlib.decompress(value[2:])
+        except zlib.error as exc:
+            raise ValueError("Invalid compressed history payload") from exc
     return json.loads(value)
 
 

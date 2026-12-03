@@ -15,6 +15,10 @@ from wows_bot.db.history_codec import decode_history, encode_history
 from wows_bot.db.schema import DatabaseManager
 from wows_bot.services.pr import ExpectedShipValues
 
+# Retain the last fetched stats, while bounding how old a public cache response can be.
+PUBLIC_STATS_MAX_FALLBACK_AGE_SECONDS = 14 * 86400
+
+
 
 class AccountAlreadyBoundError(ValueError):
     """Raised when a WG (realm, account_id) is already bound to a different owner."""
@@ -438,16 +442,10 @@ class Repository:
                    last_battle_time, last_polled_at, baseline_seeded, hidden_profile
             FROM tracked_accounts
             WHERE realm = ?
-              AND account_id IN (
-                SELECT account_id FROM user_bindings WHERE realm = ?
-                UNION
-                SELECT account_id FROM tracked_subscriptions WHERE realm = ? AND enabled = 1
-                UNION
-                SELECT account_id FROM app_follows WHERE realm = ?
-              )
+              AND account_id IN (SELECT account_id FROM active_tracked_accounts WHERE realm = ?)
             ORDER BY account_id ASC
             """,
-            [realm, realm, realm, realm],
+            [realm, realm],
         )
         return [_row_to_tracked(r) for r in rows]
 
@@ -685,7 +683,11 @@ class Repository:
         if previous is None:
             return full, None
         base = previous["ships"]
-        changes = {ship: value for ship, value in ships.items() if ship not in base or value != base[ship]}
+        changes = {
+            ship: value
+            for ship, value in ships.items()
+            if ship not in base or json.dumps(value, sort_keys=True) != json.dumps(base[ship], sort_keys=True)
+        }
         removed = sorted(base.keys() - ships.keys())
         delta = encode_history([changes, removed], compact=True)
         delta_bytes = delta.encode() if isinstance(delta, str) else delta
@@ -1801,9 +1803,10 @@ class Repository:
             FROM ship_snapshots ss
             JOIN tracked_accounts ta
               ON ta.realm = ss.realm AND ta.account_id = ss.account_id
-            WHERE ss.realm = ? AND ss.ship_id = ? AND ta.hidden_profile = 0
+            WHERE ss.realm = ? AND ss.ship_id = ? AND ta.hidden_profile = 0 AND ta.baseline_seeded = 1
+              AND ss.account_id IN (SELECT account_id FROM active_tracked_accounts WHERE realm = ?)
             """,
-            [realm, ship_id],
+            [realm, ship_id, realm],
         )
         entries: list[dict[str, Any]] = []
         for r in rows:
@@ -1840,16 +1843,16 @@ class Repository:
             """
             SELECT account_info_json, ships_stats_json, clan_json, fetched_at
             FROM wg_account_stats_cache
-            WHERE realm = ? AND account_id = ?
+            WHERE realm = ? AND account_id = ? AND fetched_at >= ?
             """,
-            [realm, int(account_id)],
+            [realm, int(account_id), int(time.time()) - PUBLIC_STATS_MAX_FALLBACK_AGE_SECONDS],
         )
         if not rows:
             return None
         r = rows[0]
         try:
             account_info = json.loads(r["account_info_json"])
-            ships_stats = json.loads(r["ships_stats_json"])
+            ships_stats = decode_history(r["ships_stats_json"])
             clan = json.loads(r["clan_json"]) if r["clan_json"] else None
         except (TypeError, ValueError):
             return None
@@ -1892,9 +1895,9 @@ class Repository:
             """
             SELECT clan_json
             FROM wg_account_stats_cache
-            WHERE realm = ? AND account_id = ?
+            WHERE realm = ? AND account_id = ? AND fetched_at >= ?
             """,
-            [realm, int(account_id)],
+            [realm, int(account_id), int(time.time()) - PUBLIC_STATS_MAX_FALLBACK_AGE_SECONDS],
         )
         if not rows:
             return False, None
@@ -1919,7 +1922,7 @@ class Repository:
     ) -> int:
         ts = int(time.time()) if fetched_at is None else int(fetched_at)
         info_json = json.dumps(account_info, separators=(",", ":"))
-        ships_json = json.dumps(ships_stats, separators=(",", ":"))
+        ships_json = encode_history(ships_stats, compact=self.dbm.compact_history)
         clan_json = json.dumps(clan, separators=(",", ":")) if clan is not None else None
         with self.db.transaction() as tx:
             tx.execute(
@@ -1952,7 +1955,7 @@ class Repository:
     ) -> bool:
         """Atomically refresh ships_stats (and optionally clan/last_battle_time) on an existing non-hidden cache entry."""
         ts = int(time.time()) if fetched_at is None else int(fetched_at)
-        ships_json = json.dumps(ships_stats, separators=(",", ":"))
+        ships_json = encode_history(ships_stats, compact=self.dbm.compact_history)
         with self.db.transaction() as tx:
             tracked = tx.query(
                 "SELECT hidden_profile FROM tracked_accounts WHERE realm = ? AND account_id = ?",

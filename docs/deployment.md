@@ -149,9 +149,9 @@ When a newer version upgrades `SCHEMA_VERSION`, `DatabaseManager` automatically 
 
 ### Compact player and match history
 
-History has no age limit. To reduce SQLite growth, deploy the updated image to **every container that shares the database** before setting `COMPACT_HISTORY=true` on those containers. The new code reads both storage formats. Older builds cannot read compact rows, even after the flag is turned off.
+Deploy the updated image to **every container that shares the database**. A worker running an older build can still delete history on its cleanup schedule. After all containers are updated, set `COMPACT_HISTORY=true` to reduce SQLite growth. The new code reads both storage formats. Older builds cannot read compact rows, even after the flag is turned off.
 
-With the flag enabled, new daily player snapshots store compressed checkpoints or changes from an earlier snapshot in the same UTC month. Radar reports and normalized replay results are compressed. Reports for the same verified arena can share identical public replay facts while keeping each owner's report and private fields separate.
+With the flag enabled, new daily player snapshots store compressed checkpoints or changes from an earlier snapshot in the same UTC month. Radar reports, normalized replay results, and the latest public ship stats cache are compressed. Reports for the same verified arena can share identical public replay facts while keeping each owner's report and private fields separate.
 
 To convert existing rows, take a SQLite backup and run the command against the same mounted data volume with the updated image:
 

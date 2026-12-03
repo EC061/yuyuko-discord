@@ -25,6 +25,7 @@ def test_daily_snapshot_changes_keep_exact_history_and_month_checkpoints(tmp_pat
         dbm.compact_history = True
         third = {**first, 5: {"rank_solo": {"battles": 1, "capture_points": 0}}}
         third.pop(9)
+        third[6] = {"pvp": {"battles": 6.0, "damage_dealt": 582}}
         save("2026-01-03", third, 3)
         save("2026-01-03", {}, 4)  # Same-day retries keep the original observation.
         save("2026-01-02", first)  # A late insert cannot change the existing delta's base.
@@ -39,6 +40,7 @@ def test_daily_snapshot_changes_keep_exact_history_and_month_checkpoints(tmp_pat
             "summary": {"last_battle_time": 3},
             "ships": third,
         }
+        assert isinstance(read("2026-01-03")["ships"][6]["pvp"]["battles"], float)
         assert read("2026-01-20")["ships"] == third
         assert read("2026-02-02")["ships"] == third
         assert dbm.db.query(

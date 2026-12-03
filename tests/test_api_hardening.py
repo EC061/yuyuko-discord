@@ -306,6 +306,56 @@ def test_tracked_accounts_keep_inactive_players_out_of_polling(tmp_path: Path) -
         dbm.close()
 
 
+@pytest.mark.parametrize("tracking", ["binding", "follow", "subscription"])
+def test_returning_player_reseeds_without_losing_history(tmp_path: Path, tracking: str) -> None:
+    dbm = DatabaseManager(tmp_path / "returning.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    owner = accounts.create_email_account(
+        email="tracker@example.com", password_hash="dummy", display_name="Tracker", is_approved=True,
+    )
+    old_ships = {101: {"pvp": {"battles": 200}}}
+
+    def change_tracking(enabled: bool) -> None:
+        if tracking == "subscription":
+            repo.set_subscription(
+                realm="na", account_id=1001, nickname="Captain",
+                guild_id="guild", channel_id="channel", user_id="tracker", enabled=enabled,
+            )
+        elif tracking == "follow":
+            if enabled:
+                accounts.add_follow(owner.id, "na", 1001, "Captain")
+            else:
+                accounts.remove_follow(owner.id, "na", 1001)
+        elif enabled:
+            repo.bind_account(discord_user_id="tracker", realm="na", account_id=1001, nickname="Captain")
+        else:
+            with dbm.db.transaction() as tx:
+                tx.execute("DELETE FROM user_bindings WHERE discord_user_id = 'tracker'")
+
+    try:
+        change_tracking(True)
+        repo.save_ship_snapshots("na", 1001, old_ships, last_battle_time=1000, daily_snapshot_date="2026-01-01")
+        assert repo.get_tracked_account("na", 1001).baseline_seeded
+        assert repo.get_local_ship_leaderboard("na", 101)[0]["battles"] == 200
+
+        # Duplicate activation while another reference is still active doesn't reset the baseline.
+        change_tracking(True)
+        assert repo.get_tracked_account("na", 1001).baseline_seeded
+        change_tracking(False)
+        assert repo.get_local_ship_leaderboard("na", 101) == []
+        assert repo.list_tracked_accounts("na") == []
+        assert repo.get_tracked_account("na", 1001).last_battle_time == 1000
+
+        change_tracking(True)
+        assert not repo.get_tracked_account("na", 1001).baseline_seeded
+        assert repo.get_local_ship_leaderboard("na", 101) == []
+        assert repo.get_ship_snapshots("na", 1001) == old_ships
+        assert repo.get_daily_snapshot_on_or_before("na", 1001, "2026-01-01")["ships"] == old_ships
+    finally:
+        dbm.close()
+
+
 # ---------------------------------------------------------------------------
 # 4. Discord bot DM, default guild, and banned user filters
 # ---------------------------------------------------------------------------

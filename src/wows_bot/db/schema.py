@@ -702,7 +702,58 @@ MIGRATION_V10_SQL: tuple[str, ...] = (
     """,
 )
 
+# Each trigger runs before the first active tracking reference is added, including OAuth binds.
+_RESET_INACTIVE_POLL_BASELINE_SQL = """
+    UPDATE tracked_accounts SET baseline_seeded = 0
+    WHERE realm = NEW.realm AND account_id = NEW.account_id AND baseline_seeded = 1
+      AND NOT EXISTS (
+          SELECT 1 FROM active_tracked_accounts WHERE realm = NEW.realm AND account_id = NEW.account_id
+      );
+"""
+
 MIGRATION_V11_SQL = (
+    "CREATE INDEX idx_user_bindings_realm_account ON user_bindings(realm, account_id)",
+    "CREATE INDEX idx_app_follows_realm_account ON app_follows(realm, account_id)",
+    """
+    CREATE VIEW active_tracked_accounts AS
+    SELECT realm, account_id FROM user_bindings
+    UNION ALL
+    SELECT realm, account_id FROM tracked_subscriptions WHERE enabled = 1
+    UNION ALL
+    SELECT realm, account_id FROM app_follows
+    """,
+    f"""
+    CREATE TRIGGER trg_user_bindings_resume_poll BEFORE INSERT ON user_bindings
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    f"""
+    CREATE TRIGGER trg_app_follows_resume_poll BEFORE INSERT ON app_follows
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    f"""
+    CREATE TRIGGER trg_tracked_subscriptions_begin_poll BEFORE INSERT ON tracked_subscriptions
+    WHEN NEW.enabled = 1
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    f"""
+    CREATE TRIGGER trg_tracked_subscriptions_resume_poll BEFORE UPDATE OF enabled ON tracked_subscriptions
+    WHEN NEW.enabled = 1 AND OLD.enabled = 0
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    "CREATE INDEX idx_live_matches_realm_started ON live_matches(realm, started_at DESC)",
+    """
+    CREATE INDEX idx_radar_player_match_scores_baseline_period
+    ON radar_player_match_scores(model_version, mode, played_at)
+    WHERE signal_tier = 'replay_verified' AND is_afk = 0 AND short_game = 0 AND actual_raw_xp > 0
+    """,
     "ALTER TABLE daily_snapshots ADD COLUMN base_snapshot_date TEXT",
     "CREATE TABLE radar_shared_players (key TEXT PRIMARY KEY, players_blob BLOB NOT NULL)",
     "ALTER TABLE live_matches ADD COLUMN shared_players_key TEXT REFERENCES radar_shared_players(key)",
