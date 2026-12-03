@@ -339,7 +339,7 @@ export const App: React.FC = () => {
           ? `正在从服务器获取对局数据 (${arena.map_display_name || arena.map_name}, ${arena.vehicles.length}人)...`
           : `Fetching match stats from server (${arena.map_display_name || arena.map_name}, ${arena.vehicles.length} players)...`
       );
-      const res = await apiRequest<{ match: LiveMatch }>("POST", "/api/v1/radar/ingest", {
+      const ingestPayload = {
         realm,
         map_name: arena.map_name,
         map_display_name: arena.map_display_name,
@@ -350,7 +350,19 @@ export const App: React.FC = () => {
         lang,
         force_refresh: forceRefresh,
         skip_postgame: skipPostgame,
-      });
+      };
+      let res = await apiRequest<{ match: LiveMatch }>("POST", "/api/v1/radar/ingest", ingestPayload);
+      const firstDetail = String((res.body as any)?.detail || "");
+      const isTransientIngestError =
+        !res.ok &&
+        !forceRefresh &&
+        (res.status >= 500 ||
+          res.status === 0 ||
+          (res.status === 429 && firstDetail === "radar_ingest_already_in_progress"));
+      if (isTransientIngestError) {
+        await new Promise((r) => window.setTimeout(r, 1500));
+        res = await apiRequest<{ match: LiveMatch }>("POST", "/api/v1/radar/ingest", ingestPayload);
+      }
       setRadarBusy(false);
       if (res.ok && res.body?.match) {
         ingested = res.body.match;

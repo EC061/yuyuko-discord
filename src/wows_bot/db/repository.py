@@ -1178,6 +1178,15 @@ class Repository:
         )
         return [(str(r["guild_id"]), str(r["channel_id"])) for r in rows]
 
+    def disable_subscriptions_for_channel(self, channel_id: str) -> int:
+        """Disable all tracked_subscriptions targeting a permanently deleted Discord channel."""
+        with self.db.transaction() as tx:
+            tx.execute(
+                "UPDATE tracked_subscriptions SET enabled = 0 WHERE channel_id = ? AND enabled = 1",
+                [str(channel_id)],
+            )
+            return int(tx.query("SELECT changes() AS c")[0]["c"])
+
     def claim_delivery_slot(
         self, match_group_id: int, channel_id: str, *, lease_seconds: int = 180
     ) -> bool:
