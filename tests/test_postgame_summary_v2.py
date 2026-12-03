@@ -532,6 +532,39 @@ async def test_llm_disabled_returns_unavailable_and_only_fallback_on_failure(tmp
         assert res_fail["summary"] is not None
         assert "sniper_bb" not in res_fail["summary"]["summary"]
         assert "狙击战列舰" in res_fail["summary"]["summary"]
+
+        # 4. Two more failures trip the circuit breaker (3 total); a 4th battle whose request
+        # never ran must return `unavailable` (summary=None) and NOT persist `failed_cooldown`.
+        call_count = 0
+
+        def _fail_503(_req: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            return httpx.Response(503)
+
+        with respx.mock:
+            respx.post("https://llm.test/v1/chat/completions").mock(side_effect=_fail_503)
+            for idx in (2, 3):
+                r_err = await enabled_svc.generate_and_cache(
+                    accounts_repo=accounts, battle_key=f"battle_{idx}", subject_account_db_id=1001,
+                    fact_sheet=fact_sheet, profile=profile, input_revision=rev,
+                )
+                assert r_err["status"] == "failed_cooldown"
+            assert call_count == 2  # +1 earlier = 3 consecutive failures -> circuit open
+            assert enabled_svc.is_circuit_open()
+
+            r_fourth = await enabled_svc.generate_and_cache(
+                accounts_repo=accounts, battle_key="battle_4", subject_account_db_id=1001,
+                fact_sheet=fact_sheet, profile=profile, input_revision=rev,
+            )
+        assert call_count == 2
+        assert r_fourth["status"] == "unavailable"
+        assert r_fourth["summary"] is None
+        assert accounts.get_ai_summary(
+            deployment_scope="prod", battle_key="battle_4", subject_account_db_id=1001,
+            lang="zh", input_revision=rev, model_id="qwen3.8-flash-next",
+            prompt_version=PROMPT_VERSION, schema_version=FACT_SHEET_SCHEMA_VERSION,
+        ) is None
         await enabled_svc.aclose()
     finally:
         dbm.close()

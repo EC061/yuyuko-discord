@@ -1592,6 +1592,16 @@ def test_remained_hp_buffed_overkill_and_strict_bounds() -> None:
     assert p_max["remained_hp"] == MAX_PLAYER_HEALTH
     assert p_max["healed_hp_min"] is None
 
+    # Fractional HP slightly above max_health (rounds down to max_health) still suppresses healed_hp_min
+    raw_frac = _raw()
+    row_frac = raw_frac["playersPublicInfo"][_row_key(raw_frac, 1008)]
+    max_hp_val = int(row_frac[idx["max_health"]])
+    row_frac[idx["remained_hp"]] = max_hp_val + 0.25
+    out_frac = normalize_results(raw_frac, _constants())
+    p_frac = next(p for p in out_frac["players"] if p["account_db_id"] == 1008)
+    assert p_frac["remained_hp"] == max_hp_val
+    assert p_frac["healed_hp_min"] is None
+
     # 2. Negative overkill remained_hp is clamped to 0 and suppresses healed_hp_min
     for neg_val in (-1, -1500, -0.4, -MAX_PLAYER_HEALTH):
         raw_neg = _raw()
@@ -1626,17 +1636,24 @@ def test_remained_hp_buffed_overkill_and_strict_bounds() -> None:
         with pytest.raises(ReplayResultsError, match=err):
             normalize_results(raw_bad, _constants())
 
-    # 5. Fingerprint semantics: clamped negative matches genuine 0, differing positive HP conflicts
+    # 5. Fingerprint & merge semantics: clamped negative matches genuine 0, preserves healed_hp_min=None in both orders
     raw_zero = _raw()
     raw_zero["playersPublicInfo"][_row_key(raw_zero, 1008)][idx["remained_hp"]] = 0
     raw_neg_match = _raw()
     raw_neg_match["accountDBID"] = 1021
     raw_neg_match["playersPublicInfo"][_row_key(raw_neg_match, 1008)][idx["remained_hp"]] = -250
-    merged_ok = merge_results(
-        normalize_results(raw_zero, _constants()),
-        normalize_results(raw_neg_match, _constants()),
-    )
+    norm_zero = normalize_results(raw_zero, _constants())
+    norm_neg = normalize_results(raw_neg_match, _constants())
+    assert next(p for p in norm_zero["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is not None
+    assert next(p for p in norm_neg["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    merged_ok = merge_results(norm_zero, norm_neg)
     assert merged_ok["uploader_account_db_ids"] == [1015, 1021]
+    assert next(p for p in merged_ok["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    merged_rev = merge_results(norm_neg, norm_zero)
+    assert merged_rev["uploader_account_db_ids"] == [1015, 1021]
+    assert next(p for p in merged_rev["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
 
     raw_diff_hp = _raw()
     raw_diff_hp["accountDBID"] = 1021

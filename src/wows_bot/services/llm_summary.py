@@ -298,10 +298,10 @@ class LLMSummaryService:
         self,
         fact_sheet: dict[str, Any],
         profile: ResolvedShipProfile,
-    ) -> tuple[dict[str, Any], str]:
-        """Return `(summary_dict, generator_kind)` where generator_kind is `'llm'` or `'deterministic_v2'`."""
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Return `(summary_dict, generator_kind)` where kind is `'llm'`, `'deterministic_v2'` (actual failure), or `'unavailable'` (skipped)."""
         if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted" or self.is_circuit_open():
-            return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+            return None, "unavailable"
 
         lang = str(fact_sheet.get("lang") or "zh")
         payload: dict[str, Any] = {
@@ -323,7 +323,7 @@ class LLMSummaryService:
 
         async with self._sem:
             if self.is_circuit_open():
-                return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+                return None, "unavailable"
             try:
                 client = self._get_client()
 
@@ -393,11 +393,11 @@ class LLMSummaryService:
     ) -> dict[str, Any]:
         """Battle-scoped deduplicated generation: 1 LLM call per (battle_key, subject, lang, input_revision)."""
         lang = str(fact_sheet.get("lang") or "zh")
-        if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted":
+        if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted" or self.is_circuit_open():
             return {
                 "status": "unavailable",
                 "generator_kind": "none",
-                "model_id": "",
+                "model_id": self.model if self.enabled else "",
                 "input_revision": input_revision,
                 "summary": None,
             }
@@ -450,6 +450,26 @@ class LLMSummaryService:
             }
 
         summary, kind = await self.synthesize(fact_sheet, profile)
+        if kind == "unavailable" or summary is None:
+            await asyncio.to_thread(
+                accounts_repo.release_ai_summary_lease,
+                deployment_scope=self.deployment_scope,
+                battle_key=battle_key,
+                subject_account_db_id=subject_account_db_id,
+                lang=lang,
+                input_revision=input_revision,
+                model_id=model_id,
+                prompt_version=PROMPT_VERSION,
+                schema_version=FACT_SHEET_SCHEMA_VERSION,
+                lease_token=lease_token,
+            )
+            return {
+                "status": "unavailable",
+                "generator_kind": "none",
+                "model_id": model_id,
+                "input_revision": input_revision,
+                "summary": None,
+            }
         if kind == "llm":
             published = await asyncio.to_thread(
                 accounts_repo.publish_ai_summary,

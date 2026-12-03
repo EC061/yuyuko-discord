@@ -445,25 +445,25 @@ def _bounded_int(
     return val
 
 
-def _parse_remained_hp(v: Any) -> tuple[int, bool]:
-    """Validate and normalize `remained_hp`, returning `(clamped_hp, was_negative)`.
+def _parse_remained_hp(v: Any) -> tuple[int, float]:
+    """Validate and normalize `remained_hp`, returning `(clamped_hp, raw_numeric)`.
 
     WoWS replays can report `remained_hp > max_health` (Arms Race / HP buff modifiers / rounding)
     or negative overkill values when sunk. We validate strict finite bounds BEFORE rounding
     (`-MAX_PLAYER_HEALTH <= raw <= MAX_PLAYER_HEALTH`), preserve above-max values, and clamp
-    validated negative overkill values to `0`.
+    validated negative overkill values to `0`. Returning the raw numeric value lets callers
+    check HP accounting eligibility (`0 <= raw <= max_health`) before rounding.
     """
     if v is None:
-        return 0, False
+        return 0, 0.0
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ReplayResultsError("invalid_number:remained_hp")
     if isinstance(v, float) and not math.isfinite(v):
         raise ReplayResultsError("non_finite_number:remained_hp")
     if v < -MAX_PLAYER_HEALTH or v > MAX_PLAYER_HEALTH:
         raise ReplayResultsError("value_out_of_bounds:remained_hp")
-    was_negative = v < 0
     rounded = v if isinstance(v, int) else int(round(v))
-    return (0 if rounded < 0 else rounded), was_negative
+    return (0 if rounded < 0 else rounded), float(v)
 
 
 def _bounded_sum(
@@ -822,9 +822,9 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
             raise ReplayResultsError("value_out_of_bounds:raw_exp")
         max_health = opt_int("max_health", MAX_PLAYER_HEALTH)
         remained_hp: int | None = None
-        remained_hp_was_negative = False
+        remained_hp_raw: float | None = None
         if "remained_hp" in indices:
-            remained_hp, remained_hp_was_negative = _parse_remained_hp(row[indices["remained_hp"]])
+            remained_hp, remained_hp_raw = _parse_remained_hp(row[indices["remained_hp"]])
         team_id = _bounded_int(g("team_id"), field="team_id", max_val=MAX_TEAM_ID)
         for field, bucket in (("team_captured_points", "captured"), ("team_dropped_points", "dropped")):
             team_val = opt_float(field, float(MAX_CAPTURE_POINTS))
@@ -856,16 +856,16 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         damage_received_total = _bounded_sum(
             [g(k) for k in recv_keys], field="damage_received", max_val=MAX_PLAYER_DAMAGE
         )
-        # Only derive a lower bound on repaired HP for ordinary rows (`0 <= remained_hp <= max_health`
-        # without negative overkill clamping). When HP exceeded recorded `max_health` (e.g., Arms Race /
-        # HP buffs) or went negative (overkill), HP accounting cannot guarantee a true repair lower bound.
+        # Only derive a lower bound on repaired HP for ordinary rows (`0 <= raw_remained_hp <= max_health`,
+        # checked before rounding). When raw HP exceeded recorded `max_health` (e.g., Arms Race / HP buffs
+        # or fractional overflow) or went negative (overkill), HP accounting cannot guarantee a lower bound.
         healed_hp_min: int | None = None
         if (
             max_health is not None
             and max_health > 0
             and remained_hp is not None
-            and not remained_hp_was_negative
-            and remained_hp <= max_health
+            and remained_hp_raw is not None
+            and 0.0 <= remained_hp_raw <= float(max_health)
         ):
             healed_hp_min = max(0, damage_received_total - (max_health - remained_hp))
         received_threat_subtypes = _extract_received_threat_subtypes(row, indices)
@@ -1262,12 +1262,17 @@ def _backfill_newer_normalization(
             for field in V3_PLAYER_RECOMPUTED_FIELDS:
                 if field in src:
                     out[field] = copy.deepcopy(src[field]) if isinstance(src[field], dict) else src[field]
-        if new_ver >= 5:
+        if old_ver < 5 <= new_ver:
             for field in V5_PLAYER_BACKFILL_FIELDS:
                 cur_val = out.get(field)
                 inc_val = src.get(field)
                 if inc_val is not None and (cur_val is None or (isinstance(cur_val, dict) and not cur_val and inc_val)):
                     out[field] = copy.deepcopy(inc_val) if isinstance(inc_val, (dict, list)) else inc_val
+        elif old_ver >= 5 and new_ver >= 5:
+            # Preserve suppressed `healed_hp_min = None` across same-version merges in either upload order
+            # (e.g. a clamped negative-overkill upload merging with a genuine-zero upload).
+            if "healed_hp_min" in src and (out.get("healed_hp_min") is None or src.get("healed_hp_min") is None):
+                out["healed_hp_min"] = None
         players.append(out)
     merged["players"] = players
     if old_ver < 3 <= new_ver and "damage_mismatches" in incoming:

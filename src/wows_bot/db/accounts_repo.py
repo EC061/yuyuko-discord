@@ -2478,6 +2478,42 @@ class AccountsRepository:
                 ],
             )
 
+    def release_ai_summary_lease(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+    ) -> None:
+        """Delete a pending job row if this worker still holds its lease (e.g. skipped due to open circuit)."""
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                DELETE FROM match_ai_summaries
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                  AND status = 'pending' AND lease_token = ?
+                """,
+                [
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                ],
+            )
+
     def list_owner_matches_by_correlation(self, realm: str, correlation_key: str) -> list[dict[str, str]]:
         rows = self.db.query(
             """

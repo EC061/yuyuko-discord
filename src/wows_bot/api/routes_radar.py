@@ -709,6 +709,24 @@ async def trigger_player_postgame_summary(
             "evidence": fact_sheet["evidence"],
         }
 
+    if llm_svc.is_circuit_open():
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "unavailable",
+            "generator_kind": "none",
+            "model_id": model_id,
+            "llm_enabled": True,
+            "summary": None,
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
+
     _track_bg_task(
         llm_svc.generate_and_cache(
             accounts_repo=container.accounts,
