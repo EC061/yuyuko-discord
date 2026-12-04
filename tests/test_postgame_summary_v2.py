@@ -445,6 +445,26 @@ def test_role_labels_cover_all_overrides_and_localize_deterministic_summary() ->
     assert custom_prof.role_label("zh") == "战列舰"
     assert custom_prof.role_label("en") == "Battleship"
 
+    # Killer weapon internal enum (ATBA) is localized before reaching the LLM fact sheet
+    raw_atba = _make_raw_battle()
+    const = _bundled_constants()
+    idx = const["CLIENT_PUBLIC_RESULTS_INDICES"]
+    raw_atba["playersPublicInfo"]["101"][idx["is_alive"]] = False
+    raw_atba["playersPublicInfo"]["101"][idx["killer_veh_id"]] = 201
+    raw_atba["playersPublicInfo"]["101"][idx["killer_weapon"]] = 2  # ATBA
+    norm_atba = normalize_results(raw_atba, const)
+    fs_death_zh, _, _, _ = build_match_fact_sheet(
+        match_doc=match_doc, player_view=player_view, replay_results=norm_atba, timeline_row=None, ships_meta={99: hannover}, lang="zh"
+    )
+    death_ev_zh = next(e for e in fs_death_zh["evidence"] if e["kind"] == "death")
+    assert death_ev_zh["killer_weapon"] == "副炮"
+
+    fs_death_en, _, _, _ = build_match_fact_sheet(
+        match_doc=match_doc, player_view=player_view, replay_results=norm_atba, timeline_row=None, ships_meta={99: hannover}, lang="en"
+    )
+    death_ev_en = next(e for e in fs_death_en["evidence"] if e["kind"] == "death")
+    assert death_ev_en["killer_weapon"] == "secondaries"
+
 
 def test_tier_b_rejects_above_cap_hp_curve_while_tier_a_buffed_hp_attaches() -> None:
     const = _bundled_constants()

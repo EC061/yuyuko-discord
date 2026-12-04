@@ -11,6 +11,58 @@ from wows_bot.db.repository import ShipMeta
 from wows_bot.services.ship_profiles import ResolvedShipProfile, resolve_ship_profile
 
 FACT_SHEET_SCHEMA_VERSION = 2
+
+DEATH_WEAPON_LABELS: dict[str, tuple[str, str]] = {
+    "ARTILLERY": ("火炮", "artillery"),
+    "ATBA": ("副炮", "secondaries"),
+    "TORPEDO": ("鱼雷", "torpedoes"),
+    "BOMB": ("航空炸弹", "aircraft bombs"),
+    "TBOMB": ("空投鱼雷", "aerial torpedoes"),
+    "BURNING": ("起火", "fire"),
+    "RAM": ("撞击", "ramming"),
+    "TERRAIN": ("地形", "terrain"),
+    "FLOOD": ("进水", "flooding"),
+    "SEA_MINE": ("水雷", "sea mine"),
+    "DBOMB": ("深水炸弹/反潜空袭", "depth charges"),
+    "ROCKET": ("航空火箭弹", "aircraft rockets"),
+    "DETONATE": ("殉爆", "detonation"),
+    "AP_SHELL": ("主炮AP", "AP shells"),
+    "HE_SHELL": ("主炮HE", "HE shells"),
+    "CS_SHELL": ("主炮SAP", "SAP shells"),
+    "SKIP_BOMB": ("跳弹轰炸", "skip bombs"),
+}
+
+FINISH_REASON_LABELS: dict[str, tuple[str, str]] = {
+    "EXTERMINATION": ("全歼敌方", "extermination"),
+    "SCORE": ("点数达标", "points"),
+    "SCORE_EXCESS": ("点数达标", "points"),
+    "SCORE_ZERO": ("点数归零", "zero points"),
+    "BASE": ("占领基地", "base capture"),
+    "TIMEOUT": ("时间到结算", "time limit"),
+    "SCORE_ON_TIMEOUT": ("时间到点数结算", "points on timeout"),
+    "MAIN_TASK_COMPLETE": ("主目标完成", "main objective complete"),
+    "MAIN_TASK_FAILED": ("主目标失败", "main objective failed"),
+}
+
+
+def _weapon_label(raw: Any, lang: str) -> str | None:
+    if not raw:
+        return None
+    key = str(raw).upper()
+    pair = DEATH_WEAPON_LABELS.get(key)
+    if pair is not None:
+        return pair[0] if lang == "zh" else pair[1]
+    return key.lower().replace("_", " ")
+
+
+def _finish_reason_label(raw: Any, lang: str) -> str | None:
+    if not raw:
+        return None
+    key = str(raw).upper()
+    pair = FINISH_REASON_LABELS.get(key)
+    if pair is not None:
+        return pair[0] if lang == "zh" else pair[1]
+    return key.lower().replace("_", " ")
 MAX_HP_POINTS = 256
 MAX_DECODE_INTERVALS = 64
 MAX_THREAT_EVENTS = 64
@@ -640,7 +692,7 @@ def build_match_fact_sheet(
         if timeline_data.get("fatal_burst"):
             fb = dict(timeline_data["fatal_burst"])
             if replay_player and replay_player.get("killer_weapon"):
-                fb["killer_weapon"] = replay_player["killer_weapon"]
+                fb["killer_weapon"] = _weapon_label(replay_player["killer_weapon"], lang)
             add_ev("death_burst", **fb)
 
     for dot in (timeline_data.get("dot_pressure") or [])[:3]:
@@ -680,7 +732,7 @@ def build_match_fact_sheet(
             "death",
             at_sec=_safe_int(replay_player.get("life_time_sec"), 0),
             killer_ship=killer_ship,
-            killer_weapon=replay_player.get("killer_weapon"),
+            killer_weapon=_weapon_label(replay_player.get("killer_weapon"), lang),
         )
 
     # Utility evidence
@@ -724,7 +776,7 @@ def build_match_fact_sheet(
             "mode": str(match_doc.get("match_group") or "pvp"),
             "map_label": str(match_doc.get("map_display_name") or match_doc.get("map_name") or "")[:48],
             "outcome": str(match_doc.get("outcome") or "unknown"),
-            "finish_reason": battle_ctx.get("finish_reason"),
+            "finish_reason": _finish_reason_label(battle_ctx.get("finish_reason"), lang),
             "duration_sec": duration_sec or None,
             "team_collapse_before_death": team_collapse_before_death if is_standard_pvp else None,
         },
