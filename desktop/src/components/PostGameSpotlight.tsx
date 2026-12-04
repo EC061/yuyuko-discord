@@ -796,25 +796,13 @@ function SpotlightCard({
                   </button>
                 </div>
               </div>
-              <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
+              <p className="text-[12.5px] leading-relaxed text-[var(--text-primary)] break-words">
                 {aiResp.summary.summary}
               </p>
-              {aiResp.summary.claims && aiResp.summary.claims.length > 0 && (
-                <ul className="space-y-0.5 text-[11px] text-[var(--text-secondary)] list-disc pl-4">
-                  {aiResp.summary.claims.slice(0, 2).map((c, idx) => (
-                    <li key={idx} className="break-words">
-                      {c.text}
-                    </li>
-                  ))}
-                </ul>
-              )}
               {aiResp.summary.role_fit?.note &&
                 (aiResp.summary.role_fit.verdict === "off_role" ||
                   aiResp.summary.role_fit.verdict === "exemplary") && (
                   <p className="text-[11px] text-[var(--text-muted)] break-words">
-                    <span className="font-medium text-[var(--text-secondary)]">
-                      {zh ? "定位契合：" : "Role fit: "}
-                    </span>
                     {aiResp.summary.role_fit.note}
                   </p>
                 )}

@@ -1686,6 +1686,69 @@ def test_remained_hp_buffed_overkill_and_strict_bounds() -> None:
     normalize_results(ok, _constants())
 
 
+def test_private_earnings_computes_net_credits_and_total_ship_xp() -> None:
+    const = _constants()
+    pidx = const["PLAYER_PRIVATE_RESULTS_INDICES"]
+    iidx = const["INIT_ECONOMICS_INDICES"]
+    cidx = const["COMMON_ECONOMICS_INDICES"]
+    sidx = const["SUBTOTAL_ECONOMICS_INDICES"]
+
+    def _build_raw(premium_type: int, base_credits: int = 308_582, repair: int = 54_000, ammo: int = 50_955) -> dict[str, Any]:
+        raw = _raw()
+        pdl: list[Any] = [None] * (max(pidx.values()) + 1)
+        pdl[pidx["premium_type"]] = premium_type
+
+        init = [0] * (max(iidx.values()) + 1)
+        init[iidx["credits"]] = base_credits
+        init[iidx["exp"]] = 1_876
+        pdl[pidx["init_economics"]] = init
+
+        com: list[Any] = [0] * (max(cidx.values()) + 1)
+        com[cidx["credits_enabled"]] = True
+        com[cidx["exp_enabled"]] = True
+        com[cidx["ship_service_enabled"]] = True
+        com[cidx["wows_premium_credits_factor"]] = 1.5
+        com[cidx["premium_credits_factor"]] = 1.5
+        com[cidx["wows_premium_exp_factor"]] = 1.65
+        com[cidx["premium_exp_factor"]] = 1.5
+        com[cidx["auto_repair_credits"]] = repair
+        com[cidx["auto_repair_factor"]] = 0.9
+        com[cidx["auto_load_credits"]] = ammo
+        pdl[pidx["common_economics"]] = com
+
+        sub: list[Any] = [{"base": [], "mod": [], "sse": []} for _ in range(max(sidx.values()) + 1)]
+        sub[sidx["credits"]] = {
+            "base": [["ECON_PACK", 0.1, True, 0]],
+            "mod": [["BOOSTER_320", 3.2, True, 0], ["UNAPPLIED", 1.0, False, 0]],
+            "sse": [],
+        }
+        sub[sidx["ship_exp"]] = {
+            "base": [["FIRST_WIN", 0.5, True, 0], ["CLAN_SUPPLY_BONUS", 0.03, True, 0]],
+            "mod": [["XP_BOOST", 2.0, True, 0]],
+            "sse": [],
+        }
+        pdl[pidx["subtotal_economics"]] = sub
+        raw["privateDataList"] = pdl
+        return raw
+
+    # WoWS Premium (type 2): 308,582 * 1.5 = 462,873; +320% (1,481,194) +10% (46,288) - 104,955 = 1,885,400
+    out_prem = normalize_results(_build_raw(premium_type=2), const)
+    priv_prem = out_prem["private"][str(out_prem["uploader_account_db_id"])]
+    assert priv_prem["credits"] == 1_885_400
+    # Ship XP: round(1876 * 1.65) = 3095; +50% (1548) +3% (93) +200% (6190) = 10,926
+    assert priv_prem["xp"] == 10_926
+
+    # Standard account (type 0): 308,582 + 987,463 + 30,859 - 104,955 = 1,221,949
+    out_std = normalize_results(_build_raw(premium_type=0), const)
+    priv_std = out_std["private"][str(out_std["uploader_account_db_id"])]
+    assert priv_std["credits"] == 1_221_949
+
+    # Net negative credits (high service costs with low earnings) are preserved without error
+    out_neg = normalize_results(_build_raw(premium_type=0, base_credits=10_000, repair=135_000, ammo=25_000), const)
+    priv_neg = out_neg["private"][str(out_neg["uploader_account_db_id"])]
+    assert priv_neg["credits"] < 0
+
+
 def _as_v1(results: dict[str, Any]) -> dict[str, Any]:
     """What the v1 normalizer stored for the same battle."""
     v1 = copy.deepcopy(results)

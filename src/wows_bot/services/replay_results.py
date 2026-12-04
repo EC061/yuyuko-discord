@@ -1119,8 +1119,52 @@ def canonical_public_fingerprint(normalized: dict[str, Any]) -> str:
     return hashlib.sha256(blob).hexdigest()[:32]
 
 
+def _safe_econ_factor(v: Any, default: float = 1.0, *, lo: float = 0.0, hi: float = 10.0) -> float:
+    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+        return default
+    f = float(v)
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, f))
+
+
+def _sum_subtotal_bonuses(entry: Any, base_val: int) -> int:
+    """Sum applied WoWS subtotal_economics modifiers (`base`, `mod`, `sse`) matching client ceil rounding."""
+    if not isinstance(entry, dict) or base_val <= 0:
+        return 0
+    total_bonus = 0
+    for bucket_name in ("base", "mod", "sse"):
+        items = entry.get(bucket_name)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            applied = item[2]
+            if not applied:
+                continue
+            factor = _safe_econ_factor(item[1], default=0.0, lo=-1.0, hi=100.0)
+            flat_raw = item[3] if len(item) >= 4 else 0
+            flat = (
+                int(round(float(flat_raw)))
+                if isinstance(flat_raw, (int, float))
+                and not isinstance(flat_raw, bool)
+                and math.isfinite(float(flat_raw))
+                else 0
+            )
+            if factor > 0:
+                total_bonus += math.ceil(base_val * factor)
+            elif factor < 0:
+                total_bonus += int(round(base_val * factor))
+            total_bonus += flat
+    return total_bonus
+
+
 def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[str, Any]:
-    """Uploader-only earnings (base credits / XP before service costs & boosters)."""
+    """Uploader-only net credits & total ship XP (including premium, boosters & service costs).
+
+    Falls back to `init_economics` base values when `common_economics` is absent (e.g. stripped fixtures).
+    """
     out: dict[str, Any] = {"credits": None, "xp": None}
     pdl = raw.get("privateDataList")
     pidx = constants.get("PLAYER_PRIVATE_RESULTS_INDICES") or {}
@@ -1135,12 +1179,96 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         return out
     if not isinstance(init, list):
         raise ReplayResultsError("invalid_private_economics")
-    if "credits" in iidx and iidx["credits"] < len(init) and init[iidx["credits"]] is not None:
-        out["credits"] = _bounded_int(
-            init[iidx["credits"]], field="private_credits", max_val=MAX_PRIVATE_CREDITS
+
+    def _init_int(key: str, max_val: int) -> int | None:
+        pos = iidx.get(key)
+        if pos is None or pos >= len(init) or init[pos] is None:
+            return None
+        return _bounded_int(init[pos], field=f"private_{key}", max_val=max_val)
+
+    init_credits = _init_int("credits", MAX_PRIVATE_CREDITS)
+    init_exp = _init_int("exp", MAX_PRIVATE_XP)
+
+    cidx = constants.get("COMMON_ECONOMICS_INDICES") or {}
+    sidx = constants.get("SUBTOTAL_ECONOMICS_INDICES") or {}
+    com_pos = pidx.get("common_economics")
+    com = pdl[com_pos] if com_pos is not None and com_pos < len(pdl) else None
+    sub_pos = pidx.get("subtotal_economics")
+    sub = pdl[sub_pos] if sub_pos is not None and sub_pos < len(pdl) else None
+
+    if not isinstance(com, list) or not cidx:
+        out["credits"] = init_credits
+        out["xp"] = init_exp
+        return out
+
+    def _com_val(key: str) -> Any:
+        pos = cidx.get(key)
+        return com[pos] if pos is not None and pos < len(com) else None
+
+    def _com_int(key: str, max_val: int) -> int:
+        v = _com_val(key)
+        if v is None:
+            return 0
+        return _bounded_int(v, field=f"private_{key}", max_val=max_val)
+
+    prem_pos = pidx.get("premium_type")
+    prem_raw = pdl[prem_pos] if prem_pos is not None and prem_pos < len(pdl) else 0
+    prem_type = prem_raw if isinstance(prem_raw, int) and not isinstance(prem_raw, bool) else 0
+
+    if init_credits is not None:
+        credits_pen = _init_int("credits_penalty", MAX_PRIVATE_CREDITS) or 0
+        credits_comp = _init_int("credits_compensation", MAX_PRIVATE_CREDITS) or 0
+        credits_base = max(0, init_credits - credits_pen) + credits_comp
+        credits_enabled = _com_val("credits_enabled")
+        if credits_enabled is False:
+            after_prem_credits = 0
+        else:
+            if prem_type == 2:
+                cf = _safe_econ_factor(_com_val("wows_premium_credits_factor"), default=1.5)
+            elif prem_type == 1:
+                cf = _safe_econ_factor(_com_val("premium_credits_factor"), default=1.5)
+            else:
+                cf = 1.0
+            after_prem_credits = int(round(credits_base * cf))
+
+        credit_bonuses = 0
+        if isinstance(sub, list) and "credits" in sidx and sidx["credits"] < len(sub):
+            credit_bonuses = _sum_subtotal_bonuses(sub[sidx["credits"]], after_prem_credits)
+
+        service_enabled = _com_val("ship_service_enabled")
+        repair_cost = 0 if service_enabled is False else _com_int("auto_repair_credits", MAX_PRIVATE_CREDITS)
+        total_costs = (
+            repair_cost
+            + _com_int("auto_load_credits", MAX_PRIVATE_CREDITS)
+            + _com_int("auto_camo_credits", MAX_PRIVATE_CREDITS)
+            + _com_int("auto_signals_credits", MAX_PRIVATE_CREDITS)
+            + _com_int("auto_boost_credits", MAX_PRIVATE_CREDITS)
         )
-    if "exp" in iidx and iidx["exp"] < len(init) and init[iidx["exp"]] is not None:
-        out["xp"] = _bounded_int(init[iidx["exp"]], field="private_xp", max_val=MAX_PRIVATE_XP)
+        net_credits = after_prem_credits + credit_bonuses - total_costs
+        out["credits"] = max(-MAX_PRIVATE_CREDITS, min(MAX_PRIVATE_CREDITS, net_credits))
+
+    if init_exp is not None:
+        exp_pen = _init_int("exp_penalty", MAX_PRIVATE_XP) or 0
+        exp_base = max(0, init_exp - exp_pen)
+        exp_enabled = _com_val("exp_enabled")
+        if exp_enabled is False:
+            after_prem_xp = 0
+        else:
+            if prem_type == 2:
+                xf = _safe_econ_factor(_com_val("wows_premium_exp_factor"), default=1.65)
+            elif prem_type == 1:
+                xf = _safe_econ_factor(_com_val("premium_exp_factor"), default=1.5)
+            else:
+                xf = 1.0
+            after_prem_xp = int(round(exp_base * xf))
+
+        xp_bonuses = 0
+        if isinstance(sub, list) and "ship_exp" in sidx and sidx["ship_exp"] < len(sub):
+            xp_bonuses = _sum_subtotal_bonuses(sub[sidx["ship_exp"]], after_prem_xp)
+
+        total_xp = after_prem_xp + xp_bonuses
+        out["xp"] = max(0, min(MAX_PRIVATE_XP, total_xp))
+
     return out
 
 
