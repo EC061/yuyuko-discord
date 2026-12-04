@@ -29,7 +29,15 @@ import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "..
 
 const HERO_TAGS = new Set<TagId>(["mvp", "svp", "xp_ace"]);
 const POLL_DELAY_MS = 3500;
-const MAX_POLL_ATTEMPTS = 36; // ~126s (> 90s LLM timeout + 30s lease buffer)
+const MAX_POLL_ATTEMPTS = 65; // ~227s (> 180s cold-start LLM timeout + 30s lease buffer)
+
+export interface SummaryReadySignal {
+  match_id: string;
+  account_db_id: number;
+  lang: string;
+  status: string;
+  nonce: number;
+}
 
 function formatModelLabel(modelId: string): string {
   if (!modelId) return "AI";
@@ -160,6 +168,8 @@ function SpotlightCard({
   bxpRank,
   onOpenBreakdown,
   justUpgraded,
+  autoGenerateSelf,
+  summaryReadySignal,
 }: {
   p: RadarPlayer;
   tags: PlayerTag[];
@@ -170,6 +180,8 @@ function SpotlightCard({
   bxpRank?: number;
   onOpenBreakdown: (p: RadarPlayer) => void;
   justUpgraded?: boolean;
+  autoGenerateSelf?: boolean;
+  summaryReadySignal?: SummaryReadySignal | null;
 }) {
   const zh = lang === "zh";
   const exact = p.post_status === "exact" && p.actual_rating !== null;
@@ -185,15 +197,20 @@ function SpotlightCard({
   const [aiError, setAiError] = useState<string | null>(null);
   const [showTip, setShowTip] = useState(false);
   const reqGenRef = useRef(0);
+  const cacheCheckedKeyRef = useRef<string | null>(null);
+  const autoTriggeredKeyRef = useRef<string | null>(null);
   const tipPanelId = useId();
 
   const aiResp = aiByLang[lang] ?? null;
   const canAiReview = exact && Boolean(p.account_id) && (p.is_self || p.team === "friendly");
+  const replay = exact && isReplaySourced(p);
   const reviewReady = hasDisplayableReview(aiResp);
   const showAiView = reviewView === "ai" && reviewReady && aiResp?.summary != null;
 
   useEffect(() => {
     reqGenRef.current += 1;
+    cacheCheckedKeyRef.current = null;
+    autoTriggeredKeyRef.current = null;
     setAiByLang({});
     setReviewView("short");
     setAiLoading(false);
@@ -218,6 +235,164 @@ function SpotlightCard({
     setAiError(null);
     setShowTip(false);
   }, [lang]);
+
+  // Automatic cache lookup on mount/upgrade + auto-trigger generation for fresh matches (self only).
+  // Historic battles only load already-cached LLM summaries and remain on-click when uncached.
+  useEffect(() => {
+    if (!canAiReview || !p.account_id) return;
+    const key = `${matchId}:${p.account_id}:${lang}:${replay ? "r" : "w"}`;
+    const shouldAuto = Boolean(autoGenerateSelf && p.is_self);
+    const needCacheCheck = cacheCheckedKeyRef.current !== key;
+    const needAutoTrigger = shouldAuto && autoTriggeredKeyRef.current !== key && !aiByLang[lang];
+    if (!needCacheCheck && !needAutoTrigger) return;
+    cacheCheckedKeyRef.current = key;
+
+    let cancelled = false;
+    const gen = ++reqGenRef.current;
+    const targetMatch = matchId;
+    const targetAccount = p.account_id;
+    const targetLang = lang;
+
+    (async () => {
+      try {
+        const res = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+        if (cancelled || reqGenRef.current !== gen || !res || !res.ok || !res.body) return;
+        if (
+          res.body.match_id !== targetMatch ||
+          res.body.account_db_id !== targetAccount ||
+          res.body.lang !== targetLang
+        ) {
+          return;
+        }
+        if (res.body.status === "ready" && hasDisplayableReview(res.body)) {
+          autoTriggeredKeyRef.current = key;
+          setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+          setReviewView("ai");
+          setAiLoading(false);
+          setAiTimedOut(false);
+          setAiUnavailable(null);
+          return;
+        }
+        if (res.body.status === "pending") {
+          autoTriggeredKeyRef.current = key;
+          setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+          setAiLoading(true);
+          setAiTimedOut(false);
+          setPollNonce((n) => n + 1);
+          return;
+        }
+        if (res.body.status === "failed_cooldown" && hasDisplayableReview(res.body)) {
+          autoTriggeredKeyRef.current = key;
+          setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+          if (shouldAuto) setReviewView("ai");
+          setAiLoading(false);
+          return;
+        }
+        if (res.body.llm_enabled === false) {
+          autoTriggeredKeyRef.current = key;
+          return;
+        }
+        if (shouldAuto && autoTriggeredKeyRef.current !== key) {
+          autoTriggeredKeyRef.current = key;
+          setAiLoading(true);
+          setAiTimedOut(false);
+          setAiUnavailable(null);
+          setAiError(null);
+          const postRes = await triggerPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+          if (cancelled || reqGenRef.current !== gen || !postRes) return;
+          if (!postRes.ok || !postRes.body) {
+            setAiLoading(false);
+            return;
+          }
+          if (
+            postRes.body.match_id !== targetMatch ||
+            postRes.body.account_db_id !== targetAccount ||
+            postRes.body.lang !== targetLang
+          ) {
+            setAiLoading(false);
+            return;
+          }
+          if (postRes.body.status === "pending") {
+            setAiByLang((prev) => ({ ...prev, [targetLang]: postRes.body }));
+            setPollNonce((n) => n + 1);
+            return;
+          }
+          if (isLlmUnavailableResponse(postRes.body)) {
+            setAiUnavailable(postRes.body.llm_enabled === false ? "disabled" : "temporarily_unavailable");
+            setAiLoading(false);
+            return;
+          }
+          if (hasDisplayableReview(postRes.body)) {
+            setAiByLang((prev) => ({ ...prev, [targetLang]: postRes.body }));
+            setReviewView("ai");
+          }
+          setAiLoading(false);
+        }
+      } catch {
+        if (!cancelled && reqGenRef.current === gen) {
+          setAiLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [canAiReview, matchId, p.account_id, p.is_self, lang, replay, autoGenerateSelf]);
+
+  // Immediate refresh when WebSocket pushes `radar.summary_ready` for this player/match/lang.
+  useEffect(() => {
+    if (
+      !summaryReadySignal ||
+      !canAiReview ||
+      !p.account_id ||
+      summaryReadySignal.match_id !== matchId ||
+      summaryReadySignal.account_db_id !== p.account_id ||
+      summaryReadySignal.lang !== lang
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const gen = ++reqGenRef.current;
+    const targetMatch = matchId;
+    const targetAccount = p.account_id;
+    const targetLang = lang;
+    (async () => {
+      try {
+        const res = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+        if (cancelled || reqGenRef.current !== gen || !res || !res.ok || !res.body) return;
+        if (
+          res.body.match_id !== targetMatch ||
+          res.body.account_db_id !== targetAccount ||
+          res.body.lang !== targetLang
+        ) {
+          return;
+        }
+        if (hasDisplayableReview(res.body)) {
+          setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
+          setReviewView("ai");
+          setAiLoading(false);
+          setAiTimedOut(false);
+          setAiUnavailable(null);
+          setAiError(null);
+        } else if (isLlmUnavailableResponse(res.body)) {
+          setAiByLang((prev) => {
+            const next = { ...prev };
+            delete next[targetLang];
+            return next;
+          });
+          setAiUnavailable(res.body.llm_enabled === false ? "disabled" : "temporarily_unavailable");
+          setAiLoading(false);
+          setAiTimedOut(false);
+        }
+      } catch {
+        // ignore transient fetch errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [summaryReadySignal?.nonce, canAiReview, matchId, p.account_id, lang]);
 
   useEffect(() => {
     if (!aiResp || aiResp.status !== "pending" || !p.account_id) return;
@@ -364,7 +539,6 @@ function SpotlightCard({
 
   const ratingColor = p.actual_color || "var(--text-primary)";
   const delta = exact ? p.rating_delta : null;
-  const replay = exact && isReplaySourced(p);
   const segments = replay ? damageSegments(p) : [];
   const ribbons = replay ? topRibbons(p) : [];
   const accuracy = replay ? mainAccuracy(p, 10) : null;
@@ -597,7 +771,18 @@ function SpotlightCard({
                 </span>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {aiResp.status === "failed_cooldown" ? (
-                    <span className="chip chip-warn">{zh ? "接口失败 · 本地回退" : "Fallback"}</span>
+                    <>
+                      <span className="chip chip-warn">{zh ? "接口失败 · 本地回退" : "Fallback"}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleRequestAiReview(false)}
+                        disabled={aiLoading}
+                        data-testid={`spotlight-ai-retry-${p.nickname}`}
+                        className="inline-flex items-center h-[20px] px-1.5 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--accent-text)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
+                      >
+                        {aiLoading ? (zh ? "重试中…" : "Retrying…") : zh ? "重试" : "Retry"}
+                      </button>
+                    </>
                   ) : (
                     <span className="chip chip-neutral">{formatModelLabel(aiResp.model_id)}</span>
                   )}
@@ -660,6 +845,7 @@ function SpotlightCard({
                   )}
                 </div>
               )}
+              {aiError && <p className="text-[11px] text-[var(--danger)]">{aiError}</p>}
             </>
           ) : (
             <div className="space-y-1">
@@ -739,6 +925,8 @@ export function SquadSpotlight({
   title,
   onOpenBreakdown,
   justUpgraded,
+  autoGenerateSelf,
+  summaryReadySignal,
 }: {
   players: RadarPlayer[];
   tagMap: Map<string, PlayerTag[]>;
@@ -749,6 +937,8 @@ export function SquadSpotlight({
   onOpenBreakdown?: (p: RadarPlayer) => void;
   hasReplay?: boolean;
   justUpgraded?: boolean;
+  autoGenerateSelf?: boolean;
+  summaryReadySignal?: SummaryReadySignal | null;
   suppressReplayHint?: boolean;
 }) {
   const [prFocus] = usePrFocus();
@@ -782,6 +972,8 @@ export function SquadSpotlight({
             bxpRank={bxpRanks.get(`${p.team}:${p.nickname}`)}
             onOpenBreakdown={handleBreakdown}
             justUpgraded={justUpgraded}
+            autoGenerateSelf={autoGenerateSelf}
+            summaryReadySignal={summaryReadySignal}
           />
         ))}
       </div>

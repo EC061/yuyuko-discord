@@ -21,6 +21,7 @@ import { LiveRadarView } from "./components/LiveRadarView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
 import { FestiveView } from "./components/festive/FestiveView";
 import { PostGameView } from "./components/PostGameView";
+import type { SummaryReadySignal } from "./components/PostGameSpotlight";
 import { SettingsView } from "./components/SettingsView";
 import { AdminView } from "./components/AdminView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -190,6 +191,7 @@ export const App: React.FC = () => {
   const [radarBusy, setRadarBusy] = useState(false);
   const [postPolling, setPostPolling] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
+  const [summaryReadySignal, setSummaryReadySignal] = useState<SummaryReadySignal | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [autoScanReplay, setAutoScanReplay] = useState<boolean>(() => loadAutoScanReplayPref());
 
@@ -501,6 +503,18 @@ export const App: React.FC = () => {
             pendingCount,
             waitUntil
           );
+          return;
+        }
+        if (ev.type === "radar.summary_ready") {
+          if (ev.match_id && ev.account_db_id && ev.lang) {
+            setSummaryReadySignal((prev) => ({
+              match_id: String(ev.match_id),
+              account_db_id: Number(ev.account_db_id),
+              lang: String(ev.lang),
+              status: String(ev.status || "ready"),
+              nonce: (prev?.nonce ?? 0) + 1,
+            }));
+          }
           return;
         }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
@@ -1006,6 +1020,7 @@ export const App: React.FC = () => {
               onPickReplayFile={(m) => void replayAttach.pickReplayFileForMatch(m)}
               onCancelAutoScan={replayAttach.cancelAutoScan}
               onOpenSettings={() => setTab("settings")}
+              summaryReadySignal={summaryReadySignal}
             />
           )}
           {tab === "festive" && (

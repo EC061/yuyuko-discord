@@ -247,11 +247,11 @@ class LLMSummaryService:
         base_url: str,
         api_key: str,
         model: str,
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float = 180.0,
         max_concurrency: int = 1,
         temperature: float = 0.35,
         reasoning_effort: str = "default",
-        max_tokens: int = 1200,
+        max_tokens: int = 1800,
         deployment_scope: str = "prod",
     ) -> None:
         self.enabled = bool(enabled and base_url and api_key and model)
@@ -524,6 +524,23 @@ class LLMSummaryService:
             lease_token=lease_token,
             cooldown_seconds=60,
         )
+        if events is not None and realm and correlation_key:
+            owner_matches = await asyncio.to_thread(
+                accounts_repo.list_owner_matches_by_correlation, realm, correlation_key
+            )
+            for om in owner_matches:
+                events.publish_to_account(
+                    om["owner_account_id"],
+                    {
+                        "type": "radar.summary_ready",
+                        "match_id": om["match_id"],
+                        "account_db_id": subject_account_db_id,
+                        "lang": lang,
+                        "input_revision": input_revision,
+                        "status": "failed_cooldown",
+                        "generator_kind": "deterministic_v2",
+                    },
+                )
         return {
             "status": "failed_cooldown",
             "generator_kind": "deterministic_v2",

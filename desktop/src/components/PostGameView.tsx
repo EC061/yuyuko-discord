@@ -30,7 +30,7 @@ import {
   toggleKeyInSet,
   type BoardDensity,
 } from "../lib/postgameLayout";
-import { SquadSpotlight, TagPill } from "./PostGameSpotlight";
+import { SquadSpotlight, TagPill, type SummaryReadySignal } from "./PostGameSpotlight";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { usePrFocus } from "./SignalQualityBadge";
 import {
@@ -62,6 +62,7 @@ interface Props {
   onPickReplayFile?: (match: LiveMatch) => void;
   onCancelAutoScan?: (matchId: string) => void;
   onOpenSettings?: () => void;
+  summaryReadySignal?: SummaryReadySignal | null;
 }
 
 const DENSITY_CLASSES = {
@@ -730,6 +731,7 @@ export const PostGameView: React.FC<Props> = ({
   onPickReplayFile,
   onCancelAutoScan,
   onOpenSettings,
+  summaryReadySignal,
 }) => {
   const zh = lang === "zh";
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -1031,6 +1033,17 @@ export const PostGameView: React.FC<Props> = ({
                 lang={lang}
                 onOpenBreakdown={handleOpenBreakdown}
                 justUpgraded={justUpgraded}
+                autoGenerateSelf={(() => {
+                  const scanInFlight =
+                    activeScanState.phase === "auto-scanning" ||
+                    activeScanState.phase === "manual-scanning" ||
+                    activeScanState.phase === "found-and-uploading";
+                  if (scanInFlight) return false;
+                  if (justUpgraded) return true;
+                  const refTs = match.ended_at ?? match.started_at;
+                  return typeof refTs === "number" && refTs > 0 && Date.now() / 1000 - refTs <= 15 * 60;
+                })()}
+                summaryReadySignal={summaryReadySignal}
                 title={
                   spotlightPlayers.length > 1
                     ? zh
