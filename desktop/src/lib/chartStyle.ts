@@ -18,7 +18,7 @@ export function chartTooltipStyle(tokens: ThemeTokens) {
   };
 }
 
-/** Ordered categorical series colours derived from the active theme (light/dark aware). */
+/** Ordered categorical series colours for the active theme mode (never reuses accent/danger). */
 export function seriesColors(tokens: ThemeTokens): string[] {
-  return [tokens.accent, tokens.warning, tokens.friendly, tokens.enemy, tokens.success, tokens.textMuted];
+  return [...tokens.chartSeries];
 }

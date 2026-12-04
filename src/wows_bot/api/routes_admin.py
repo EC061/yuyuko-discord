@@ -13,7 +13,13 @@ from wows_bot.services import admin_stats
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-_OVERVIEW_CACHE = admin_stats.TTLCache(ttl_seconds=60.0, max_entries=64)
+def admin_cache(container: ApiContainer) -> admin_stats.TTLCache:
+    """One cache per API container (app instance), so apps sharing a process never see each other's data."""
+    cache = container.__dict__.get("_admin_stats_cache")
+    if cache is None:
+        cache = admin_stats.TTLCache(ttl_seconds=60.0, max_entries=64)
+        container.__dict__["_admin_stats_cache"] = cache
+    return cache
 
 
 def _no_store(response: Response) -> None:
@@ -57,5 +63,6 @@ async def admin_stats_overview(
             container.accounts, window=window, ai_scope=origin, wg_origin=origin, scope=scope
         )
 
-    data = await _OVERVIEW_CACHE.get_or_compute(("overview", window, account_id or ""), compute)
-    return {**data, "health": _health(container)}
+    key = ("overview", origin, window, account_id or "", tuple(scope["owner_keys"]) if scope else ())
+    data = await admin_cache(container).get_or_compute(key, compute)
+    return {**data, "scope": scope, "health": _health(container)}

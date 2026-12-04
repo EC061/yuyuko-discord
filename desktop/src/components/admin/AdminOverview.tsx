@@ -21,16 +21,20 @@ interface KpiDef {
 function Delta({ cur, prev, dir, pct, zh }: { cur: number | null; prev: number | null; dir: Direction; pct?: boolean; zh: boolean }) {
   if (cur === null || prev === null) return <span className="text-[11px] text-[var(--text-muted)]">—</span>;
   const diff = cur - prev;
-  if (diff === 0) return <span className="text-[11px] text-[var(--text-muted)]">{zh ? "持平" : "no change"}</span>;
+  if (diff === 0 || (pct && Math.abs(diff) < 0.0005)) return <span className="text-[11px] text-[var(--text-muted)]">{zh ? "持平" : "no change"}</span>;
   let text: string;
   if (pct) text = `${diff > 0 ? "+" : "−"}${Math.abs(diff * 100).toFixed(1)} ${zh ? "个百分点" : "pts"}`;
   else if (prev === 0) text = `${diff > 0 ? "+" : "−"}${Math.abs(diff).toLocaleString()}`;
   else text = `${diff > 0 ? "+" : "−"}${Math.abs((diff / prev) * 100).toFixed(0)}%`;
   const good = dir === "neutral" ? null : (dir === "up_good") === diff > 0;
   const color = good === null ? "var(--text-muted)" : good ? "var(--success)" : "var(--danger)";
+  const sr =
+    (diff > 0 ? (zh ? "上升" : "increase") : zh ? "下降" : "decrease") +
+    (good === null ? "" : good ? (zh ? "，向好" : ", better") : zh ? "，变差" : ", worse");
   return (
     <span className="text-[11px] num" style={{ color }}>
-      {diff > 0 ? "▲" : "▼"} {text} <span className="text-[var(--text-muted)]">{zh ? "较上期" : "vs prev"}</span>
+      <span aria-hidden="true">{diff > 0 ? "▲" : "▼"}</span>
+      <span className="sr-only">{sr} </span> {text} <span className="text-[var(--text-muted)]">{zh ? "较上期" : "vs prev"}</span>
     </span>
   );
 }
@@ -52,27 +56,33 @@ export function AdminOverview({
   const [win, setWin] = useState<AdminWindow>("7d");
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState<{ res: Parameters<typeof errorText>[0] } | null>(null);
+  const error = failed ? errorText(failed.res, zh) : null;
   const reqRef = useRef(0);
 
   const load = useCallback(async () => {
     const id = ++reqRef.current;
     setLoading(true);
-    setError(null);
+    setFailed(null);
     const qs = new URLSearchParams({ window: win });
     if (accountId) qs.set("account_id", accountId);
     const res = await call<AdminOverviewResponse>("GET", `/api/v1/admin/stats/overview?${qs.toString()}`);
     if (id !== reqRef.current) return;
     setLoading(false);
     if (!res || !res.ok || !res.body) {
-      setError(errorText(res, zh));
+      setFailed({ res });
       return;
     }
     setData(res.body);
-  }, [call, win, accountId, zh]);
+  }, [call, win, accountId]);
 
+  // Different window / scope: drop the old numbers so they never show under the new params.
   useEffect(() => {
-    setData(null); // never show another scope's numbers under the new params
+    setData(null);
+  }, [win, accountId]);
+
+  // Refresh keeps the current numbers on screen (dimmed) while refetching.
+  useEffect(() => {
     void load();
   }, [load, refreshNonce]);
 
@@ -163,6 +173,7 @@ export function AdminOverview({
   const colors = seriesColors(tokens);
   const tooltip = chartTooltipStyle(tokens);
   const axisTick = { fill: tokens.chartAxis, fontSize: 10 };
+  const legendText = (value: string) => <span style={{ color: tokens.textSecondary }}>{value}</span>;
   const noMatches = (data?.series ?? []).every((d) => d.matches === 0);
   const noAi = (data?.series ?? []).every((d) => d.ai_ready === 0 && d.ai_failed === 0);
 
@@ -214,7 +225,7 @@ export function AdminOverview({
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
           {kpis.map((d) => (
             <div key={d.key} className="card p-3.5 flex flex-col gap-1 min-w-0" data-testid={`admin-kpi-${d.key}`}>
-              <span className="meta truncate">{d.label}</span>
+              <span className="meta truncate" title={d.label}>{d.label}</span>
               <span className="kpi-value num">{d.value}</span>
               {d.cur !== null || d.prev !== null ? <Delta cur={d.cur} prev={d.prev} dir={d.dir} pct={d.pct} zh={zh} /> : null}
               {d.note && <span className="text-[11px] text-[var(--text-muted)] truncate">{d.note}</span>}
@@ -225,8 +236,8 @@ export function AdminOverview({
 
       {data && (
         <div className={`grid grid-cols-1 lg:grid-cols-2 gap-3 ${loading ? "opacity-60" : ""}`}>
-          <figure className="card p-3.5 min-w-0 m-0" aria-label={zh ? "每日对局数（按服务器）" : "Matches per day by realm"}>
-            <figcaption className="text-[12px] font-semibold mb-2">{zh ? "每日对局（按服务器）" : "Matches per day by realm"}</figcaption>
+          <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-fig-realm">
+            <figcaption id="admin-fig-realm" className="text-[12px] font-semibold mb-2">{zh ? "每日对局（按服务器）" : "Matches per day by realm"}</figcaption>
             {noMatches ? (
               <PanelState loading={false} error={null} empty zh={zh} onRetry={() => void load()} />
             ) : (
@@ -237,7 +248,7 @@ export function AdminOverview({
                     <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: tokens.chartGrid }} tickLine={false} />
                     <YAxis allowDecimals={false} tick={axisTick} axisLine={false} tickLine={false} />
                     <Tooltip {...tooltip} cursor={{ fill: tokens.bgSubtle }} />
-                    <Legend wrapperStyle={{ fontSize: 11, color: tokens.textSecondary }} />
+                    <Legend wrapperStyle={{ fontSize: 11 }} formatter={legendText} />
                     {realms.map((r, i) => (
                       <Bar key={r} dataKey={r.toUpperCase()} stackId="r" fill={colors[i % colors.length]} isAnimationActive={false} />
                     ))}
@@ -247,8 +258,8 @@ export function AdminOverview({
             )}
           </figure>
 
-          <figure className="card p-3.5 min-w-0 m-0" aria-label={zh ? "每日回放附加率" : "Replay attach rate per day"}>
-            <figcaption className="text-[12px] font-semibold mb-2">{zh ? "每日回放附加率 (%)" : "Replay attach rate per day (%)"}</figcaption>
+          <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-fig-attach">
+            <figcaption id="admin-fig-attach" className="text-[12px] font-semibold mb-2">{zh ? "每日回放附加率 (%)" : "Replay attach rate per day (%)"}</figcaption>
             {noMatches ? (
               <PanelState loading={false} error={null} empty zh={zh} onRetry={() => void load()} />
             ) : (
@@ -258,8 +269,8 @@ export function AdminOverview({
                     <CartesianGrid stroke={tokens.chartGrid} strokeDasharray="3 3" vertical={false} />
                     <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: tokens.chartGrid }} tickLine={false} />
                     <YAxis domain={[0, 100]} tick={axisTick} axisLine={false} tickLine={false} />
-                    <Tooltip {...tooltip} />
-                    <Line dataKey="attach" name={zh ? "附加率" : "Attach %"} stroke={colors[0]} strokeWidth={2} dot={false} connectNulls isAnimationActive={false} />
+                    <Tooltip {...tooltip} formatter={(v) => (v === null || v === undefined ? "—" : `${v}%`)} />
+                    <Line dataKey="attach" name={zh ? "附加率" : "Attach rate"} stroke={colors[0]} strokeWidth={2} dot={{ r: 2 }} isAnimationActive={false} />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
@@ -267,8 +278,8 @@ export function AdminOverview({
           </figure>
 
           {!scoped && (
-            <figure className="card p-3.5 min-w-0 m-0" aria-label={zh ? "每日 AI 复盘结果" : "AI review outcome per day"}>
-              <figcaption className="text-[12px] font-semibold mb-2">
+            <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-fig-ai">
+              <figcaption id="admin-fig-ai" className="text-[12px] font-semibold mb-2">
                 {zh ? "每日 AI 复盘（LLM 成功 vs 回退）" : "AI reviews per day (LLM vs fallback)"}
               </figcaption>
               {noAi ? (
@@ -281,7 +292,7 @@ export function AdminOverview({
                       <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: tokens.chartGrid }} tickLine={false} />
                       <YAxis allowDecimals={false} tick={axisTick} axisLine={false} tickLine={false} />
                       <Tooltip {...tooltip} cursor={{ fill: tokens.bgSubtle }} />
-                      <Legend wrapperStyle={{ fontSize: 11, color: tokens.textSecondary }} />
+                      <Legend wrapperStyle={{ fontSize: 11 }} formatter={legendText} />
                       <Bar dataKey="ai_ready" name={zh ? "LLM 成功" : "LLM ready"} stackId="ai" fill={tokens.success} isAnimationActive={false} />
                       <Bar dataKey="ai_failed" name={zh ? "回退" : "Fallback"} stackId="ai" fill={tokens.danger} isAnimationActive={false} />
                     </BarChart>
@@ -313,8 +324,8 @@ export function AdminOverview({
                 status={data.postgame_backlog > 0 ? "warn" : "ok"}
                 value={zh ? `${data.postgame_backlog} 局` : `${data.postgame_backlog} matches`}
               />
-              <HealthRow label={zh ? "后台任务" : "Worker"} status={statusOf(data.health.worker)} value={data.health.worker ?? "—"} />
-              <HealthRow label="Discord" status={statusOf(data.health.discord)} value={data.health.discord ?? "—"} />
+              <HealthRow label={zh ? "后台任务" : "Worker"} status={statusOf(data.health.worker)} value={statusLabel(data.health.worker, zh)} />
+              <HealthRow label="Discord" status={statusOf(data.health.discord)} value={statusLabel(data.health.discord, zh)} />
               <HealthRow label={zh ? "数据库大小" : "Database size"} status="muted" value={fmtBytes(data.db_bytes)} />
             </dl>
           </section>
@@ -322,6 +333,13 @@ export function AdminOverview({
       )}
     </div>
   );
+}
+
+function statusLabel(v: string | null | undefined, zh: boolean): string {
+  if (v === "ok") return zh ? "正常" : "ok";
+  if (v === "degraded") return zh ? "异常" : "degraded";
+  if (v === "disabled") return zh ? "未启用" : "disabled";
+  return "—";
 }
 
 function statusOf(v: string | null | undefined): "ok" | "warn" | "bad" | "muted" {
@@ -333,7 +351,7 @@ function statusOf(v: string | null | undefined): "ok" | "warn" | "bad" | "muted"
 function HealthRow({ label, value, status }: { label: string; value: string; status: "ok" | "warn" | "bad" | "muted" }) {
   const color =
     status === "ok" ? "var(--success)" : status === "warn" ? "var(--warning)" : status === "bad" ? "var(--danger)" : "var(--text-muted)";
-  const word = status === "ok" ? "OK" : status === "warn" ? "!" : status === "bad" ? "✕" : "·";
+  const word = status === "ok" ? "OK" : status === "warn" ? "warning" : status === "bad" ? "error" : "n/a";
   return (
     <>
       <dt className="flex items-center gap-1.5 min-w-0">

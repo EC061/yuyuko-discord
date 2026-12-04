@@ -77,4 +77,20 @@ describe("AdminView tabs", () => {
     await act(async () => {});
     expect(onForbidden).toHaveBeenCalledTimes(1);
   });
+
+  it("header Refresh refetches Overview only when it is the active tab; header stats are labelled global", async () => {
+    route();
+    render(<AdminView lang="en" account={ACCOUNT} onRefreshAccount={async () => {}} onForbidden={() => {}} />);
+    await act(async () => {});
+    expect(screen.getByText("Accounts (global)")).toBeTruthy();
+    const overviewCalls = () => vi.mocked(apiRequest).mock.calls.filter(([, p]) => String(p).includes("/stats/overview")).length;
+    expect(overviewCalls()).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    await act(async () => {});
+    expect(overviewCalls()).toBe(2);
+    fireEvent.click(screen.getByRole("tab", { name: /Users & Auth/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    await act(async () => {});
+    expect(overviewCalls()).toBe(2);
+  });
 });

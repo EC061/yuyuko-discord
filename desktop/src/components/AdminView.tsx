@@ -585,7 +585,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
 
   function refreshAll() {
     setNotice(null);
-    setRefreshNonce((n) => n + 1);
+    if (sub === "overview") setRefreshNonce((n) => n + 1);
     void loadUsers();
     if (sub === "invites") void loadInvites();
     if (sub === "audit") void loadAudit();
@@ -659,7 +659,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
 
         {/* Sub-tabs */}
         <div
-          className="flex items-center gap-1 border-b border-[var(--border-color)] overflow-x-auto"
+          className="flex items-center gap-1 shadow-[inset_0_-1px_0_var(--border-color)] overflow-x-auto overflow-y-hidden"
           role="tablist"
           aria-label={zh ? "管理后台分区" : "Admin sections"}
           onKeyDown={(e) => {
@@ -691,11 +691,11 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
               type="button"
               role="tab"
               id={`admin-tab-${id}`}
-              aria-controls={`admin-panel-${id}`}
+              aria-controls={sub === id ? `admin-panel-${id}` : undefined}
               aria-selected={sub === id}
               tabIndex={sub === id ? 0 : -1}
               onClick={() => selectTab(id)}
-              className={`relative -mb-px px-3.5 py-2 text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer border-b-2 transition-colors whitespace-nowrap ${
+              className={`relative px-3.5 py-2 text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer border-b-2 transition-colors whitespace-nowrap ${
                 sub === id
                   ? "border-[var(--accent)] text-[var(--accent-text)]"
                   : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"

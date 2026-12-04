@@ -62,12 +62,15 @@ describe("AdminOverview", () => {
     expect(call).toHaveBeenCalledWith("GET", "/api/v1/admin/stats/overview?window=7d");
     const matches = screen.getByTestId("admin-kpi-matches");
     expect(within(matches).getByText("40")).toBeTruthy();
-    expect(within(matches).getByText(/▲ \+100%/)).toBeTruthy();
+    expect(matches.textContent).toContain("+100%");
+    expect(matches.textContent).toContain("increase, better");
     // Fallback ratio went up: shown as a regression (danger colour), with points not %
-    const fb = within(screen.getByTestId("admin-kpi-fallback")).getByText(/\+10\.0 pts/);
-    expect(fb.closest("span")!.getAttribute("style")).toContain("var(--danger)");
+    const fbTile = screen.getByTestId("admin-kpi-fallback");
+    expect(fbTile.textContent).toContain("+10.0 pts");
+    expect(fbTile.textContent).toContain("increase, worse");
+    expect(fbTile.querySelector("span[style*='var(--danger)']")).toBeTruthy();
     // Previous 0 → absolute delta, no divide-by-zero
-    expect(within(screen.getByTestId("admin-kpi-sessions")).getByText(/\+10/)).toBeTruthy();
+    expect(screen.getByTestId("admin-kpi-sessions").textContent).toContain("+10");
     expect(screen.getByRole("figure", { name: "Matches per day by realm" })).toBeTruthy();
     const health = screen.getByTestId("admin-health");
     expect(within(health).getByText("2 matches")).toBeTruthy();
@@ -112,5 +115,53 @@ describe("AdminOverview", () => {
     expect(call).toHaveBeenCalledWith("GET", "/api/v1/admin/stats/overview?window=7d&account_id=acc1");
     expect(screen.getByText("Scoped to: Captain")).toBeTruthy();
     expect(screen.queryByRole("figure", { name: "AI review outcome per day" })).toBeNull();
+  });
+
+  it("refresh keeps numbers (dimmed) while refetching; language switch doesn't refetch", async () => {
+    let resolve2: (v: ApiEnvelope<AdminOverviewResponse>) => void = () => {};
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(ok(payload()))
+      .mockImplementationOnce(() => new Promise((r) => (resolve2 = r)));
+    const { rerender } = render(<AdminOverview lang="en" call={call as never} refreshNonce={0} />);
+    await act(async () => {});
+    rerender(<AdminOverview lang="en" call={call as never} refreshNonce={1} />);
+    await act(async () => {});
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(within(screen.getByTestId("admin-kpi-matches")).getByText("40")).toBeTruthy();
+    await act(async () => resolve2(ok(payload({ kpis: { current: kpis({ matches: 41 }), previous: kpis() } }))));
+    expect(within(screen.getByTestId("admin-kpi-matches")).getByText("41")).toBeTruthy();
+    rerender(<AdminOverview lang="zh" call={call as never} refreshNonce={1} />);
+    await act(async () => {});
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it("decrease of a down-is-good metric reads as better; 404 shows the old-server text", async () => {
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(ok(payload({ kpis: { current: kpis({ ai_fallback_state_ratio: 0.1 }), previous: kpis({ ai_fallback_state_ratio: 0.3 }) } })))
+      .mockResolvedValueOnce({ status: 404, ok: false, body: { detail: "Not Found" } });
+    const { rerender } = render(<AdminOverview lang="en" call={call as never} refreshNonce={0} />);
+    await act(async () => {});
+    const tile = screen.getByTestId("admin-kpi-fallback");
+    expect(tile.textContent).toContain("decrease, better");
+    expect(tile.querySelector("span[style*='var(--success)']")).toBeTruthy();
+    rerender(<AdminOverview lang="en" call={call as never} refreshNonce={1} />);
+    await act(async () => {});
+    expect(screen.getByRole("alert").textContent).toContain("Not available on this server");
+  });
+
+  it("health shows disabled LLM / open circuit, localised worker states; scoped WG tile has no delta", async () => {
+    const health = { process_local: true, llm: { enabled: true, model: "m", circuit_open: true, consecutive_failures: 3 }, worker: "disabled", discord: "ok" };
+    const scope = { account_id: "a", binding_owner_id: "app:a", label: "A", bindings: [] };
+    const call = vi.fn().mockResolvedValue(ok(payload({ health, scope })));
+    render(<AdminOverview lang="zh" call={call as never} accountId="a" refreshNonce={0} />);
+    await act(async () => {});
+    const h = screen.getByTestId("admin-health");
+    expect(within(h).getByText("已熔断")).toBeTruthy();
+    expect(within(h).getByText("未启用")).toBeTruthy();
+    expect(within(h).getByText("正常")).toBeTruthy();
+    const wg = screen.getByTestId("admin-kpi-wg");
+    expect(wg.textContent).not.toContain("较上期");
   });
 });
