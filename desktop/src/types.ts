@@ -531,7 +531,8 @@ export interface PostGameAISummary {
   headline: string;
   summary: string;
   claims: PostGameSummaryClaim[];
-  role_fit: {
+  /** Legacy (prompt < v3.2) only; never rendered. */
+  role_fit?: {
     verdict: "exemplary" | "solid" | "mixed" | "off_role";
     note: string;
   };

@@ -110,7 +110,7 @@ describe("PostGameSpotlight AI Review", () => {
     expect(screen.queryByTestId("spotlight-ai-review-EnemyPlayer")).toBeNull();
   });
 
-  it("transitions pending -> ready via polling and renders headline, role fit, and model label", async () => {
+  it("transitions pending -> ready via polling and renders headline, body and model label (no role-fit line)", async () => {
     vi.useFakeTimers();
     const selfP = mkPlayer();
     vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
@@ -149,7 +149,8 @@ describe("PostGameSpotlight AI Review", () => {
     });
     expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
     expect(screen.getByText("Qwen 3.8 Flash")).toBeTruthy();
-    expect(screen.getByText(/Text-book radar CL play/)).toBeTruthy();
+    // Title + body only: a legacy cached role-fit note is never rendered
+    expect(screen.queryByText(/Text-book radar CL play/)).toBeNull();
   });
 
   it("toggles back to short comment and reopens cached AI review with zero extra fetches", async () => {
