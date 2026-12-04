@@ -55,6 +55,8 @@ describe("AdminView tabs", () => {
     expect(overviewTab.getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("tabpanel", { name: /Overview/ })).toBeTruthy();
     fireEvent.keyDown(overviewTab, { key: "ArrowRight" });
+    expect(screen.getByRole("tab", { name: /Players/ }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(overviewTab, { key: "ArrowRight" });
     const users = screen.getByRole("tab", { name: /Users & Auth/ });
     expect(users.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(users);
@@ -92,5 +94,21 @@ describe("AdminView tabs", () => {
     fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
     await act(async () => {});
     expect(overviewCalls()).toBe(2);
+  });
+
+  it("header Refresh on the Players tab reloads the player search", async () => {
+    route();
+    render(<AdminView lang="en" account={ACCOUNT} onRefreshAccount={async () => {}} onForbidden={() => {}} />);
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /Players/ }));
+    });
+    const searches = () => vi.mocked(apiRequest).mock.calls.filter(([, p]) => String(p).startsWith("/api/v1/admin/players?")).length;
+    const n = searches();
+    expect(n).toBeGreaterThan(0);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    });
+    expect(searches()).toBe(n + 1);
   });
 });

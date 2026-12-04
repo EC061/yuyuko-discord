@@ -611,3 +611,79 @@ export interface AdminOverviewResponse {
     discord?: string | null;
   };
 }
+
+export interface AdminPlayerItem {
+  account_id: string;
+  display_name: string;
+  email: string | null;
+  discord_username: string;
+  is_active: boolean;
+  is_approved: boolean;
+  bindings: Array<{ realm: string; account_id: number; nickname: string }>;
+  matches_count: number;
+  last_match_at: number | null;
+}
+
+export interface AdminPlayerStats {
+  account: {
+    account_id: string;
+    display_name: string;
+    email: string | null;
+    discord_username: string;
+    is_active: boolean;
+    is_approved: boolean;
+    created_at: number;
+    last_login_at: number;
+  };
+  bindings: Array<{ realm: string; account_id: number; nickname: string }>;
+  window: AdminWindow;
+  truncated: boolean;
+  battles: number;
+  wins: number;
+  known_outcomes: number;
+  win_rate: number | null;
+  avg_rating: number | null;
+  avg_impact_pr: number | null;
+  avg_damage: number | null;
+  replay_coverage: number | null;
+  rating_trend: Array<{ day: number; avg_rating: number | null; battles: number }>;
+  by_class: Record<string, { count: number; avg_rating: number | null }>;
+  top_ships: Array<{
+    ship_id: number;
+    name_en: string | null;
+    name_zh: string | null;
+    tier: number | null;
+    ship_type: string | null;
+    count: number;
+    avg_rating: number | null;
+    win_rate: number | null;
+  }>;
+  ai: { ready: number; failed: number; pending: number; admin_regenerations: number };
+  sessions: { active: number; last_used_at: number | null; devices: string[] };
+}
+
+export interface AdminPlayerMatch {
+  match_id: string;
+  started_at: number;
+  realm: string;
+  map: string;
+  status: string;
+  outcome: string;
+  ship_name_en: string | null;
+  ship_name_zh: string | null;
+  tier: number | null;
+  ship_type: string | null;
+  post_status: string | null;
+  rating: number | null;
+  rating_color: string | null;
+  damage: number | null;
+  frags: number | null;
+  impact_pr: number | null;
+  replay: boolean;
+  ai_status: "ready" | "failed" | "pending" | null;
+}
+
+export interface AdminPlayerMatchesResponse {
+  matches: AdminPlayerMatch[];
+  next_cursor: { before_started: number; before_id: string } | null;
+}

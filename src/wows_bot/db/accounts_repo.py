@@ -1093,6 +1093,12 @@ class AccountsRepository:
             )
             return True
 
+    def write_admin_audit(self, *, target_account_id: str, admin_id: str, action: str, detail: dict[str, Any]) -> None:
+        """Audit an admin action against its *target* account (actor in `detail.by`, existing convention)."""
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            self._write_audit_tx(tx, target_account_id, action, {**detail, "by": admin_id}, now)
+
     def list_audit_logs(
         self, *, limit: int = 100, offset: int = 0, account_id: str | None = None
     ) -> list[dict[str, Any]]:

@@ -381,3 +381,369 @@ def compute_overview(
         "postgame_backlog": backlog,
         "db_bytes": db_bytes,
     }
+
+
+# ------------------------------------------------------------------ players
+
+SELF_FIELDS = (
+    "post_status", "post_source", "actual_rating", "actual_color", "actual_win", "actual_impact_pr",
+    "actual_damage", "actual_frags", "ship_id", "ship_name_en", "ship_name_zh", "ship_tier", "ship_type",
+    "account_id", "nickname",
+)
+
+
+def _self_row(players_json: Any, shared_blob: Any, has_shared: bool) -> dict[str, Any] | None:
+    """The owner's stored `is_self` row (merged with shared replay facts), restricted to safe fields."""
+    decoded = decode_history(players_json)
+    me: dict[str, Any] | None = None
+    if has_shared:
+        for idx, loc in decoded:
+            if isinstance(loc, dict) and loc.get("is_self"):
+                me = dict(loc)
+                if idx is not None and idx >= 0 and shared_blob is not None:
+                    shared = decode_history(shared_blob)
+                    if 0 <= idx < len(shared) and isinstance(shared[idx], dict):
+                        me = {**shared[idx], **loc}
+                break
+    else:
+        me = next((dict(p) for p in decoded if isinstance(p, dict) and p.get("is_self")), None)
+    if me is None:
+        return None
+    return {k: me.get(k) for k in SELF_FIELDS}
+
+
+def _num(v: Any) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if f == f and f not in (float("inf"), float("-inf")) else None
+
+
+def _like(q: str) -> str:
+    """LIKE pattern matching `q` literally (escape `\\`, `%`, `_`; used with ESCAPE '\\')."""
+    return "%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def search_players(accounts_repo: Any, q: str, limit: int = 25) -> list[dict[str, Any]]:
+    """App accounts matching q (name/email/discord/id, or a bound WG nickname/account id); recent first."""
+    db = accounts_repo.db
+    q = (q or "").strip()
+    limit = max(1, min(50, int(limit)))
+    args: list[Any] = []
+    where = ""
+    if q:
+        like = _like(q)
+        where = """
+            WHERE lower(a.display_name) LIKE ? ESCAPE '\\' OR lower(COALESCE(a.email, '')) LIKE ? ESCAPE '\\'
+               OR lower(a.discord_username) LIKE ? ESCAPE '\\' OR a.id = ?
+               OR EXISTS (
+                   SELECT 1 FROM user_bindings b
+                   WHERE b.discord_user_id = COALESCE(NULLIF(a.discord_user_id, ''), 'app:' || a.id)
+                     AND (lower(b.nickname) LIKE ? ESCAPE '\\' OR CAST(b.account_id AS TEXT) = ?)
+               )
+        """
+        args = [like, like, like, q, like, q]
+    # Rank and limit first; count matches only for the selected owners.
+    rows = db.query(
+        f"""
+        WITH cand AS (
+            SELECT a.id, a.display_name, a.email, a.discord_username, a.discord_user_id, a.is_active, a.is_approved,
+                   a.created_at,
+                   (SELECT MAX(started_at) FROM live_matches m WHERE m.owner_account_id = a.id) AS last_match_at
+            FROM app_accounts a
+            {where}
+            ORDER BY last_match_at DESC, a.created_at DESC
+            LIMIT ?
+        )
+        SELECT cand.*, (SELECT COUNT(*) FROM live_matches m WHERE m.owner_account_id = cand.id) AS matches_count
+        FROM cand ORDER BY last_match_at DESC, created_at DESC
+        """,
+        [*args, limit],
+    )
+    owners = {str(r["id"]): (r["discord_user_id"] or f"app:{r['id']}") for r in rows}
+    bindings = accounts_repo.get_bindings_for_owners(list(owners.values()))
+    return [
+        {
+            "account_id": str(r["id"]),
+            "display_name": str(r["display_name"] or ""),
+            "email": r["email"],
+            "discord_username": str(r["discord_username"] or ""),
+            "is_active": bool(r["is_active"]),
+            "is_approved": bool(r["is_approved"]),
+            "bindings": [
+                {"realm": bd.get("realm"), "account_id": bd.get("account_id"), "nickname": bd.get("nickname")}
+                for bd in bindings.get(owners[str(r["id"])], [])
+            ],
+            "matches_count": int(r["matches_count"] or 0),
+            "last_match_at": int(r["last_match_at"]) if r["last_match_at"] is not None else None,
+        }
+        for r in rows
+    ]
+
+
+def _owner_match_rows(db: Any, account_id: str, since: int, until: int, cap: int) -> tuple[list[Any], bool]:
+    rows = db.query(
+        """
+        SELECT id, realm, correlation_key, map_display_name, map_name, status, outcome, started_at, coverage_json,
+               players_json, shared_players_key IS NOT NULL AS has_shared,
+               (SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared
+        FROM live_matches WHERE owner_account_id = ? AND started_at >= ? AND started_at < ?
+        ORDER BY started_at DESC, id DESC LIMIT ?
+        """,
+        [account_id, since, until, cap + 1],
+    )
+    return list(rows[:cap]), len(rows) > cap
+
+
+def classify_ai_row(row: Any, now: int) -> str | None:
+    """Status as the summary route would present it right now.
+
+    ready LLM (or a kept LLM summary behind a regenerate lease) → "ready"; live pending lease → "pending";
+    failed cooldown → "failed"; an expired pending lease without a summary is stale → None.
+    """
+    st, kind = str(row["status"]), row["generator_kind"]
+    has_summary = bool(row["has_summary"])
+    live = int(row["lease_expires_at"] or 0) > now
+    if kind == "llm" and has_summary and st in ("ready", "pending"):
+        return "ready"
+    if st == "pending":
+        return "pending" if live else None
+    if st == "failed_cooldown":
+        return "failed"
+    return None
+
+
+def _ai_status_by_pair(
+    db: Any, ai_scope: str, pairs: list[tuple[str, int]], now: int | None = None
+) -> dict[tuple[str, int], str]:
+    """Best current AI status per (battle_key, subject): ready > live pending > failed."""
+    now = int(now if now is not None else time.time())
+    rank = {"ready": 3, "pending": 2, "failed": 1}
+    out: dict[tuple[str, int], str] = {}
+    uniq = list(dict.fromkeys(pairs))
+    for start in range(0, len(uniq), 200):
+        chunk = uniq[start : start + 200]
+        values = ",".join("(?, ?)" for _ in chunk)
+        for r in db.query(
+            f"""
+            WITH k(bk, sub) AS (VALUES {values})
+            SELECT k.bk AS bk, k.sub AS sub, s.status, s.generator_kind, s.lease_expires_at,
+                   s.summary_json IS NOT NULL AS has_summary
+            FROM k CROSS JOIN match_ai_summaries s
+            WHERE s.deployment_scope = ? AND s.battle_key = k.bk AND s.subject_account_db_id = k.sub
+            """,
+            [*[x for p in chunk for x in p], ai_scope],
+        ):
+            b = classify_ai_row(r, now)
+            key = (str(r["bk"]), int(r["sub"]))
+            if b and rank[b] > rank.get(out.get(key, ""), 0):
+                out[key] = b
+    return out
+
+
+def _match_pair(r: Any, me: dict[str, Any] | None) -> tuple[str, int] | None:
+    if not me or not me.get("account_id"):
+        return None
+    players = _local_players(r["players_json"], bool(r["has_shared"]))
+    cov = json.loads(r["coverage_json"] or "{}")
+    return (_canonical_battle_key(str(r["realm"]), str(r["correlation_key"] or r["id"]), cov, players),
+            int(me["account_id"]))
+
+
+def player_stats(
+    accounts_repo: Any, account_id: str, *, window: str, ai_scope: str, now: int | None = None
+) -> dict[str, Any]:
+    db = accounts_repo.db
+    acc = accounts_repo.get_account_by_id(account_id)
+    if acc is None:
+        raise KeyError(account_id)
+    until = int(now if now is not None else time.time())
+    since = until - WINDOWS[window]
+    rows, truncated = _owner_match_rows(db, account_id, since, until, OWNER_MATCH_SCAN_CAP)
+
+    battles = wins = known = replay = 0
+    ratings: list[float] = []
+    prs: list[float] = []
+    dmgs: list[float] = []
+    by_day: dict[int, list[float]] = {}
+    by_class: dict[str, list[float]] = {}
+    ships: dict[int, dict[str, Any]] = {}
+    pairs: list[tuple[str, int]] = []
+    for r in rows:
+        me = _self_row(r["players_json"], r["shared"], bool(r["has_shared"]))
+        pair = _match_pair(r, me)
+        if pair:
+            pairs.append(pair)
+        if not me or me.get("post_status") not in ("exact", "diluted"):
+            continue
+        battles += 1
+        if me.get("post_source") == "replay":
+            replay += 1
+        win = me.get("actual_win")
+        if isinstance(win, bool):
+            known += 1
+            wins += int(win)
+        rating = _num(me.get("actual_rating"))
+        if rating is not None:
+            ratings.append(rating)
+            by_day.setdefault(_day(int(r["started_at"])), []).append(rating)
+            by_class.setdefault(str(me.get("ship_type") or "Unknown"), []).append(rating)
+        if (pr := _num(me.get("actual_impact_pr"))) is not None:
+            prs.append(pr)
+        if (dmg := _num(me.get("actual_damage"))) is not None:
+            dmgs.append(dmg)
+        sid = int(me.get("ship_id") or 0)
+        sh = ships.setdefault(sid, {
+            "ship_id": sid, "name_en": me.get("ship_name_en"), "name_zh": me.get("ship_name_zh"),
+            "tier": me.get("ship_tier"), "ship_type": me.get("ship_type"), "count": 0, "ratings": [], "wins": 0,
+            "known": 0,
+        })
+        sh["count"] += 1
+        if rating is not None:
+            sh["ratings"].append(rating)
+        if isinstance(win, bool):
+            sh["known"] += 1
+            sh["wins"] += int(win)
+
+    def avg(xs: list[float]) -> float | None:
+        return round(sum(xs) / len(xs), 2) if xs else None
+
+    ai = {"ready": 0, "failed": 0, "pending": 0}
+    for status in _ai_status_by_pair(db, ai_scope, pairs, until).values():
+        ai[status] += 1
+    # Admin regenerations of *this player's* battles (any admin, any owner's copy of the battle):
+    # matched on the canonical (battle_key, subject) recorded in the audit detail.
+    regen = 0
+    pair_set = set(pairs)
+    if pair_set:
+        for a in db.query(
+            """SELECT detail_json FROM account_audit_log
+               WHERE action = 'ai_summary_regenerated' AND created_at >= ? AND created_at < ?""",
+            [since, until],
+        ):
+            try:
+                d = json.loads(a["detail_json"] or "{}")
+                if (str(d.get("battle_key")), int(d.get("subject_account_db_id") or 0)) in pair_set:
+                    regen += 1
+            except (ValueError, TypeError, AttributeError):
+                continue
+    sess = db.query(
+        """
+        SELECT COUNT(*) AS active, MAX(last_used_at) AS last_used
+        FROM app_sessions WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ?
+        """,
+        [account_id, until],
+    )[0]
+    devices = [
+        str(r["device_name"])
+        for r in db.query(
+            """SELECT DISTINCT device_name FROM app_sessions
+               WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ? AND device_name != ''
+               ORDER BY device_name LIMIT 8""",
+            [account_id, until],
+        )
+    ]
+    top = sorted(ships.values(), key=lambda s: (-s["count"], -(avg(s["ratings"]) or 0)))[:8]
+    return {
+        "account": {
+            "account_id": acc.id,
+            "display_name": acc.display_name,
+            "email": acc.email,
+            "discord_username": acc.discord_username,
+            "is_active": acc.is_active,
+            "is_approved": acc.is_approved,
+            "created_at": acc.created_at,
+            "last_login_at": acc.last_login_at,
+        },
+        "bindings": owner_scope(accounts_repo, account_id)["bindings"],  # type: ignore[index]
+        "window": window,
+        "since": since,
+        "until": until,
+        "truncated": truncated,
+        "battles": battles,
+        "wins": wins,
+        "known_outcomes": known,
+        "win_rate": _ratio(wins, known),
+        "avg_rating": avg(ratings),
+        "avg_impact_pr": round(sum(prs) / len(prs)) if prs else None,
+        "avg_damage": round(sum(dmgs) / len(dmgs)) if dmgs else None,
+        "replay_coverage": _ratio(replay, battles),
+        "rating_trend": [{"day": d, "avg_rating": avg(v), "battles": len(v)} for d, v in sorted(by_day.items())],
+        "by_class": {k: {"count": len(v), "avg_rating": avg(v)} for k, v in sorted(by_class.items())},
+        "top_ships": [
+            {k: s[k] for k in ("ship_id", "name_en", "name_zh", "tier", "ship_type", "count")}
+            | {"avg_rating": avg(s["ratings"]), "win_rate": _ratio(s["wins"], s["known"])}
+            for s in top
+        ],
+        "ai": {**ai, "admin_regenerations": regen},
+        "sessions": {
+            "active": int(sess["active"] or 0),
+            "last_used_at": int(sess["last_used"]) if sess["last_used"] is not None else None,
+            "devices": devices,
+        },
+    }
+
+
+def player_matches(
+    accounts_repo: Any,
+    account_id: str,
+    *,
+    ai_scope: str,
+    limit: int = 50,
+    before_started: int | None = None,
+    before_id: str | None = None,
+) -> dict[str, Any]:
+    db = accounts_repo.db
+    if accounts_repo.get_account_by_id(account_id) is None:
+        raise KeyError(account_id)
+    limit = max(1, min(100, int(limit)))
+    cursor_sql = ""
+    args: list[Any] = [account_id]
+    if before_started is not None:
+        cursor_sql = " AND (started_at < ? OR (started_at = ? AND id < ?))"
+        args.extend([int(before_started), int(before_started), str(before_id or "")])
+    rows = db.query(
+        f"""
+        SELECT id, realm, correlation_key, map_display_name, map_name, status, outcome, started_at, coverage_json,
+               players_json, shared_players_key IS NOT NULL AS has_shared,
+               (SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared
+        FROM live_matches WHERE owner_account_id = ?{cursor_sql}
+        ORDER BY started_at DESC, id DESC LIMIT ?
+        """,
+        [*args, limit + 1],
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    items: list[dict[str, Any]] = []
+    pairs: list[tuple[str, int] | None] = []
+    for r in rows:
+        me = _self_row(r["players_json"], r["shared"], bool(r["has_shared"]))
+        pairs.append(_match_pair(r, me))
+        cov = json.loads(r["coverage_json"] or "{}")
+        me = me or {}
+        items.append({
+            "match_id": str(r["id"]),
+            "started_at": int(r["started_at"]),
+            "realm": str(r["realm"]),
+            "map": str(r["map_display_name"] or r["map_name"] or ""),
+            "status": str(r["status"]),
+            "outcome": str(r["outcome"]),
+            "ship_name_en": me.get("ship_name_en"),
+            "ship_name_zh": me.get("ship_name_zh"),
+            "tier": me.get("ship_tier"),
+            "ship_type": me.get("ship_type"),
+            "post_status": me.get("post_status"),
+            "rating": _num(me.get("actual_rating")),
+            "rating_color": me.get("actual_color"),
+            "damage": _num(me.get("actual_damage")),
+            "frags": _num(me.get("actual_frags")),
+            "impact_pr": _num(me.get("actual_impact_pr")),
+            "replay": cov.get("result_source") == "replay",
+        })
+    statuses = _ai_status_by_pair(db, ai_scope, [p for p in pairs if p])
+    for item, pair in zip(items, pairs, strict=True):
+        item["ai_status"] = statuses.get(pair) if pair else None
+    next_cursor = (
+        {"before_started": items[-1]["started_at"], "before_id": items[-1]["match_id"]} if has_more and items else None
+    )
+    return {"matches": items, "next_cursor": next_cursor}
