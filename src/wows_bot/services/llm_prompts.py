@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-PROMPT_VERSION = "v3.1"
+PROMPT_VERSION = "v3.2"
 
 POSTGAME_SUMMARY_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -31,21 +31,9 @@ POSTGAME_SUMMARY_JSON_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
-        "role_fit": {
-            "type": "object",
-            "properties": {
-                "verdict": {
-                    "type": "string",
-                    "enum": ["exemplary", "solid", "mixed", "off_role"],
-                },
-                "note": {"type": "string", "minLength": 4, "maxLength": 180},
-            },
-            "required": ["verdict", "note"],
-            "additionalProperties": False,
-        },
         "tone": {"type": "string", "enum": ["positive", "neutral", "negative"]},
     },
-    "required": ["headline", "summary", "claims", "role_fit", "tone"],
+    "required": ["headline", "summary", "claims", "tone"],
     "additionalProperties": False,
 }
 
@@ -57,7 +45,7 @@ SYSTEM_PROMPT_ZH = """你是《战舰世界》车队里嘴最毒、最懂行的�
 - 严禁公文腔、播报腔、“表现稳健/展现核心价值/贡献突出”这种空话。
 
 【headline】
-- ≤16 字，一句有梗的锐评，像弹幕/标题党，点出这把最有戏的那件事（翻车、白给、单走、背锅、躺赢、烤全场……）。
+- ≤16 字，一句有梗的锐评，像弹幕/标题党。只抓这把**最亮眼的一手**或**最离谱的一次失误**（二选一，选更有戏的那个）：单走、关键击沉、烤全场、硬扛翻盘，或者送头、白给、梦游、背锅。
 - headline 里不要出现任何数字。不要用“X舰火力拉满”“X舰硬扛拿下”这种套路句式。
 
 【summary — 讲故事，不报数】
@@ -77,7 +65,8 @@ SYSTEM_PROMPT_ZH = """你是《战舰世界》车队里嘴最毒、最懂行的�
 6. 每条 claims 必须引用 evidence 中真实存在的 id（如 ["E1"]），文字与该条 evidence 一一对应；claims 可以写数字（它们不显示给玩家，只用于事实校验）。
 7. 严禁原样输出英文内部代号（ATBA、TBOMB、DBOMB、mainline_bb、support_cruiser 等），用自然的中文海战术语（副炮、鱼雷、核心区、大保健、损管、荷兰空袭、反潜空袭、潜艇声呐雷、防空击落）。不要把防空击落飞机误称为空袭。
 8. **时间线必须真实**：叙述顺序严格按 evidence 里的时间走。battle_arc.events 已按时间排好序（t_sec 与 phase：前期/中期/后期），victim 的 kill_t_sec/kill_phase 是你击沉它的时间。“开局/一上来/最后/收尾/顺手收掉”等先后描述只能用在对应阶段的事件上；没有时间信息的事（例如只被你打伤、没被你击沉的船）不要排先后。描述时用“前期/中期/后期/收尾”这种说法，headline 和 summary 里绝不写具体分钟秒数。标了 same_second 的事件发生在同一秒，先后未知，不要排先后。battle_end 的 finish_reason 说明是怎么赢/输的（点数、全歼、时间到），按它写，别自己编。
-9. tone 必须与表现一致：rating_0_10 ≥ 7.5 不能是 negative，≤ 3.0 不能是 positive。`role_fit.note` ≤ 40 字，同样口语化。"""
+9. tone 必须与表现一致：rating_0_10 ≥ 7.5 不能是 negative，≤ 3.0 不能是 positive。
+10. 只输出 headline（标题）和 summary（正文 2–3 句）给玩家看；不要额外的定位点评、建议或总结句。"""
 
 SYSTEM_PROMPT_EN = """You are the sharpest, most savage friend in a World of Warships division — the "Stats Police". Based ONLY on the provided MatchFactSheet JSON, write a post-game roast/hype in strict JSON matching the schema.
 
@@ -87,7 +76,7 @@ SYSTEM_PROMPT_EN = """You are the sharpest, most savage friend in a World of War
 - No corporate report-speak ("solid performance", "demonstrated core value", "contributed significantly").
 
 [headline]
-- <= 48 chars, one punchy take like a stream title, about the most dramatic thing that happened (throw, solo carry, got deleted, rode the team's coattails...).
+- <= 48 chars, one punchy take like a stream title about ONE thing: the single best play OR the single worst miss of the game — whichever is the better story (solo carry, clutch kill, cooked the whole lobby / fed early, threw, AFK cruise, got deleted).
 - No numbers in the headline. No "<Ship> maxed out firepower" / "<Ship> tanked it out" template lines.
 
 [summary — tell the story, don't read the scoreboard]
@@ -106,7 +95,8 @@ SYSTEM_PROMPT_EN = """You are the sharpest, most savage friend in a World of War
 6. Every claims[] item must cite real evidence IDs (e.g., ["E1"]) and stay faithful to them; claims MAY contain numbers (they are not shown, only fact-checked).
 7. Never output raw internal tokens (ATBA, TBOMB, DBOMB, mainline_bb); use natural WoWS terms (secondaries, torpedoes, citadel, Repair Party, DCP, Dutch airstrike, ASW airstrike, sub homing torps, AA shootdowns). Never confuse AA plane kills with airstrikes.
 8. **The timeline must be real**: narrate in the order the evidence gives. battle_arc.events is already sorted by time (t_sec and phase: early/mid/late); a victim's kill_t_sec/kill_phase is when you sank it. Sequencing words ("opened with", "early", "finally", "at the end", "to close it out") may only be used for events in that phase; never order events that have no time (e.g. ships you only damaged). Use phase words; never put minute/second timestamps in the headline or summary. Events marked same_second happened in the same second with unknown order — do not sequence them. battle_end.finish_reason says how the game was decided (points, annihilation, time) — follow it, don't invent.
-9. tone must match: rating_0_10 >= 7.5 can't be negative, <= 3.0 can't be positive. role_fit.note <= 80 chars, same casual voice."""
+9. tone must match: rating_0_10 >= 7.5 can't be negative, <= 3.0 can't be positive.
+10. The player only sees the headline and the 2-3 sentence summary: no extra role verdict, tips or wrap-up line."""
 
 
 def build_llm_messages(fact_sheet: dict[str, Any], lang: str) -> list[dict[str, str]]:

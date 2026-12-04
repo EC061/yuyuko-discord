@@ -990,13 +990,6 @@ function SpotlightCard({
               <p className="text-[12.5px] leading-relaxed text-[var(--text-primary)] break-words">
                 {aiResp.summary.summary}
               </p>
-              {aiResp.summary.role_fit?.note &&
-                (aiResp.summary.role_fit.verdict === "off_role" ||
-                  aiResp.summary.role_fit.verdict === "exemplary") && (
-                  <p className="text-[11px] text-[var(--text-muted)] break-words">
-                    {aiResp.summary.role_fit.note}
-                  </p>
-                )}
               {regenState === "failed" && (
                 <p className="text-[11px] text-[var(--text-muted)]">
                   {zh ? "重新生成失败，已保留原复盘。" : "Regenerate failed — kept the previous review."}

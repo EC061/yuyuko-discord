@@ -1037,7 +1037,6 @@ def build_deterministic_summary_v2(
                     "fact_refs": [evidence[0]["id"]] if evidence else [],
                 }
             ],
-            "role_fit": {"verdict": "mixed", "note": profile.playstyle(lang)},
             "tone": "neutral",
         }
 
@@ -1099,25 +1098,21 @@ def build_deterministic_summary_v2(
     won = outcome == "win"
     lost = outcome == "loss"
     if rating >= 7.5:
-        verdict = "exemplary"
         hl = ("这把发挥是真的顶" if won else "打得很顶，结果不给面子" if lost else "这把发挥是真的顶") if zh else (
             "Top-tier game, GG" if won else "Played great, result didn't care" if lost else "Top-tier game"
         )
         jab_zh, jab_en = "这种发挥值得在车队里吹一周。", "Brag about this one all week."
     elif rating >= 6.0:
-        verdict = "solid"
         hl = ("这把有活，没白开" if won else "打得不赖，可惜没赢" if lost else "这把有活") if zh else (
             "Pulled your weight" if won else "Decent game, wrong result" if lost else "Pulled your weight"
         )
         jab_zh, jab_en = "不错，但离“带飞”还差一口气。", "Good, just not carry-good."
     elif rating >= 4.5:
-        verdict = "mixed"
         hl = ("中规中矩，跟着赢了" if won else "平平无奇的一把" if lost else "平平无奇的一把") if zh else (
             "Along for the ride" if won else "Forgettable, honestly"
         )
         jab_zh, jab_en = "不功不过，下把多带点存在感。", "Fine, not memorable."
     else:
-        verdict = "off_role"
         hl = ("赢了，但别说是你带的" if won else "这把纯纯白给" if lost else "这把属实没开好") if zh else (
             "Won, but not thanks to you" if won else "Free points for the enemy" if lost else "Rough one"
         )
@@ -1135,6 +1130,5 @@ def build_deterministic_summary_v2(
         "headline": hl,
         "summary": summary_txt,
         "claims": claims,
-        "role_fit": {"verdict": verdict, "note": profile.playstyle(lang)},
         "tone": tone,
     }

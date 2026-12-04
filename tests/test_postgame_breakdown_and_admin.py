@@ -162,8 +162,14 @@ def _reply(**kw: Any) -> dict[str, Any]:
 def test_v3_schema_drops_coaching_tip_and_bumps_version() -> None:
     assert PROMPT_VERSION.startswith("v3")
     assert "coaching_tip" not in POSTGAME_SUMMARY_JSON_SCHEMA["properties"]
+    # Title + body only: no role verdict line requested or returned (legacy replies with it still validate).
+    assert "role_fit" not in POSTGAME_SUMMARY_JSON_SCHEMA["properties"]
+    assert POSTGAME_SUMMARY_JSON_SCHEMA["required"] == ["headline", "summary", "claims", "tone"]
     out, reasons = validate_llm_summary(_reply(), _fs())
-    assert reasons == [] and out is not None and "coaching_tip" not in out
+    assert reasons == [] and out is not None and "coaching_tip" not in out and "role_fit" not in out
+    bare = {k: v for k, v in _reply().items() if k != "role_fit"}
+    out2, reasons2 = validate_llm_summary(bare, _fs())
+    assert reasons2 == [] and set(out2) == {"headline", "summary", "claims", "tone"}
 
 
 def test_gate_rejects_stat_dumps_but_allows_story_numbers_and_hull_names() -> None:

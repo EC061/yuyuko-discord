@@ -247,7 +247,6 @@ def validate_llm_summary(
     headline = _sanitize_text(str(raw.get("headline") or ""))
     summary = _sanitize_text(str(raw.get("summary") or ""))
     tone = str(raw.get("tone") or "")
-    role_fit_raw = raw.get("role_fit")
     claims_raw = raw.get("claims")
 
     if not (4 <= len(headline) <= 90):
@@ -262,15 +261,7 @@ def validate_llm_summary(
     if tone not in ("positive", "neutral", "negative"):
         reasons.append("invalid_tone")
 
-    if not isinstance(role_fit_raw, dict):
-        reasons.append("missing_role_fit")
-        role_fit = {"verdict": "mixed", "note": ""}
-    else:
-        verdict = str(role_fit_raw.get("verdict") or "")
-        note = _sanitize_text(str(role_fit_raw.get("note") or ""))
-        if verdict not in ("exemplary", "solid", "mixed", "off_role") or not note:
-            reasons.append("invalid_role_fit")
-        role_fit = {"verdict": verdict, "note": note}
+    # role_fit (pre-v3.2) is no longer requested or shown; ignored if a cached reply still has it.
 
     # 2. Evidence Reference Check + per-claim timestamp & numeric grounding
     ev_by_id = {str(e.get("id")): e for e in evidence if e.get("id")}
@@ -307,11 +298,11 @@ def validate_llm_summary(
                         reasons.append(f"claim_ungrounded_number:{int(q)}")
             claims.append({"text": ctext, "fact_refs": ref_strs})
 
-    full_text = " ".join([headline, summary, *(c["text"] for c in claims), role_fit["note"]])
+    full_text = " ".join([headline, summary, *(c["text"] for c in claims)])
 
     # 3. Time-window & pursuit attribution honesty check
     # Visible prose narrates with phase words only; exact clock times may appear in claims (fact-checked above).
-    if _TIMESTAMP_RE.search(" ".join([headline, summary, role_fit["note"]])):
+    if _TIMESTAMP_RE.search(" ".join([headline, summary])):
         reasons.append("prose_timestamp")
     if data_tier in ("wg_api_exact", "wg_api_diluted", "replay_results"):
         # Only allow timestamps if death/kill_t_sec exists in replay_results, never on wg_api
@@ -379,7 +370,6 @@ def validate_llm_summary(
         "headline": headline,
         "summary": summary,
         "claims": claims,
-        "role_fit": role_fit,
         "tone": tone,
     }, []
 
