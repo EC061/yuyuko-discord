@@ -1055,6 +1055,11 @@ export const PostGameView: React.FC<Props> = ({
                 lang={lang}
                 onOpenBreakdown={handleOpenBreakdown}
                 justUpgraded={justUpgraded}
+                freshPostGame={(() => {
+                  if (justUpgraded) return true;
+                  const refTs = match.ended_at ?? match.started_at;
+                  return typeof refTs === "number" && refTs > 0 && Date.now() / 1000 - refTs <= 15 * 60;
+                })()}
                 autoGenerateSelf={(() => {
                   const scanInFlight =
                     activeScanState.phase === "auto-scanning" ||
