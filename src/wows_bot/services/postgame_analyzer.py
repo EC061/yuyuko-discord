@@ -33,7 +33,7 @@ DEATH_WEAPON_LABELS: dict[str, tuple[str, str]] = {
 }
 
 FINISH_REASON_LABELS: dict[str, tuple[str, str]] = {
-    "EXTERMINATION": ("全歼敌方", "extermination"),
+    "EXTERMINATION": ("一方全灭", "one side wiped out"),
     "SCORE": ("点数达标", "points"),
     "SCORE_EXCESS": ("点数达标", "points"),
     "SCORE_ZERO": ("点数归零", "zero points"),
@@ -53,6 +53,94 @@ def _weapon_label(raw: Any, lang: str) -> str | None:
     if pair is not None:
         return pair[0] if lang == "zh" else pair[1]
     return key.lower().replace("_", " ")
+
+
+def battle_phase(t_sec: int | None, duration_sec: int, lang: str) -> str | None:
+    """Coarse phase of the battle clock: early / mid / late (thirds of the actual duration)."""
+    if t_sec is None or duration_sec <= 0:
+        return None
+    frac = max(0.0, min(1.0, t_sec / duration_sec))
+    if frac < 1 / 3:
+        return "前期" if lang == "zh" else "early"
+    if frac < 2 / 3:
+        return "中期" if lang == "zh" else "mid"
+    return "后期" if lang == "zh" else "late"
+
+
+def build_battle_arc(
+    *,
+    replay_results: dict[str, Any],
+    replay_player: dict[str, Any],
+    account_db_id: int,
+    ships_meta: dict[int, Any],
+    duration_sec: int,
+    outcome: str,
+    finish_reason: str | None,
+    lang: str,
+) -> list[dict[str, Any]]:
+    """Time-ordered list of the subject's own key moments.
+
+    In-battle alive counts come from `team_alive_curve` (measured after the whole second); final counts
+    come from the roster's `survived` flags. Events sharing a second are flagged `same_second` because
+    their relative order is unknown. A death without a usable time is left out of the ordered arc.
+    """
+    my_team = str(replay_player.get("team_id", 0))
+    curve = sorted(replay_results.get("team_alive_curve") or [], key=lambda s: _safe_int(s.get("t"), 0))
+
+    def alive_at(t: int) -> tuple[int | None, int | None]:
+        snap = None
+        for s in curve:
+            if _safe_int(s.get("t"), 0) <= t:
+                snap = s
+            else:
+                break
+        if snap is None:
+            return None, None
+        teams = snap.get("teams") or {}
+        mine = _safe_int(teams.get(my_team), 0)
+        enemy = sum(_safe_int(v, 0) for k, v in teams.items() if k != my_team)
+        return mine, enemy
+
+    def ship_name(ship_id: int) -> str | None:
+        meta = ships_meta.get(ship_id)
+        return meta.display_name(lang) if meta else None
+
+    events: list[dict[str, Any]] = []
+    for k in replay_results.get("kill_feed") or []:
+        if _safe_int(k.get("killer_db_id"), -1) != account_db_id:
+            continue
+        t = _safe_int(k.get("t"), -1)
+        if t < 0:
+            continue
+        mine, enemy = alive_at(t)
+        events.append({
+            "t_sec": t, "phase": battle_phase(t, duration_sec, lang), "event": "you_sank",
+            "ship": ship_name(_safe_int(k.get("victim_ship_id"), 0)),
+            "team_alive_after": mine, "enemy_alive_after": enemy,
+        })
+    death_t = _safe_int(replay_player.get("life_time_sec"), 0)
+    if not replay_player.get("survived") and 0 < death_t <= duration_sec:
+        mine, enemy = alive_at(death_t)
+        events.append({
+            "t_sec": death_t, "phase": battle_phase(death_t, duration_sec, lang), "event": "you_died",
+            "team_alive_after": mine, "enemy_alive_after": enemy,
+        })
+    roster = replay_results.get("players") or []
+    final_mine = sum(1 for rp in roster if str(rp.get("team_id")) == my_team and rp.get("survived"))
+    final_enemy = sum(1 for rp in roster if str(rp.get("team_id")) != my_team and rp.get("survived"))
+    events.append({
+        "t_sec": duration_sec, "phase": battle_phase(duration_sec, duration_sec, lang), "event": "battle_end",
+        "outcome": outcome, "finish_reason": finish_reason, "you_survived": bool(replay_player.get("survived")),
+        "team_alive_final": final_mine, "enemy_alive_final": final_enemy,
+    })
+    events.sort(key=lambda e: e["t_sec"])
+    counts: dict[int, int] = {}
+    for e in events:
+        counts[e["t_sec"]] = counts.get(e["t_sec"], 0) + 1
+    for e in events:
+        if counts[e["t_sec"]] > 1:
+            e["same_second"] = True
+    return [{k: v for k, v in e.items() if v is not None} for e in events]
 
 
 def _finish_reason_label(raw: Any, lang: str) -> str | None:
@@ -616,6 +704,16 @@ def build_match_fact_sheet(
             planes_killed=planes or None,
         )
 
+    # Own kills with battle-clock time (Tier A kill_feed) so the narrative can follow the real order.
+    # Indexed by victim *account* id only: vehicle ids live in a different id space.
+    own_kill_t: dict[int, int] = {}
+    if replay_results and replay_player:
+        for k in replay_results.get("kill_feed") or []:
+            if _safe_int(k.get("killer_db_id"), -1) == account_db_id:
+                victim = _safe_int(k.get("victim_account_db_id"), 0)
+                if victim:
+                    own_kill_t[victim] = _safe_int(k.get("t"), 0)
+
     # Per-victim interactions (from perspectives if available)
     dd_damage_dealt = 0
     dd_killed = 0
@@ -640,16 +738,22 @@ def build_match_fact_sheet(
             t_name = t_meta.display_name(lang) if t_meta else f"Ship-{tgt.get('ship_id')}"
             t_cls = t_meta.ship_type if t_meta else "Unknown"
             t_dmg = _safe_int(edge.get("damage_total"), 0)
+            if t_dmg <= 0 and not edge.get("killed"):
+                continue  # spotting-only edge: nothing to narrate
             if t_cls == "Destroyer":
                 dd_damage_dealt += t_dmg
                 if edge.get("killed"):
                     dd_killed += 1
+            # `tgt` was resolved through the roster's vehicle id; the kill is looked up by its account id.
+            kill_t = own_kill_t.get(_safe_int(tgt.get("account_db_id"), 0)) if edge.get("killed") else None
             add_ev(
                 "victim",
                 ship=t_name,
                 ship_class=t_cls,
                 damage=t_dmg,
                 killed=bool(edge.get("killed")),
+                kill_t_sec=kill_t,
+                kill_phase=battle_phase(kill_t, duration_sec, lang) if kill_t is not None else None,
                 citadels=edge.get("citadels"),
                 weapons=sorted((edge.get("damage_by_type") or {}).keys()),
             )
@@ -734,6 +838,21 @@ def build_match_fact_sheet(
             killer_ship=killer_ship,
             killer_weapon=_weapon_label(replay_player.get("killer_weapon"), lang),
         )
+
+    # Chronological arc of the subject's own key moments (kills, death, end) with phases.
+    if replay_results and replay_player and duration_sec > 0:
+        arc = build_battle_arc(
+            replay_results=replay_results,
+            replay_player=replay_player,
+            account_db_id=account_db_id,
+            ships_meta=ships_meta,
+            duration_sec=duration_sec,
+            outcome=str(match_doc.get("outcome") or "unknown"),
+            finish_reason=_finish_reason_label(battle_ctx.get("finish_reason"), lang),
+            lang=lang,
+        )
+        if arc:
+            add_ev("battle_arc", events=arc)
 
     # Utility evidence
     cap_pts = _safe_int(replay_player.get("capture_points") if replay_player else player_view.get("actual_capture_points"), 0)
