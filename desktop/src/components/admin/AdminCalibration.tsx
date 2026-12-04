@@ -25,6 +25,12 @@ const FACTOR_LABEL: Record<RatingFactorKey, [string, string]> = {
   T: ["承伤/存活", "Tanking"],
   A: ["防空", "Anti-air"],
 };
+const SOURCE_LABEL: Record<string, [string, string]> = {
+  wows_numbers_exact: ["精确期望值", "exact expected"],
+  tier_class_median: ["同级同类中位数", "tier/class median"],
+  prior_fallback: ["内置先验", "built-in prior"],
+  unknown: ["未知", "unknown"],
+};
 const TIER_LABEL: Record<string, [string, string]> = {
   replay_verified: ["回放", "Replay"],
   api_exact: ["API 单局", "API exact"],
@@ -113,12 +119,22 @@ export function AdminCalibration({
     | Record<ShipClass, ReturnType<typeof parseDraft>>
     | null, [draft]);
   const edited = useMemo(() => {
-    if (!draft || !data) return new Set<ShipClass>();
-    return new Set(CLASSES.filter((c) => KEYS.some((k) => Number(draft[c][k]) !== (data.current_weights[c]?.[k] ?? 0))));
-  }, [draft, data]);
-  const invalid = parsed ? CLASSES.some((c) => parsed[c].errors.size > 0 || parsed[c].sum <= 0) : true;
-  const paramsKey = JSON.stringify({ days, accountId: accountId ?? null, draft });
+    if (!draft || !data || !parsed) return new Set<ShipClass>();
+    return new Set(
+      CLASSES.filter(
+        (c) =>
+          parsed[c].errors.size > 0 ||
+          KEYS.some((k) => draft[c][k].trim() === "" || Number(draft[c][k]) !== (data.current_weights[c]?.[k] ?? 0))
+      )
+    );
+  }, [draft, data, parsed]);
+  const invalidClasses = parsed ? CLASSES.filter((c) => parsed[c].errors.size > 0 || parsed[c].sum <= 0) : [...CLASSES];
+  const invalid = invalidClasses.length > 0;
+  const paramsKey = JSON.stringify({ days, accountId: accountId ?? null, draft, refreshNonce });
   const stale = result !== null && result.key !== paramsKey;
+  useEffect(() => {
+    setRunError(null);
+  }, [paramsKey]);
 
   const run = async () => {
     if (!parsed || invalid || running) return;
@@ -198,7 +214,7 @@ export function AdminCalibration({
               <figcaption id="admin-calib-class" className="text-[12px] font-semibold mb-2">
                 {zh ? "各舰种平均评分（虚线 = 5.0）" : "Mean rating by class (dashed = 5.0)"}
                 <span className="sr-only">
-                  . {classRows.map((r) => `${r.label} ${r.mean ?? "—"} (${r.count})`).join(", ")}
+                  . {classRows.map((r) => `${r.label} ${r.mean?.toFixed(2) ?? "—"} (${r.count})`).join(", ")}
                 </span>
               </figcaption>
               <div className="h-[180px] w-full">
@@ -218,7 +234,8 @@ export function AdminCalibration({
               <figcaption id="admin-calib-hist" className="text-[12px] font-semibold mb-2">
                 {zh ? "评分分布（全部）" : "Rating distribution (all)"}
                 <span className="sr-only">
-                  . {zh ? "均值" : "mean"} {data.overall.mean ?? "—"}, {zh ? "中位数" : "median"} {data.overall.median ?? "—"}, n={data.overall.count}
+                  . {zh ? "均值" : "mean"} {data.overall.mean?.toFixed(2) ?? "—"}, {zh ? "中位数" : "median"} {data.overall.median?.toFixed(2) ?? "—"}, n={data.overall.count}
+                  {histRows.filter((h) => h.n > 0).map((h) => `; ${h.label}: ${h.n}`).join("")}
                 </span>
               </figcaption>
               <div className="h-[180px] w-full">
@@ -242,18 +259,18 @@ export function AdminCalibration({
                 <span className="ml-2 font-normal text-[var(--text-muted)]">
                   {zh ? "期望值来源：" : "Expected values: "}
                   {Object.entries(data.expected_source_mix)
-                    .map(([k, v]) => `${k} ${sourceTotal ? Math.round((v / sourceTotal) * 100) : 0}%`)
+                    .map(([k, v]) => `${SOURCE_LABEL[k] ? (zh ? SOURCE_LABEL[k][0] : SOURCE_LABEL[k][1]) : k} ${sourceTotal ? Math.round((v / sourceTotal) * 100) : 0}%`)
                     .join(" · ")}
                 </span>
               </caption>
               <thead>
                 <tr className="text-left text-[var(--text-muted)]">
-                  <th className="px-3.5 py-1.5 font-medium">{zh ? "舰种" : "Class"}</th>
-                  <th className="px-2 py-1.5 font-medium">{zh ? "来源" : "Tier"}</th>
-                  <th className="px-2 py-1.5 font-medium text-right">n</th>
-                  <th className="px-2 py-1.5 font-medium text-right">{zh ? "均值" : "Mean"}</th>
-                  <th className="px-2 py-1.5 font-medium text-right">{zh ? "中位数" : "Median"}</th>
-                  <th className="px-3.5 py-1.5 font-medium text-right">p10–p90</th>
+                  <th scope="col" className="px-3.5 py-1.5 font-medium">{zh ? "舰种" : "Class"}</th>
+                  <th scope="col" className="px-2 py-1.5 font-medium">{zh ? "来源" : "Tier"}</th>
+                  <th scope="col" className="px-2 py-1.5 font-medium text-right">n</th>
+                  <th scope="col" className="px-2 py-1.5 font-medium text-right">{zh ? "均值" : "Mean"}</th>
+                  <th scope="col" className="px-2 py-1.5 font-medium text-right">{zh ? "中位数" : "Median"}</th>
+                  <th scope="col" className="px-3.5 py-1.5 font-medium text-right">p10–p90</th>
                 </tr>
               </thead>
               <tbody>
@@ -286,7 +303,7 @@ export function AdminCalibration({
                     {CLASSES.map((c) => (
                       <option key={c} value={c}>
                         {zh ? CLASS_LABEL[c][0] : CLASS_LABEL[c][1]}
-                        {edited.has(c) ? " *" : ""}
+                        {invalidClasses.includes(c) ? (zh ? "（有误）" : " (invalid)") : edited.has(c) ? " *" : ""}
                       </option>
                     ))}
                   </select>
@@ -300,14 +317,14 @@ export function AdminCalibration({
                   {zh ? "恢复当前权重" : "Reset to current"}
                 </button>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-2">
                 {KEYS.map((k) => {
                   const bad = parsed[cls].errors.has(k);
                   const share = parsed[cls].sum > 0 && !bad ? (parsed[cls].values[k] / parsed[cls].sum) * 100 : null;
                   const inputId = `whatif-${cls}-${k}`;
                   return (
                     <div key={k} className="min-w-0">
-                      <label htmlFor={inputId} className="block text-[11px] text-[var(--text-muted)] truncate">
+                      <label htmlFor={inputId} className="block text-[11px] text-[var(--text-muted)] truncate" title={zh ? FACTOR_LABEL[k][0] : FACTOR_LABEL[k][1]}>
                         {zh ? FACTOR_LABEL[k][0] : FACTOR_LABEL[k][1]}
                       </label>
                       <input
@@ -318,14 +335,14 @@ export function AdminCalibration({
                         max={1}
                         className="field w-full num"
                         value={draft[cls][k]}
-                        aria-invalid={bad}
-                        aria-describedby={bad ? `${inputId}-err` : undefined}
+                        aria-invalid={bad || parsed[cls].sum <= 0}
+                        aria-describedby={[bad ? `${inputId}-err` : "", parsed[cls].sum <= 0 ? "whatif-sum" : ""].filter(Boolean).join(" ") || undefined}
                         onChange={(e) => setDraft((d) => (d ? { ...d, [cls]: { ...d[cls], [k]: e.target.value } } : d))}
                       />
                       <div className="text-[10.5px] num text-[var(--text-muted)]">
                         {bad ? (
                           <span id={`${inputId}-err`} className="text-[var(--danger)]">
-                            {zh ? "0–1 之间" : "0–1 only"}
+                            {draft[cls][k].trim() === "" ? (zh ? "必填" : "Required") : zh ? "0–1 之间" : "0–1 only"}
                           </span>
                         ) : (
                           `${share === null ? "—" : share.toFixed(0)}%`
@@ -336,9 +353,11 @@ export function AdminCalibration({
                 })}
               </div>
               <div className="flex items-center gap-2 flex-wrap text-[12px]">
-                <span className={parsed[cls].sum <= 0 ? "text-[var(--danger)]" : "text-[var(--text-muted)]"}>
+                <span id="whatif-sum" role="status" className={parsed[cls].sum <= 0 ? "text-[var(--danger)]" : "text-[var(--text-muted)]"}>
                   {zh ? "合计" : "Sum"} {parsed[cls].sum.toFixed(2)}
-                  {parsed[cls].sum <= 0 ? (zh ? "（必须大于 0）" : " (must be > 0)") : zh ? "（按比例归一化）" : " (normalised)"}
+                  {parsed[cls].sum <= 0
+                    ? zh ? "（必须大于 0）" : " (must be > 0)"
+                    : zh ? "（按比例归一化；API 单局行会把经验权重并入伤害）" : " (normalised; API rows move the XP weight into Damage)"}
                 </span>
                 {edited.size > 0 && (
                   <span className="text-[var(--text-muted)]">
@@ -346,7 +365,20 @@ export function AdminCalibration({
                     {[...edited].map((c) => (zh ? CLASS_LABEL[c][0] : CLASS_LABEL[c][1])).join(", ")}
                   </span>
                 )}
-                <button type="button" className="btn btn-primary ml-auto" onClick={() => void run()} disabled={invalid || running} aria-busy={running}>
+                {invalid && (
+                  <span id="whatif-invalid" className="text-[var(--danger)]">
+                    {zh ? "请先修正：" : "Fix: "}
+                    {invalidClasses.map((c) => (zh ? CLASS_LABEL[c][0] : CLASS_LABEL[c][1])).join(", ")}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary ml-auto"
+                  onClick={() => void run()}
+                  disabled={invalid || running}
+                  aria-busy={running}
+                  aria-describedby={invalid ? "whatif-invalid" : undefined}
+                >
                   {running ? (zh ? "计算中…" : "Running…") : zh ? "运行模拟" : "Run what-if"}
                 </button>
               </div>
@@ -357,7 +389,7 @@ export function AdminCalibration({
               )}
               {result && (
                 <div className={stale ? "opacity-50" : ""} data-testid="admin-whatif-result">
-                  <div className="text-[11.5px] text-[var(--text-muted)] mb-1">
+                  <div className="text-[11.5px] text-[var(--text-muted)] mb-1" aria-live="polite">
                     {stale
                       ? zh
                         ? "参数已更改，结果已过期，请重新运行。"
@@ -369,15 +401,24 @@ export function AdminCalibration({
                       (zh
                         ? ` ${result.body.unsupported_rows} 行含无法评估的因子权重，已忽略该部分。`
                         : ` ${result.body.unsupported_rows} rows had weight on factors with no stored ratio (ignored).`)}
+                    {result.body.incompatible_rows > 0 &&
+                      (zh
+                        ? ` ${result.body.incompatible_rows} 行由旧版评分模型计算，未参与对比。`
+                        : ` ${result.body.incompatible_rows} rows were rated by an earlier model revision and are excluded.`)}
+                    {result.body.unusable_rows > 0 &&
+                      (zh
+                        ? ` ${result.body.unusable_rows} 行在新权重下没有可用因子，已排除。`
+                        : ` ${result.body.unusable_rows} rows had no usable factor under these weights and are excluded.`)}
                   </div>
                   <table className="w-full text-[12px]">
+                    <caption className="sr-only">{zh ? "模拟结果（按舰种）" : "What-if result by class"}</caption>
                     <thead>
                       <tr className="text-left text-[var(--text-muted)]">
-                        <th className="py-1 font-medium">{zh ? "舰种" : "Class"}</th>
-                        <th className="py-1 font-medium text-right">n</th>
-                        <th className="py-1 font-medium text-right">{zh ? "当前均值（0–10）" : "Current mean (0–10)"}</th>
-                        <th className="py-1 font-medium text-right">{zh ? "模拟均值" : "Candidate mean"}</th>
-                        <th className="py-1 font-medium text-right">Δ</th>
+                        <th scope="col" className="py-1 font-medium">{zh ? "舰种" : "Class"}</th>
+                        <th scope="col" className="py-1 font-medium text-right">n</th>
+                        <th scope="col" className="py-1 font-medium text-right">{zh ? "当前均值（0–10）" : "Current mean (0–10)"}</th>
+                        <th scope="col" className="py-1 font-medium text-right">{zh ? "模拟均值" : "Candidate mean"}</th>
+                        <th scope="col" className="py-1 font-medium text-right">Δ</th>
                       </tr>
                     </thead>
                     <tbody>

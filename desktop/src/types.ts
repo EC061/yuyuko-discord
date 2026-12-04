@@ -719,6 +719,10 @@ export interface AdminWhatIfResponse {
   account_id: string | null;
   truncated: boolean;
   unsupported_rows: number;
+  /** Rows left with no usable weight under the candidate (excluded). */
+  unusable_rows: number;
+  /** Rows rated by an earlier model revision (excluded from the comparison). */
+  incompatible_rows: number;
   skipped_rows: number;
   by_class: Record<
     string,

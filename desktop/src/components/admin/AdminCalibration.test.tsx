@@ -20,7 +20,7 @@ const CAL: AdminCalibrationResponse = {
   current_weights: { Destroyer: W, Cruiser: W, Battleship: W, AirCarrier: W, Submarine: W },
 };
 const WHATIF: AdminWhatIfResponse = {
-  approximate: true, days: 30, account_id: null, truncated: false, unsupported_rows: 1, skipped_rows: 0,
+  approximate: true, days: 30, account_id: null, truncated: false, unsupported_rows: 1, unusable_rows: 0, incompatible_rows: 2, skipped_rows: 0,
   by_class: { Cruiser: { count: 2, current_mean: 4.4, candidate_mean: 5.1, current_median: 4.4, candidate_median: 5.0, delta_histogram: {} } },
 };
 
@@ -39,7 +39,7 @@ describe("AdminCalibration", () => {
     const t = screen.getByTestId("admin-calib-table");
     expect(within(t).getByText("API exact")).toBeTruthy();
     expect(within(t).getAllByText("4.40").length).toBe(2); // mean & median
-    expect(t.textContent).toContain("wows_numbers_exact 75%");
+    expect(t.textContent).toContain("exact expected 75%");
   });
 
   it("validates weights (NaN, empty, out of range, zero sum) and posts per-class drafts", async () => {
@@ -75,6 +75,7 @@ describe("AdminCalibration", () => {
     const res = screen.getByTestId("admin-whatif-result");
     expect(res.textContent).toContain("5.10");
     expect(res.textContent).toContain("1 rows had weight on factors");
+    expect(res.textContent).toContain("2 rows were rated by an earlier model revision");
     // Changing a weight marks the result stale
     fireEvent.change(screen.getByLabelText("Kills"), { target: { value: "0.1" } });
     expect(screen.getByText(/result is stale/)).toBeTruthy();
@@ -95,5 +96,65 @@ describe("AdminCalibration", () => {
     mount(empty);
     await act(async () => {});
     expect(screen.getByText("No v2 ratings in this window")).toBeTruthy();
+  });
+
+  it("days change refetches and stales a result; old responses and in-flight runs never overwrite", async () => {
+    let slowGet: (v: unknown) => void = () => {};
+    let n = 0;
+    const call = vi.fn((method: string, path: string, ..._r: unknown[]) => {
+      if (method === "POST") return Promise.resolve({ status: 200, ok: true, body: WHATIF });
+      n += 1;
+      if (n === 2) return new Promise((r) => (slowGet = r)); // days=7 load, resolved late
+      return Promise.resolve({ status: 200, ok: true, body: { ...CAL, overall: { ...dist, count: path.includes("days=90") ? 9 : 2 } } });
+    });
+    mount(call);
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Run what-if" }));
+    });
+    expect(screen.getByTestId("admin-whatif-result")).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: /Last/ }), { target: { value: "7" } });
+    await act(async () => {});
+    expect(call.mock.calls.some(([, p]) => String(p).includes("days=7"))).toBe(true);
+    fireEvent.change(screen.getByRole("combobox", { name: /Last/ }), { target: { value: "90" } });
+    await act(async () => {});
+    await act(async () => slowGet({ status: 200, ok: true, body: { ...CAL, overall: { ...dist, count: 7 } } }));
+    expect(screen.getByText(/n=9/)).toBeTruthy(); // the late days=7 response was dropped
+    expect(screen.getByText(/result is stale/)).toBeTruthy();
+  });
+
+  it("invalid field in another class blocks Run with a reason; per-class reset works for zero weights", async () => {
+    const zeroA = { ...CAL, current_weights: { ...CAL.current_weights, Submarine: { ...W, A: 0 } } };
+    const call = vi.fn().mockResolvedValue({ status: 200, ok: true, body: zeroA });
+    mount(call);
+    await act(async () => {});
+    fireEvent.change(screen.getByRole("combobox", { name: /Class/ }), { target: { value: "Submarine" } });
+    const reset = screen.getByRole("button", { name: "Reset to current" }) as HTMLButtonElement;
+    expect(reset.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Anti-air"), { target: { value: "" } });
+    expect(screen.getByText("Required")).toBeTruthy();
+    expect(reset.disabled).toBe(false);
+    fireEvent.change(screen.getByRole("combobox", { name: /Class/ }), { target: { value: "Cruiser" } });
+    const run = screen.getByRole("button", { name: "Run what-if" }) as HTMLButtonElement;
+    expect(run.disabled).toBe(true);
+    expect(screen.getByText(/Fix: Submarine/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: /Class/ }), { target: { value: "Submarine" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset to current" }));
+    expect((screen.getByLabelText("Anti-air") as HTMLInputElement).value).toBe("0");
+    expect(run.disabled).toBe(false);
+  });
+
+  it("a failed load shows an error with Retry", async () => {
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 500, ok: false, body: { detail: "boom" } })
+      .mockResolvedValueOnce({ status: 200, ok: true, body: CAL });
+    mount(call);
+    await act(async () => {});
+    expect(screen.getByRole("alert").textContent).toContain("boom");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Retry/ }));
+    });
+    expect(screen.getByTestId("admin-calib-table")).toBeTruthy();
   });
 });

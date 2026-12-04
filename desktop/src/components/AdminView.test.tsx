@@ -44,6 +44,10 @@ function route(overviewStatus = 200, summaryStatus = 200) {
     }
     if (path.includes("/matches")) return { status: 200, ok: true, body: { matches: [], next_cursor: null } };
     if (path.startsWith("/api/v1/admin/audit")) return { status: 200, ok: true, body: { logs: [] } };
+    if (path.startsWith("/api/v1/admin/rating/calibration")) {
+      const d = { count: 0, mean: null, median: null, p10: null, p90: null, histogram: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+      return { status: 200, ok: true, body: { days: 30, account_id: null, since: 0, until: 1, truncated: false, overall: d, by_class: {}, by_class_tier: [], expected_source_mix: {}, factor_keys: [], current_weights: {} } };
+    }
     if (path.startsWith("/api/v1/admin/stats/overview")) {
       return overviewStatus === 200
         ? { status: 200, ok: true, body: OVERVIEW }
@@ -231,5 +235,21 @@ describe("AdminView tabs", () => {
     });
     expect(screen.getByTestId("admin-player-filter").textContent).toContain("Captain");
     spy.mockRestore();
+  });
+
+  it("Calibration tab follows the player filter and the header Refresh", async () => {
+    localStorage.setItem("yuyuko.admin.playerFilter.admin", JSON.stringify({ account_id: "u1" }));
+    route();
+    render(<AdminView lang="en" account={ACCOUNT} onRefreshAccount={async () => {}} onForbidden={() => {}} />);
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /Rating calibration/ }));
+    });
+    const calls = () => vi.mocked(apiRequest).mock.calls.map(([, p]) => String(p)).filter((p) => p.includes("/rating/calibration"));
+    expect(calls()).toEqual(["/api/v1/admin/rating/calibration?days=30&account_id=u1"]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    });
+    expect(calls().length).toBe(2);
   });
 });

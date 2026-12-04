@@ -163,7 +163,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
   const [playersNonce, setPlayersNonce] = useState(0);
   const [calibNonce, setCalibNonce] = useState(0);
   const [selectedPlayer, setSelectedPlayer] = useState<{ account_id: string; label: string } | null>(null);
-  // Global player filter: scopes Overview, Players, Users & Auth and Audit Log. Persisted per admin
+  // Global player filter: scopes Overview, Players, Rating calibration, Users & Auth and Audit Log. Persisted per admin
   // (account id only — the label, which may be an email, is fetched again on restore).
   const filterKey = `yuyuko.admin.playerFilter.${account.id}`;
   const [playerFilter, setPlayerFilterState] = useState<{ account_id: string; label: string } | null>(() => {

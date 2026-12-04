@@ -755,26 +755,15 @@ CALIBRATION_DOC_CAP = 3000
 _CLASSES = ("Destroyer", "Cruiser", "Battleship", "AirCarrier", "Submarine")
 
 
-def _all_players(players_json: Any, shared_blob: Any, has_shared: bool) -> list[dict[str, Any]]:
-    decoded = decode_history(players_json)
-    if not has_shared:
-        return [p for p in decoded if isinstance(p, dict)]
-    shared = decode_history(shared_blob) if shared_blob is not None else []
-    out = []
-    for idx, loc in decoded:
-        if not isinstance(loc, dict):
-            continue
-        out.append({**shared[idx], **loc} if isinstance(idx, int) and 0 <= idx < len(shared) else loc)
-    return out
-
-
 def calibration_rows(
     accounts_repo: Any, *, days: int, account_id: str | None = None, now: int | None = None
 ) -> dict[str, Any]:
     """Exact v2-rated player rows in the window, one per (battle, player), replay-verified copies preferred.
 
-    Identity: (realm, arena, account) for replay-backed docs; else (realm, correlation_key, account or
-    nickname+ship). With `account_id`, only that owner's own `is_self` rows.
+    Only the owner-local payload is decoded (ratings & breakdowns are never in the shared replay blob).
+    Identity: (realm, arena, account) — API-only copies whose (realm, correlation_key) maps to exactly one
+    replay arena join that arena; else (realm, correlation_key, account or nickname+ship). With
+    `account_id`, only that owner's own `is_self` rows. Rows are compact (numbers only).
     """
     db = accounts_repo.db
     until = int(now if now is not None else time.time())
@@ -782,23 +771,35 @@ def calibration_rows(
     owner_sql = " AND owner_account_id = ?" if account_id else ""
     rows = db.query(
         f"""
-        SELECT id, realm, correlation_key, coverage_json, players_json, shared_players_key IS NOT NULL AS has_shared,
-               (SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared
+        SELECT id, realm, correlation_key, coverage_json, players_json, shared_players_key IS NOT NULL AS has_shared
         FROM live_matches WHERE started_at >= ? AND started_at < ?{owner_sql}
         ORDER BY started_at DESC, id DESC LIMIT ?
         """,
         [since, until, *([account_id] if account_id else []), CALIBRATION_DOC_CAP + 1],
     )
     truncated = len(rows) > CALIBRATION_DOC_CAP
-    best: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for r in rows[:CALIBRATION_DOC_CAP]:
-        cov = json.loads(r["coverage_json"] or "{}")
+    rows = rows[:CALIBRATION_DOC_CAP]
+
+    def arena_of(cov: dict[str, Any]) -> int:
         try:
-            arena = int(cov.get("replay_arena_unique_id") or 0)
+            return int(cov.get("replay_arena_unique_id") or 0)
         except (TypeError, ValueError):
-            arena = 0
+            return 0
+
+    covs = [json.loads(r["coverage_json"] or "{}") for r in rows]
+    aliases: dict[tuple[str, str], set[int]] = {}
+    for r, cov in zip(rows, covs, strict=True):
+        if (arena := arena_of(cov)) > 0:
+            aliases.setdefault((str(r["realm"] or "").lower(), str(r["correlation_key"] or r["id"])), set()).add(arena)
+
+    best: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for r, cov in zip(rows, covs, strict=True):
         realm = str(r["realm"] or "").lower()
-        for p in _all_players(r["players_json"], r["shared"], bool(r["has_shared"])):
+        corr = str(r["correlation_key"] or r["id"])
+        arena = arena_of(cov)
+        if arena <= 0 and len(aliases.get((realm, corr), ())) == 1:
+            arena = next(iter(aliases[(realm, corr)]))
+        for p in _local_players(r["players_json"], bool(r["has_shared"])):
             if account_id and not p.get("is_self"):
                 continue
             bd = p.get("actual_breakdown") or {}
@@ -807,14 +808,25 @@ def calibration_rows(
                 continue
             acc = int(p.get("account_id") or 0)
             ident: tuple[Any, ...] = (acc,) if acc > 0 else (str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0))
-            key = ("arena", realm, arena, *ident) if arena > 0 else ("corr", realm, str(r["correlation_key"] or r["id"]), *ident)
+            key = ("arena", realm, arena, *ident) if arena > 0 else ("corr", realm, corr, *ident)
+            ratios: dict[str, float] = {}
+            stored_w: dict[str, float] = {}
+            for f in bd.get("factors") or []:
+                if not isinstance(f, dict):
+                    continue
+                k = str(f.get("key"))
+                if (rv := _num(f.get("ratio"))) is not None:
+                    ratios[k] = rv
+                if (wv := _num(f.get("weight"))) is not None:
+                    stored_w[k] = wv
             row = {
                 "ship_type": str(p.get("ship_type") or "Unknown"),
                 "signal_tier": str(bd.get("signal_tier") or ""),
                 "expected_source": str(bd.get("expected_source") or ""),
                 "expected_fallback": bool(bd.get("expected_fallback")),
                 "rating": rating,
-                "factors": [f for f in (bd.get("factors") or []) if isinstance(f, dict)],
+                "ratios": ratios,
+                "weights": stored_w,
                 "win_adjustment": _num(bd.get("win_adjustment")) or 0.0,
                 "team_damage_penalty": _num(bd.get("team_damage_penalty")) or 0.0,
             }
@@ -889,7 +901,8 @@ def validate_weights(raw: Any) -> dict[str, dict[str, float]]:
         vals: dict[str, float] = {}
         for k in V2_FACTOR_KEYS:
             v = w.get(k, 0.0)
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not (0.0 <= float(v) <= 1.0):
+            # Range check before float(): a huge JSON integer must be a 422, not an OverflowError.
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not (0 <= v <= 1):
                 raise ValueError(f"invalid_weight:{cls}.{k}")
             vals[k] = float(v)
         if sum(vals.values()) <= 0:
@@ -898,46 +911,67 @@ def validate_weights(raw: Any) -> dict[str, dict[str, float]]:
     return out
 
 
+def _row_context(r: dict[str, Any], base_cls: dict[str, float]) -> tuple[bool, bool | None, bool]:
+    """(tier_a, match_has_carriers, has_objectives) recovered from a stored row's factor set.
+
+    A missing factor only proves "inactive" when the class's default weight for it is positive.
+    """
+    ratios = r["ratios"]
+    tier_a = r["signal_tier"] == "replay_verified"
+    carriers: bool | None = None
+    if "A" not in ratios and base_cls.get("A", 0.0) > 0:
+        carriers = False
+    has_obj = "O" in ratios or base_cls.get("O", 0.0) <= 0  # unknown when default O is 0: don't infer "none"
+    return tier_a, carriers, has_obj
+
+
 def whatif(data: dict[str, Any], weights: dict[str, dict[str, float]]) -> dict[str, Any]:
     """Re-score stored rows with candidate class weights using the production weighting & score curve.
 
-    Approximate: uses each row's stored factor ratios (3 dp). A candidate weight on a factor the row
-    has no stored ratio for (it had zero weight when rated) can't be evaluated and is ignored; such
-    rows are counted in `unsupported_rows`.
+    Approximate: uses each row's stored factor ratios (3 dp). Rows whose stored effective weights don't
+    match what today's model would apply with the default class weights were rated by an earlier model
+    revision and are excluded (`incompatible_rows`). A candidate weight on a factor that the row has no
+    stored ratio for (and that the model wouldn't have zeroed anyway) is ignored and counted in
+    `unsupported_rows`; rows left with no usable weight are excluded (`unusable_rows`).
     """
     from wows_bot.services.rating import (
+        V2_FACTOR_KEYS,
         v2_class_weights,
         v2_composite_to_score,
         v2_effective_weights,
     )
 
     per_class: dict[str, dict[str, list[float]]] = {}
-    unsupported = 0
-    skipped = 0
+    unsupported = unusable = incompatible = skipped = 0
     for r in data["rows"]:
         cls = r["ship_type"]
         if cls not in weights:
             continue
-        ratios = {str(f.get("key")): _num(f.get("ratio")) for f in r["factors"]}
-        ratios = {k: v for k, v in ratios.items() if v is not None}
+        ratios = r["ratios"]
         if not ratios:
             skipped += 1
             continue
         base_cls = v2_class_weights(cls)
-        tier_a = r["signal_tier"] == "replay_verified"
-        carriers = False if ("A" not in ratios and base_cls.get("A", 0.0) > 0) else None
-        eff = v2_effective_weights(
-            weights[cls],
-            tier_a=tier_a,
-            used_fallback=r["expected_fallback"],
-            match_has_carriers=carriers,
-            has_objectives="O" in ratios,
-        )
-        if any(w > 0 and k not in ratios for k, w in eff.items()):
+        tier_a, carriers, has_obj = _row_context(r, base_cls)
+        ctx = dict(tier_a=tier_a, used_fallback=r["expected_fallback"], match_has_carriers=carriers, has_objectives=has_obj)
+        # Comparable cohort only: today's model with default weights must reproduce the stored weights.
+        expected = v2_effective_weights(base_cls, **ctx)
+        if any(abs(expected.get(k, 0.0) - r["weights"].get(k, 0.0)) > 0.002 for k in V2_FACTOR_KEYS):
+            incompatible += 1
+            continue
+        eff = v2_effective_weights(weights[cls], **ctx)
+        missing = [k for k, w in eff.items() if w > 0 and k not in ratios]
+        if missing:
             unsupported += 1
             present = {k: w for k, w in eff.items() if k in ratios}
             total = sum(present.values())
-            eff = {k: (w / total if total > 0 else 0.0) for k, w in present.items()}
+            if total <= 0:
+                unusable += 1
+                continue
+            eff = {k: w / total for k, w in present.items()}
+        if sum(w for k, w in eff.items() if k in ratios) <= 0:
+            unusable += 1
+            continue
         weighted = sum(eff.get(k, 0.0) * ratios[k] for k in ratios)
         cand = v2_composite_to_score(max(0.0, weighted + r["win_adjustment"] - r["team_damage_penalty"]))
         bucket = per_class.setdefault(cls, {"current": [], "candidate": [], "delta": []})
@@ -973,6 +1007,8 @@ def whatif(data: dict[str, Any], weights: dict[str, dict[str, float]]) -> dict[s
         "until": data["until"],
         "truncated": data["truncated"],
         "unsupported_rows": unsupported,
+        "unusable_rows": unusable,
+        "incompatible_rows": incompatible,
         "skipped_rows": skipped,
         "by_class": result,
     }

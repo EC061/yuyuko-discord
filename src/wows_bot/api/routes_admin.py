@@ -23,6 +23,15 @@ def admin_cache(container: ApiContainer) -> admin_stats.TTLCache:
     return cache
 
 
+def calibration_cache(container: ApiContainer) -> admin_stats.TTLCache:
+    """Small separate cache for calibration row sets (each can hold thousands of rows)."""
+    cache = container.__dict__.get("_admin_calibration_cache")
+    if cache is None:
+        cache = admin_stats.TTLCache(ttl_seconds=60.0, max_entries=6)
+        container.__dict__["_admin_calibration_cache"] = cache
+    return cache
+
+
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
@@ -177,7 +186,7 @@ async def _calibration_data(container: ApiContainer, days: int, account_id: str 
     def compute() -> dict[str, Any]:
         return admin_stats.calibration_rows(container.accounts, days=days, account_id=account_id)
 
-    return await admin_cache(container).get_or_compute(("calibration_rows", days, account_id or ""), compute)
+    return await calibration_cache(container).get_or_compute(("calibration_rows", days, account_id or ""), compute)
 
 
 @router.get("/rating/calibration")
@@ -203,12 +212,13 @@ async def admin_rating_whatif(
 ) -> dict[str, Any]:
     """Approximate re-score of the same rows with candidate class weights (no model change)."""
     _no_store(response)
-    if not container.auth.rate_limiter.allow(f"admin_whatif:{admin.id}", limit=30, window_seconds=3600):
-        raise HTTPException(status_code=429, detail="whatif_quota_exceeded")
+    # Validate first: malformed candidates must not spend the quota.
     try:
         weights = admin_stats.validate_weights(body.weights)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+    if not container.auth.rate_limiter.allow(f"admin_whatif:{admin.id}", limit=30, window_seconds=3600):
+        raise HTTPException(status_code=429, detail="whatif_quota_exceeded")
     data = await _calibration_data(container, body.days, body.account_id)
     result = await asyncio.to_thread(admin_stats.whatif, data, weights)
     return {"days": body.days, "account_id": body.account_id, **result}
