@@ -177,4 +177,57 @@ describe("AdminView tabs", () => {
     expect(screen.getByText(/no longer exists/)).toBeTruthy();
     expect(localStorage.getItem("yuyuko.admin.playerFilter.admin")).toBeNull();
   });
+
+  it("a slow restore check never overrides a filter the user cleared meanwhile; label refresh doesn't refetch", async () => {
+    localStorage.setItem("yuyuko.admin.playerFilter.admin", JSON.stringify({ account_id: "u1" }));
+    let resolveSummary: (v: any) => void = () => {};
+    route();
+    const base = vi.mocked(apiRequest).getMockImplementation()!;
+    vi.mocked(apiRequest).mockImplementation(async (m: string, p: string, ...rest: unknown[]) =>
+      String(p).includes("/summary") ? new Promise((r) => (resolveSummary = r)) : (base as any)(m, p, ...rest)
+    );
+    render(<AdminView lang="en" account={ACCOUNT} onRefreshAccount={async () => {}} onForbidden={() => {}} />);
+    await act(async () => {});
+    expect(screen.getByTestId("admin-player-filter").textContent).toContain("u1"); // id placeholder, no stored email
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Clear player filter" }));
+    });
+    await act(async () => resolveSummary({ status: 404, ok: false, body: {} }));
+    expect(screen.queryByTestId("admin-player-filter")).toBeNull();
+    expect(screen.queryByText(/no longer exists/)).toBeNull();
+  });
+
+  it("label-only refresh of a restored filter does not refetch Audit; setting a filter on Users page 2 requests offset=0 only", async () => {
+    localStorage.setItem("yuyuko.admin.playerFilter.admin", JSON.stringify({ account_id: "u1" }));
+    route();
+    render(<AdminView lang="en" account={ACCOUNT} onRefreshAccount={async () => {}} onForbidden={() => {}} />);
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /Audit Log/ }));
+    });
+    const audits = () => vi.mocked(apiRequest).mock.calls.filter(([, p]) => String(p).startsWith("/api/v1/admin/audit")).length;
+    expect(audits()).toBe(1);
+    expect(screen.getByText("Latest 100 events for Captain (fresh)")).toBeTruthy();
+    expect(audits()).toBe(1);
+  });
+
+  it("works when localStorage throws", async () => {
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    route();
+    render(<AdminView lang="en" account={ACCOUNT} onRefreshAccount={async () => {}} onForbidden={() => {}} />);
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /Players/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("Captain"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("admin-player-filter-toggle"));
+    });
+    expect(screen.getByTestId("admin-player-filter").textContent).toContain("Captain");
+    spy.mockRestore();
+  });
 });

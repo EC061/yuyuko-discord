@@ -312,14 +312,18 @@ export function AdminPlayers({
                   <button
                     type="button"
                     className="btn ml-auto"
-                    aria-pressed={filterId === selectedId}
                     data-testid="admin-player-filter-toggle"
                     onClick={() =>
                       filterId === selectedId
                         ? onFilter(null)
                         : onFilter({
                             account_id: selectedId,
-                            label: stats?.account.display_name || stats?.account.email || selectedLabel || selectedId,
+                            label:
+                              stats?.account.display_name ||
+                              stats?.account.email ||
+                              stats?.account.discord_username ||
+                              selectedLabel ||
+                              selectedId,
                           })
                     }
                   >

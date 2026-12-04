@@ -475,8 +475,16 @@ def test_player_filter_endpoints(tmp_path: Path) -> None:
 
         s = client.get(f"/api/v1/admin/players/{u.id}/summary", headers=h)
         assert s.status_code == 200 and s.headers["cache-control"] == "no-store"
-        assert s.json()["label"] == "Captain" and s.json()["bindings"][0]["nickname"] == "SeaWolf"
-        assert client.get("/api/v1/admin/players/gone/summary", headers=h).status_code == 404
+        assert s.json() == {
+            "account_id": u.id,
+            "label": "Captain",
+            "bindings": [{"realm": "na", "account_id": 1001, "nickname": "SeaWolf"}],
+        }
+        gone = client.get("/api/v1/admin/players/gone/summary", headers=h)
+        assert gone.status_code == 404 and gone.headers["cache-control"] == "no-store"
+        for path in ("/api/v1/admin/accounts?account_id=", "/api/v1/admin/audit?account_id=",
+                     "/api/v1/admin/stats/overview?account_id="):
+            assert client.get(path, headers=h).status_code == 422, path
         assert client.get(f"/api/v1/admin/players/{u.id}/summary", headers=uh).status_code == 403
         # Identity lookup is not audited
         assert not [x for x in container.accounts.list_audit_logs(account_id=u.id) if x["action"] == "admin_view_player"]
@@ -489,9 +497,11 @@ def test_player_filter_endpoints(tmp_path: Path) -> None:
         assert none["accounts"] == [] and none["total"] == 0
         assert other.id in [a["id"] for a in all_rows["accounts"]]
 
-        # Audit Log filtered by the player finds admin views of that player
+        # Audit Log filtered by the player finds admin views of that player, and only that player
         client.get(f"/api/v1/admin/players/{u.id}/stats", headers=h)
+        client.get(f"/api/v1/admin/players/{other.id}/stats", headers=h)
         logs = client.get(f"/api/v1/admin/audit?account_id={u.id}", headers=h).json()["logs"]
         assert any(x["action"] == "admin_view_player" and x["detail"]["by"] == admin.id for x in logs)
+        assert all(x["account_id"] == u.id for x in logs)
     finally:
         dbm.close()

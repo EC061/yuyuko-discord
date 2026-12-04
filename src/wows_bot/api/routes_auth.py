@@ -521,7 +521,7 @@ async def admin_list_accounts(
     auth_type: str = Query(default="all", pattern="^(all|discord|email)$"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-    account_id: str | None = Query(default=None, max_length=64),
+    account_id: str | None = Query(default=None, min_length=1, max_length=64),
     _: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
@@ -689,7 +689,7 @@ async def admin_delete_invite(
 async def admin_list_audit(
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    account_id: str | None = Query(default=None, max_length=64),
+    account_id: str | None = Query(default=None, min_length=1, max_length=64),
     _: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:

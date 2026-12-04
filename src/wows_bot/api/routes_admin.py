@@ -46,7 +46,7 @@ def _health(container: ApiContainer) -> dict[str, Any]:
 async def admin_stats_overview(
     response: Response,
     window: str = Query(default="7d", pattern="^(24h|7d|30d)$"),
-    account_id: str | None = Query(default=None, max_length=64),
+    account_id: str | None = Query(default=None, min_length=1, max_length=64),
     _: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
@@ -153,6 +153,8 @@ async def admin_player_summary(
     try:
         scope = await asyncio.to_thread(admin_stats.owner_scope, container.accounts, account_id)
     except KeyError:
-        raise HTTPException(status_code=404, detail="account_not_found") from None
+        raise HTTPException(
+            status_code=404, detail="account_not_found", headers={"Cache-Control": "no-store"}
+        ) from None
     assert scope is not None
     return {"account_id": scope["account_id"], "label": scope["label"], "bindings": scope["bindings"]}

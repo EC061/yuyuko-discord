@@ -1075,6 +1075,7 @@ export const App: React.FC = () => {
           )}
           {tab === "admin" && account.is_admin && (
             <AdminView
+              key={account.id}
               lang={lang}
               account={account}
               onRefreshAccount={loadAccountAndHistory}
