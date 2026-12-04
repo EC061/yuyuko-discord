@@ -168,6 +168,7 @@ class AccountsRepository:
         pending_only: bool = False,
         limit: int = 50,
         offset: int = 0,
+        account_id: str | None = None,
     ) -> tuple[list[AppAccount], int, dict[str, int]]:
         """Paginated admin listing with server-side search/filter and global COUNT stats."""
         now = int(time.time())
@@ -186,6 +187,10 @@ class AccountsRepository:
             clauses.append("discord_user_id IS NOT NULL")
         elif auth_type == "email":
             clauses.append("email IS NOT NULL AND password_hash IS NOT NULL")
+
+        if account_id:
+            clauses.append("id = ?")
+            params.append(account_id)
 
         q = search.strip()
         if q:

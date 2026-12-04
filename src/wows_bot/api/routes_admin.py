@@ -139,3 +139,20 @@ async def admin_player_matches(
         raise HTTPException(status_code=404, detail="account_not_found") from None
     await asyncio.to_thread(_audit_view, container, admin, account_id, "matches", {"page": before_id is not None})
     return data
+
+
+@router.get("/players/{account_id}/summary")
+async def admin_player_summary(
+    account_id: str,
+    response: Response,
+    _: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Identity only (label + bindings) to restore a saved player filter; not audited, no statistics."""
+    _no_store(response)
+    try:
+        scope = await asyncio.to_thread(admin_stats.owner_scope, container.accounts, account_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="account_not_found") from None
+    assert scope is not None
+    return {"account_id": scope["account_id"], "label": scope["label"], "bindings": scope["bindings"]}

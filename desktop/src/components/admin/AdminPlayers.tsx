@@ -33,6 +33,8 @@ export function AdminPlayers({
   selectedId,
   selectedLabel,
   onSelect,
+  filterId,
+  onFilter,
 }: {
   lang: Lang;
   call: AdminCall;
@@ -42,6 +44,9 @@ export function AdminPlayers({
   /** Label of the selection, shown while its stats load. */
   selectedLabel?: string | null;
   onSelect: (p: { account_id: string; label: string } | null) => void;
+  /** Current global player filter (PR 3) and its setter. */
+  filterId?: string | null;
+  onFilter?: (p: { account_id: string; label: string } | null) => void;
 }) {
   const zh = lang === "zh";
   const { tokens } = useTheme();
@@ -303,7 +308,27 @@ export function AdminPlayers({
                     </div>
                   )}
                 </div>
-                <div className="ml-auto inline-flex rounded-[6px] border border-[var(--border-color)] overflow-hidden" role="group" aria-label={zh ? "时间范围" : "Time window"}>
+                {onFilter && (
+                  <button
+                    type="button"
+                    className="btn ml-auto"
+                    aria-pressed={filterId === selectedId}
+                    data-testid="admin-player-filter-toggle"
+                    onClick={() =>
+                      filterId === selectedId
+                        ? onFilter(null)
+                        : onFilter({
+                            account_id: selectedId,
+                            label: stats?.account.display_name || stats?.account.email || selectedLabel || selectedId,
+                          })
+                    }
+                  >
+                    {filterId === selectedId
+                      ? zh ? "取消全局筛选" : "Stop filtering"
+                      : zh ? "按此玩家筛选全部标签页" : "Filter all tabs by this player"}
+                  </button>
+                )}
+                <div className={`${onFilter ? "" : "ml-auto "}inline-flex rounded-[6px] border border-[var(--border-color)] overflow-hidden`} role="group" aria-label={zh ? "时间范围" : "Time window"}>
                   {windows.map(([id, label]) => (
                     <button
                       key={id}

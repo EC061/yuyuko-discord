@@ -459,3 +459,39 @@ def test_shared_roster_rows_merge_public_facts_without_earnings(tmp_path: Path) 
         assert st["battles"] == 4 and "999999" not in json.dumps(st) and "999999" not in json.dumps(page)
     finally:
         dbm.close()
+
+
+# ---------------------------------------------------------------- PR 3: global player filter
+
+
+def test_player_filter_endpoints(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        admin, u = _seed_players(container)
+        other = container.accounts.create_email_account(email="z@example.com", password_hash="h", display_name="Z",
+                                                        is_approved=True, email_verified=True)
+        h = {"Authorization": f"Bearer {container.auth.issue_access_token(admin)}"}
+        uh = {"Authorization": f"Bearer {container.auth.issue_access_token(u)}"}
+
+        s = client.get(f"/api/v1/admin/players/{u.id}/summary", headers=h)
+        assert s.status_code == 200 and s.headers["cache-control"] == "no-store"
+        assert s.json()["label"] == "Captain" and s.json()["bindings"][0]["nickname"] == "SeaWolf"
+        assert client.get("/api/v1/admin/players/gone/summary", headers=h).status_code == 404
+        assert client.get(f"/api/v1/admin/players/{u.id}/summary", headers=uh).status_code == 403
+        # Identity lookup is not audited
+        assert not [x for x in container.accounts.list_audit_logs(account_id=u.id) if x["action"] == "admin_view_player"]
+
+        all_rows = client.get("/api/v1/admin/accounts", headers=h).json()
+        one = client.get(f"/api/v1/admin/accounts?account_id={u.id}", headers=h).json()
+        assert [a["id"] for a in one["accounts"]] == [u.id] and one["total"] == 1
+        assert one["stats"] == all_rows["stats"]  # header stats stay global
+        none = client.get(f"/api/v1/admin/accounts?account_id={u.id}&search=nomatch", headers=h).json()
+        assert none["accounts"] == [] and none["total"] == 0
+        assert other.id in [a["id"] for a in all_rows["accounts"]]
+
+        # Audit Log filtered by the player finds admin views of that player
+        client.get(f"/api/v1/admin/players/{u.id}/stats", headers=h)
+        logs = client.get(f"/api/v1/admin/audit?account_id={u.id}", headers=h).json()["logs"]
+        assert any(x["action"] == "admin_view_player" and x["detail"]["by"] == admin.id for x in logs)
+    finally:
+        dbm.close()

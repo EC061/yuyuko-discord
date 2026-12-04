@@ -160,6 +160,30 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [playersNonce, setPlayersNonce] = useState(0);
   const [selectedPlayer, setSelectedPlayer] = useState<{ account_id: string; label: string } | null>(null);
+  // Global player filter: scopes Overview, Players, Users & Auth and Audit Log. Persisted per admin.
+  const filterKey = `yuyuko.admin.playerFilter.${account.id}`;
+  const [playerFilter, setPlayerFilterState] = useState<{ account_id: string; label: string } | null>(() => {
+    try {
+      const raw = window.localStorage.getItem(`yuyuko.admin.playerFilter.${account.id}`);
+      const v = raw ? JSON.parse(raw) : null;
+      return v && typeof v.account_id === "string" ? { account_id: v.account_id, label: String(v.label ?? v.account_id) } : null;
+    } catch {
+      return null;
+    }
+  });
+  const setPlayerFilter = useCallback(
+    (f: { account_id: string; label: string } | null) => {
+      setPlayerFilterState(f);
+      if (f) setSelectedPlayer(f);
+      try {
+        if (f) window.localStorage.setItem(filterKey, JSON.stringify(f));
+        else window.localStorage.removeItem(filterKey);
+      } catch {
+        // storage unavailable: the filter just won't persist
+      }
+    },
+    [filterKey]
+  );
   const tabRefs = useRef<Partial<Record<SubTab, HTMLButtonElement | null>>>({});
   const selectTab = useCallback((id: SubTab, focus = false) => {
     setSub(id);
@@ -230,6 +254,38 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
     return () => window.clearTimeout(t);
   }, [searchInput]);
 
+  // A filter (incl. one restored at mount) also selects that player in the Players tab.
+  useEffect(() => {
+    if (playerFilter) setSelectedPlayer((cur) => (cur?.account_id === playerFilter.account_id ? cur : playerFilter));
+  }, [playerFilter]);
+
+  // Filter change: back to page 1 of Users.
+  useEffect(() => {
+    setOffset(0);
+  }, [playerFilter?.account_id]);
+
+  // A restored filter only has an id: refresh its label, and drop it if the account is gone.
+  const restoredCheckedRef = useRef(false);
+  useEffect(() => {
+    if (restoredCheckedRef.current || !playerFilter) return;
+    restoredCheckedRef.current = true;
+    const target = playerFilter.account_id;
+    void (async () => {
+      const res = await call<{ account_id: string; label: string }>(
+        "GET",
+        `/api/v1/admin/players/${encodeURIComponent(target)}/summary`
+      );
+      if (!mountedRef.current || !res) return;
+      if (res.status === 404) {
+        setPlayerFilter(null);
+        setNotice({ kind: "error", text: zh ? "已保存的玩家筛选对应账号不存在，已清除。" : "The saved player filter's account no longer exists; cleared." });
+      } else if (res.ok && res.body?.label) {
+        setPlayerFilter({ account_id: target, label: res.body.label });
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, for the filter restored at mount
+  }, []);
+
   const loadUsers = useCallback(async () => {
     const id = ++usersReqRef.current;
     setUsersLoading(true);
@@ -241,6 +297,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         offset: String(offset),
       });
       if (search) qs.set("search", search);
+      if (playerFilter) qs.set("account_id", playerFilter.account_id);
       const res = await call<AdminAccountsResponse>("GET", `/api/v1/admin/accounts?${qs.toString()}`);
       if (id !== usersReqRef.current || !mountedRef.current || !res) return;
       if (res.ok) {
@@ -263,7 +320,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
     } finally {
       if (id === usersReqRef.current && mountedRef.current) setUsersLoading(false);
     }
-  }, [authFilter, call, offset, search, statusFilter]);
+  }, [authFilter, call, offset, search, statusFilter, playerFilter]);
 
   useEffect(() => {
     void loadUsers();
@@ -573,14 +630,16 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
     const id = ++auditReqRef.current;
     setAuditLoading(true);
     try {
-      const res = await call<{ logs: AdminAuditLogItem[] }>("GET", "/api/v1/admin/audit?limit=100");
+      const qs = new URLSearchParams({ limit: "100" });
+      if (playerFilter) qs.set("account_id", playerFilter.account_id);
+      const res = await call<{ logs: AdminAuditLogItem[] }>("GET", `/api/v1/admin/audit?${qs.toString()}`);
       if (id !== auditReqRef.current || !res || !mountedRef.current) return;
       if (res.ok) setAudit(Array.isArray(res.body?.logs) ? res.body.logs : []);
       else setNotice({ kind: "error", text: errorDetail(res.body, res.status, zh) });
     } finally {
       if (id === auditReqRef.current && mountedRef.current) setAuditLoading(false);
     }
-  }, [call]);
+  }, [call, playerFilter]);
 
   useEffect(() => {
     if (sub === "invites") void loadInvites();
@@ -624,6 +683,20 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
           <h1 data-tauri-drag-region className="text-[20px] font-semibold tracking-tight leading-tight">
             {zh ? "管理后台" : "Admin Console"}
           </h1>
+          {playerFilter && (
+            <span className="chip chip-neutral inline-flex items-center gap-1.5 mr-auto" data-testid="admin-player-filter">
+              {zh ? "筛选玩家：" : "Player filter: "}
+              <b className="text-[var(--accent-text)]">{playerFilter.label}</b>
+              <button
+                type="button"
+                onClick={() => setPlayerFilter(null)}
+                className="cursor-pointer opacity-70 hover:opacity-100"
+                aria-label={zh ? "清除玩家筛选" : "Clear player filter"}
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          )}
           <button type="button" className="btn" onClick={refreshAll} disabled={usersLoading}>
             <RefreshCw className={`w-3.5 h-3.5 ${usersLoading ? "animate-spin" : ""}`} />
             {zh ? "刷新" : "Refresh"}
@@ -716,7 +789,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         {/* ---------------- Overview (kept mounted once visited) ---------------- */}
         {visited.has("overview") && (
           <div role="tabpanel" id="admin-panel-overview" aria-labelledby="admin-tab-overview" hidden={sub !== "overview"}>
-            <AdminOverview lang={lang} call={call} refreshNonce={refreshNonce} />
+            <AdminOverview lang={lang} call={call} refreshNonce={refreshNonce} accountId={playerFilter?.account_id ?? null} />
           </div>
         )}
 
@@ -729,6 +802,8 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
               selectedId={selectedPlayer?.account_id ?? null}
               selectedLabel={selectedPlayer?.label ?? null}
               onSelect={setSelectedPlayer}
+              filterId={playerFilter?.account_id ?? null}
+              onFilter={setPlayerFilter}
             />
           </div>
         )}
@@ -804,7 +879,15 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
                   <div className="empty-state-icon">
                     <Users className="w-5 h-5" />
                   </div>
-                  <div className="font-semibold text-[var(--text-secondary)]">{zh ? "没有匹配的用户" : "No matching users"}</div>
+                  <div className="font-semibold text-[var(--text-secondary)]">
+                    {playerFilter
+                      ? zh
+                        ? `筛选为 ${playerFilter.label} 时没有匹配的用户`
+                        : `No users match while filtered to ${playerFilter.label}`
+                      : zh
+                        ? "没有匹配的用户"
+                        : "No matching users"}
+                  </div>
                 </div>
               ) : (
                 <div className={`divide-y divide-[var(--border-color)] transition-opacity ${usersLoading ? "opacity-60" : ""}`}>
@@ -1200,7 +1283,13 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         {sub === "audit" && (
           <div className="card overflow-hidden" role="tabpanel" id="admin-panel-audit" aria-labelledby="admin-tab-audit">
             <div className="card-header !px-4">
-              <span className="text-xs font-bold">{zh ? "最近 100 条记录" : "Latest 100 events"}</span>
+              <span className="text-xs font-bold">{playerFilter
+                  ? zh
+                    ? `与 ${playerFilter.label} 相关的最近 100 条记录`
+                    : `Latest 100 events for ${playerFilter.label}`
+                  : zh
+                    ? "最近 100 条记录"
+                    : "Latest 100 events"}</span>
               <button type="button" className="btn !py-0.5 !px-2 !text-[11px]" onClick={() => void loadAudit()} disabled={auditLoading}>
                 <RefreshCw className={`w-3 h-3 ${auditLoading ? "animate-spin" : ""}`} />
                 {zh ? "刷新" : "Refresh"}
