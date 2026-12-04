@@ -429,6 +429,32 @@ def _get_llm_service(container: ApiContainer) -> LLMSummaryService:
     )
 
 
+def _summary_battle_keys(match_doc: dict[str, Any], replay_row: dict[str, Any] | None) -> list[str]:
+    """Canonical key now plus the pre-replay correlation key, so a review saved before the replay was
+    attached is still found afterwards."""
+    keys = [compute_battle_key(match_doc, replay_row)]
+    if replay_row is not None:
+        keys.append(compute_battle_key(match_doc, None))
+    return keys
+
+
+async def _stored_llm_summary(
+    container: ApiContainer,
+    llm_svc: LLMSummaryService,
+    match_doc: dict[str, Any],
+    replay_row: dict[str, Any] | None,
+    subject_account_db_id: int,
+    lang: str,
+) -> dict[str, Any] | None:
+    return await asyncio.to_thread(
+        container.accounts.get_latest_llm_summary,
+        deployment_scope=llm_svc.deployment_scope,
+        battle_keys=_summary_battle_keys(match_doc, replay_row),
+        subject_account_db_id=subject_account_db_id,
+        lang=lang,
+    )
+
+
 async def _maybe_auto_generate_self_summary(
     container: ApiContainer,
     *,
@@ -478,6 +504,9 @@ async def _maybe_auto_generate_self_summary(
             lang=lang,
         )
         if fact_sheet["data_tier"] == "wg_api_diluted":
+            return
+        # Saved reviews are permanent: never auto-generate over one (only an admin regenerates).
+        if await _stored_llm_summary(container, llm_svc, match_doc, replay_row, account_db_id, lang):
             return
         battle_key = compute_battle_key(match_doc, replay_row)
         now = int(time.time())
@@ -615,7 +644,28 @@ async def get_player_postgame_summary(
         if (timeline_row or {}).get("signal_flags", {}).get("hp_curve_valid")
         else []
     )
+    stored = await _stored_llm_summary(container, llm_svc, match_doc, replay_row, account_db_id, eff_lang)
     if not llm_svc.enabled or fact_sheet["data_tier"] == "wg_api_diluted":
+        if stored:
+            return {
+                "match_id": match_id,
+                "battle_key": battle_key,
+                "account_db_id": account_db_id,
+                "lang": eff_lang,
+                "data_tier": fact_sheet["data_tier"],
+                "input_revision": input_revision,
+                "status": "ready",
+                "generator_kind": "llm",
+                "model_id": stored["model_id"],
+                "llm_enabled": llm_svc.enabled,
+                "summary": stored["summary"],
+                "stored": True,
+                "regenerating": False,
+                "verified_tags": verified_tags,
+                "ship_profile": fact_sheet["ship_profile"],
+                "evidence": fact_sheet["evidence"],
+                "hp_curve": hp_curve,
+            }
         return {
             "match_id": match_id,
             "battle_key": battle_key,
@@ -684,6 +734,16 @@ async def get_player_postgame_summary(
         cur_status = "unavailable"
         out_model_id = model_id
 
+    is_stored = False
+    if cur_status != "ready" and stored:
+        # A review saved for this battle under an older revision / prompt / model is served as-is.
+        regenerating = cur_status == "pending"
+        summary_out = stored["summary"]
+        gen_kind = "llm"
+        cur_status = "ready"
+        out_model_id = stored["model_id"]
+        is_stored = True
+
     return {
         "match_id": match_id,
         "battle_key": battle_key,
@@ -696,6 +756,7 @@ async def get_player_postgame_summary(
         "model_id": out_model_id,
         "llm_enabled": llm_svc.enabled,
         "summary": summary_out,
+        "stored": is_stored,
         "regenerating": regenerating,
         "verified_tags": verified_tags,
         "ship_profile": fact_sheet["ship_profile"],
@@ -760,6 +821,29 @@ async def trigger_player_postgame_summary(
     llm_svc = _get_llm_service(container)
     now = int(time.time())
 
+    stored = None if force else await _stored_llm_summary(
+        container, llm_svc, match_doc, replay_row, account_db_id, eff_lang
+    )
+    if stored:
+        # Saved reviews are permanent: a normal request returns the saved one (only admins regenerate).
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "ready",
+            "generator_kind": "llm",
+            "model_id": stored["model_id"],
+            "llm_enabled": llm_svc.enabled,
+            "summary": stored["summary"],
+            "stored": True,
+            "regenerating": False,
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
     if not llm_svc.enabled or fact_sheet["data_tier"] == "wg_api_diluted":
         return {
             "match_id": match_id,
