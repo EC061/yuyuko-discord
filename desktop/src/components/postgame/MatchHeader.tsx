@@ -62,6 +62,8 @@ export function formatRegenFailure(code: ReplayRegenFailureCode, zh: boolean): s
       return zh ? "回放仍在写入，请稍后再试" : "Replay still being written; try again shortly";
     case "path_not_configured":
       return zh ? "未设置游戏目录" : "Game folder not set";
+    case "replays_disabled":
+      return zh ? "游戏未开启回放录制" : "Replay recording is disabled in the game";
     case "busy":
       return zh ? "正在处理回放，请稍后再试" : "Replay is busy; try again shortly";
     default:
@@ -634,6 +636,7 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
                   type="button"
                   onClick={() => onRegenerateFromReplay!(match)}
                   disabled={regenRunning}
+                  aria-busy={regenRunning}
                   data-testid="replay-regenerate-button"
                   title={
                     zh
@@ -649,15 +652,16 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
                   )}
                   {regenRunning ? (zh ? "解析中…" : "Re-parsing…") : regenLabel}
                 </button>
-                {regenState && regenState.status !== "running" && (
-                  <span
-                    data-testid="replay-regenerate-status"
-                    role="status"
-                    className={
-                      regenState.status === "failed" ? "text-[var(--warning)]" : "text-[var(--text-muted)]"
-                    }
-                  >
-                    {regenState.status === "updated"
+                <span
+                  role="status"
+                  data-testid="replay-regenerate-status"
+                  className={
+                    regenState?.status === "failed" ? "text-[var(--warning)]" : "text-[var(--text-muted)]"
+                  }
+                >
+                  {!regenState || regenState.status === "running"
+                    ? ""
+                    : regenState.status === "updated"
                       ? zh
                         ? "已重新计算"
                         : "Recomputed"
@@ -666,18 +670,15 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
                           ? "已是最新"
                           : "Up to date"
                         : formatRegenFailure(regenState.code, zh)}
-                    {regenState.status === "failed" &&
-                      regenState.code === "path_not_configured" &&
-                      onOpenSettings && (
-                        <button
-                          type="button"
-                          onClick={onOpenSettings}
-                          className="ml-1 text-[var(--accent-text)] hover:underline cursor-pointer"
-                        >
-                          {zh ? "去设置" : "Settings"}
-                        </button>
-                      )}
-                  </span>
+                </span>
+                {regenState?.status === "failed" && regenState.code === "path_not_configured" && onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    {zh ? "去设置" : "Settings"}
+                  </button>
                 )}
               </>
             )}

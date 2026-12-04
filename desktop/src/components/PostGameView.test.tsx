@@ -816,7 +816,7 @@ describe("PostGameView history rating & replay regenerate", () => {
     expect(btn.textContent).toContain("重新解析");
     fireEvent.click(btn);
     expect(onRegen).toHaveBeenCalledWith(match);
-    expect(screen.queryByTestId("replay-regenerate-status")).toBeNull();
+    expect(screen.getByTestId("replay-regenerate-status").textContent).toBe("");
 
     const props = {
       lang: "zh" as const,

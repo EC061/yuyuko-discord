@@ -48,6 +48,7 @@ export type ReplayRegenFailureCode =
   | "replay_not_found"
   | "replay_pending"
   | "path_not_configured"
+  | "replays_disabled"
   | "busy";
 
 /** Status of an explicit "re-parse local replay" request (kept apart from the auto-scan state machine). */
@@ -1359,8 +1360,13 @@ export function useReplayAttach({
         fail("path_not_configured");
         return;
       }
+      if (Date.now() < autoPausedUntilRef.current) {
+        fail("quota_exceeded");
+        return;
+      }
 
       entry.inFlight = true;
+      // Replay-backed entries never hold a pending auto-scan timer; clearing is defensive.
       clearTimer(entry);
       setRegenState(match.id, { status: "running" });
       try {
@@ -1381,9 +1387,9 @@ export function useReplayAttach({
           else if (outcome.reason === "ambiguous_candidates") fail("ambiguous_candidates");
           else if (outcome.reason === "wows_path_missing" || outcome.reason === "unsupported_path")
             fail("path_not_configured");
+          else if (outcome.reason === "replays_disabled") fail("replays_disabled");
           else if (
             outcome.reason === "replay_not_found" ||
-            outcome.reason === "replays_disabled" ||
             outcome.reason === "replays_dir_missing" ||
             outcome.reason === "replay_incomplete_no_results"
           )

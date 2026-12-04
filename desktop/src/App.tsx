@@ -65,6 +65,7 @@ import {
   startWowsWatcher,
   stopWowsWatcher,
   validateWowsPath,
+  isTauriRuntime,
 } from "./lib/bridge";
 import type {
   AppAccount,
@@ -1021,7 +1022,9 @@ export const App: React.FC = () => {
               onCancelAutoScan={replayAttach.cancelAutoScan}
               onOpenSettings={() => setTab("settings")}
               summaryReadySignal={summaryReadySignal}
-              onRegenerateFromReplay={(m) => void replayAttach.regenerateFromReplay(m)}
+              onRegenerateFromReplay={
+                isTauriRuntime() ? (m) => void replayAttach.regenerateFromReplay(m) : undefined
+              }
               replayRegenStates={replayAttach.regenStates}
             />
           )}

@@ -99,6 +99,23 @@ async def ingest_live_match(
     return {"match": match}
 
 
+def _self_rating_summary(self_p: dict[str, Any] | None) -> tuple[float | None, str | None]:
+    """Displayable self 0–10 rating + color for the history rail (both null unless exact/diluted & finite)."""
+    if not self_p or self_p.get("post_status") not in ("exact", "diluted"):
+        return None, None
+    raw = self_p.get("actual_rating")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, None
+    try:
+        rating = float(raw)
+    except OverflowError:
+        return None, None
+    if not math.isfinite(rating):
+        return None, None
+    color = self_p.get("actual_color")
+    return rating, color if isinstance(color, str) and color else None
+
+
 @router.get("/matches")
 async def list_matches(
     limit: int = Query(default=25, ge=1, le=100),
@@ -111,17 +128,7 @@ async def list_matches(
     compact = []
     for m in matches:
         self_p = next((p for p in m["players"] if p.get("is_self")), None)
-        self_rating: float | None = None
-        self_color: str | None = None
-        if (
-            self_p
-            and self_p.get("post_status") in ("exact", "diluted")
-            and isinstance(self_p.get("actual_rating"), (int, float))
-            and not isinstance(self_p.get("actual_rating"), bool)
-            and math.isfinite(float(self_p["actual_rating"]))
-        ):
-            self_rating = float(self_p["actual_rating"])
-            self_color = str(self_p.get("actual_color") or "") or None
+        self_rating, self_color = _self_rating_summary(self_p)
         compact.append(
             {
                 "id": m["id"],

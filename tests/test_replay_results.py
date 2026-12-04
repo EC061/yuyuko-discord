@@ -2021,9 +2021,9 @@ def test_reupload_same_replay_regenerates_stale_private_earnings(tmp_path: Path)
         stale_credits, stale_xp = 123, 45
         rkey = match_roster_key(container.accounts.get_live_match_for_owner("m_regen", acc.id))
         stored = container.accounts.get_replay_results(rkey, arena_unique_id=777001)
-        assert stored and stored.get("private")
-        for earn in stored["private"].values():
-            earn["credits"], earn["xp"] = stale_credits, stale_xp
+        upl_key = str(uploader["account_db_id"])
+        assert stored and upl_key in stored.get("private", {})
+        stored["private"][upl_key] = {"credits": stale_credits, "xp": stale_xp}
         container.accounts.save_replay_results(
             rkey,
             realm="na",
@@ -2038,6 +2038,8 @@ def test_reupload_same_replay_regenerates_stale_private_earnings(tmp_path: Path)
             if p.get("is_self"):
                 p["earned_credits"], p["earned_xp"] = stale_credits, stale_xp
         container.accounts.save_live_match(live)
+        seeded = container.accounts.get_replay_results(rkey, arena_unique_id=777001)["private"][upl_key]
+        assert (seeded["credits"], seeded["xp"]) == (stale_credits, stale_xp)
 
         r2 = client.post("/api/v1/radar/matches/m_regen/replay-results", json=payload, headers=headers)
         assert r2.status_code == 200, r2.text
@@ -2049,9 +2051,8 @@ def test_reupload_same_replay_regenerates_stale_private_earnings(tmp_path: Path)
         )
         assert (persisted["earned_credits"], persisted["earned_xp"]) == (fresh_credits, fresh_xp)
         cache = container.accounts.get_replay_results(rkey, arena_unique_id=777001)
-        assert all(
-            (e["credits"], e["xp"]) != (stale_credits, stale_xp) for e in cache["private"].values()
-        )
+        upl_cache = cache["private"][upl_key]
+        assert (upl_cache["credits"], upl_cache["xp"]) == (fresh_credits, fresh_xp)
 
         r3 = client.post("/api/v1/radar/matches/m_regen/replay-results", json=payload, headers=headers)
         assert r3.status_code == 200, r3.text
@@ -2082,7 +2083,16 @@ def test_list_matches_self_rating_null_unless_displayable(tmp_path: Path) -> Non
         )
         token = container.auth.issue_access_token(acc)
         headers = {"Authorization": f"Bearer {token}"}
-        for mid, status, rating in (("m_zero", "exact", 0.0), ("m_unres", "unresolved", 6.0)):
+        cases = (
+            ("m_zero", "exact", 0.0),
+            ("m_dil", "diluted", 6.4),
+            ("m_unres", "unresolved", 6.0),
+            ("m_bool", "exact", True),
+            ("m_nan", "exact", float("nan")),
+            ("m_inf", "exact", float("inf")),
+            ("m_huge", "exact", 10**400),
+        )
+        for mid, status, rating in cases:
             d = _match_doc(acc.id, mid, uploader, rows, hidden_name, status="completed")
             for p in d["players"]:
                 if p.get("is_self"):
@@ -2091,8 +2101,10 @@ def test_list_matches_self_rating_null_unless_displayable(tmp_path: Path) -> Non
         listing = {m["id"]: m for m in client.get("/api/v1/radar/matches", headers=headers).json()["matches"]}
         assert listing["m_zero"]["self_actual_rating"] == 0.0
         assert listing["m_zero"]["self_actual_color"] == "#abc"
-        assert listing["m_unres"]["self_actual_rating"] is None
-        assert listing["m_unres"]["self_actual_color"] is None
+        assert listing["m_dil"]["self_actual_rating"] == 6.4
+        for mid in ("m_unres", "m_bool", "m_nan", "m_inf", "m_huge"):
+            assert listing[mid]["self_actual_rating"] is None, mid
+            assert listing[mid]["self_actual_color"] is None, mid
     finally:
         dbm.close()
 
