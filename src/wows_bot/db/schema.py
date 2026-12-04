@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -842,6 +842,11 @@ MIGRATION_V12_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_match_ai_summaries_updated ON match_ai_summaries(updated_at)",
 )
 
+# Admin console window scans over live_matches by start time.
+MIGRATION_V13_SQL: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_live_matches_started ON live_matches(started_at)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -855,6 +860,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     10: MIGRATION_V10_SQL,
     11: MIGRATION_V11_SQL,
     12: MIGRATION_V12_SQL,
+    13: MIGRATION_V13_SQL,
 }
 
 

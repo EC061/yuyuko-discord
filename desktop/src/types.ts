@@ -559,3 +559,55 @@ export interface PostGameSummaryResponse {
   /** Admin force regenerate accepted (a new generation lease was claimed). */
   regenerating?: boolean;
 }
+
+// ---------------- Admin console analytics ----------------
+export type AdminWindow = "24h" | "7d" | "30d";
+
+export interface AdminScope {
+  account_id: string;
+  binding_owner_id: string;
+  label: string;
+  bindings: Array<{ realm: string; account_id: number; nickname: string }>;
+}
+
+export interface AdminOverviewKpis {
+  session_activity: number;
+  matches: number;
+  finished_matches: number;
+  replay_matches: number;
+  replay_attach_rate: number | null;
+  ai_ready: number;
+  ai_failed: number;
+  ai_pending: number;
+  ai_fallback_state_ratio: number | null;
+  new_accounts: number;
+}
+
+export interface AdminOverviewDay {
+  day: number;
+  by_realm: Record<string, number>;
+  matches: number;
+  finished: number;
+  replay: number;
+  replay_attach_rate: number | null;
+  ai_ready: number;
+  ai_failed: number;
+}
+
+export interface AdminOverviewResponse {
+  window: AdminWindow;
+  since: number;
+  until: number;
+  scope: AdminScope | null;
+  kpis: { current: AdminOverviewKpis; previous: AdminOverviewKpis };
+  series: AdminOverviewDay[];
+  wg_auth: { active: number; expiring_7d: number };
+  postgame_backlog: number;
+  db_bytes: number;
+  health: {
+    process_local: boolean;
+    llm: { enabled: boolean; model: string; circuit_open: boolean; consecutive_failures: number };
+    worker?: string | null;
+    discord?: string | null;
+  };
+}

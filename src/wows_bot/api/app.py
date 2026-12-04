@@ -215,6 +215,7 @@ def create_api_app(container: ApiContainer) -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
+    from wows_bot.api.routes_admin import router as admin_router
     from wows_bot.api.routes_auth import router as auth_router
     from wows_bot.api.routes_festive import router as festive_router
     from wows_bot.api.routes_parity import router as parity_router
@@ -222,6 +223,7 @@ def create_api_app(container: ApiContainer) -> FastAPI:
     from wows_bot.api.routes_wg_auth import router as wg_auth_router
 
     app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(admin_router, prefix="/api/v1")
     app.include_router(parity_router, prefix="/api/v1")
     app.include_router(radar_router, prefix="/api/v1")
     app.include_router(wg_auth_router, prefix="/api/v1")
