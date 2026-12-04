@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
+import { damageRatioColor,
   buildKdeSeries,
   buildSortedComparisonSeries,
   computeRosterMetrics,
@@ -176,5 +176,20 @@ describe("shipStatState", () => {
     expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 0 })).toBe("first_battle");
     expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 12, stats_status: "ok" })).toBe("ready");
     expect(shipStatState({ hidden_profile: false, is_bot: false, ship_battles: 12 })).toBe("ready");
+  });
+});
+
+describe("damageRatioColor", () => {
+  it("colours average damage relative to the ship's expected damage on the PR scale", () => {
+    expect(damageRatioColor(87_100, 60_000)).toBe("#00a699"); // 1.45x → great
+    expect(damageRatioColor(74_300, 70_000)).toBe("#d48b00"); // 1.06x → average
+    expect(damageRatioColor(130_000, 60_000)).toBe("#8b0dc5"); // 2.17x → super unicum
+    expect(damageRatioColor(40_000, 60_000)).toBe("#dc2626"); // 0.67x → bad
+  });
+  it("returns null without a usable expected value or damage", () => {
+    expect(damageRatioColor(80_000, undefined)).toBeNull();
+    expect(damageRatioColor(80_000, 0)).toBeNull();
+    expect(damageRatioColor(null, 60_000)).toBeNull();
+    expect(damageRatioColor(80_000, "x")).toBeNull();
   });
 });
