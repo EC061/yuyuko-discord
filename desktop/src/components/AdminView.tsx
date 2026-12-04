@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardList,
+  LayoutDashboard,
   Copy,
   Hourglass,
   KeyRound,
@@ -29,6 +30,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { apiRequest, type ApiEnvelope } from "../lib/bridge";
+import { AdminOverview } from "./admin/AdminOverview";
 import type {
   AdminAccountItem,
   AdminAccountsResponse,
@@ -48,7 +50,8 @@ interface Props {
   onLog?: (message: string) => void;
 }
 
-type SubTab = "users" | "invites" | "audit";
+type SubTab = "overview" | "users" | "invites" | "audit";
+const SUB_TABS: SubTab[] = ["overview", "users", "invites", "audit"];
 type StatusFilter = "all" | "pending" | "approved" | "banned";
 type AuthFilter = "all" | "discord" | "email";
 type TtlPreset = "24" | "168" | "720" | "never";
@@ -150,7 +153,15 @@ interface ConfirmState {
 
 export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, onForbidden, onLog }) => {
   const zh = lang === "zh";
-  const [sub, setSub] = useState<SubTab>("users");
+  const [sub, setSub] = useState<SubTab>("overview");
+  const [visited, setVisited] = useState<Set<SubTab>>(() => new Set<SubTab>(["overview"]));
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const tabRefs = useRef<Partial<Record<SubTab, HTMLButtonElement | null>>>({});
+  const selectTab = useCallback((id: SubTab, focus = false) => {
+    setSub(id);
+    setVisited((v) => (v.has(id) ? v : new Set(v).add(id)));
+    if (focus) tabRefs.current[id]?.focus();
+  }, []);
   const [stats, setStats] = useState<AdminStatsSummary | null>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
@@ -574,6 +585,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
 
   function refreshAll() {
     setNotice(null);
+    if (sub === "overview") setRefreshNonce((n) => n + 1);
     void loadUsers();
     if (sub === "invites") void loadInvites();
     if (sub === "audit") void loadAudit();
@@ -613,7 +625,8 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
           </button>
         </div>
 
-        {/* KPI cards */}
+        {/* KPI cards (account totals — always global, never scoped by tab filters) */}
+        <div className="text-[11px] text-[var(--text-muted)] -mb-2">{zh ? "账户概况（全局）" : "Accounts (global)"}</div>
         <div className="grid grid-cols-3 xl:grid-cols-6 gap-3">
           {kpis.map((k) => (
             <div key={k.label} className="card p-3.5 flex flex-col gap-1.5 min-w-0">
@@ -645,9 +658,26 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         )}
 
         {/* Sub-tabs */}
-        <div className="flex items-center gap-1 border-b border-[var(--border-color)]" role="tablist">
+        <div
+          className="flex items-center gap-1 shadow-[inset_0_-1px_0_var(--border-color)] overflow-x-auto overflow-y-hidden"
+          role="tablist"
+          aria-label={zh ? "管理后台分区" : "Admin sections"}
+          onKeyDown={(e) => {
+            const i = SUB_TABS.indexOf(sub);
+            let next: SubTab | null = null;
+            if (e.key === "ArrowRight") next = SUB_TABS[(i + 1) % SUB_TABS.length];
+            else if (e.key === "ArrowLeft") next = SUB_TABS[(i - 1 + SUB_TABS.length) % SUB_TABS.length];
+            else if (e.key === "Home") next = SUB_TABS[0];
+            else if (e.key === "End") next = SUB_TABS[SUB_TABS.length - 1];
+            if (next) {
+              e.preventDefault();
+              selectTab(next, true);
+            }
+          }}
+        >
           {(
             [
+              ["overview", zh ? "数据总览" : "Overview", <LayoutDashboard key="i" className="w-3.5 h-3.5" />],
               ["users", zh ? "用户与认证" : "Users & Auth", <Users key="i" className="w-3.5 h-3.5" />],
               ["invites", zh ? "邀请码管理" : "Invite Codes", <Ticket key="i" className="w-3.5 h-3.5" />],
               ["audit", zh ? "审计日志" : "Audit Log", <ClipboardList key="i" className="w-3.5 h-3.5" />],
@@ -655,11 +685,17 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
           ).map(([id, label, icon]) => (
             <button
               key={id}
+              ref={(el) => {
+                tabRefs.current[id] = el;
+              }}
               type="button"
               role="tab"
+              id={`admin-tab-${id}`}
+              aria-controls={sub === id ? `admin-panel-${id}` : undefined}
               aria-selected={sub === id}
-              onClick={() => setSub(id)}
-              className={`relative -mb-px px-3.5 py-2 text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer border-b-2 transition-colors ${
+              tabIndex={sub === id ? 0 : -1}
+              onClick={() => selectTab(id)}
+              className={`relative px-3.5 py-2 text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer border-b-2 transition-colors whitespace-nowrap ${
                 sub === id
                   ? "border-[var(--accent)] text-[var(--accent-text)]"
                   : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -671,9 +707,16 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
           ))}
         </div>
 
+        {/* ---------------- Overview (kept mounted once visited) ---------------- */}
+        {visited.has("overview") && (
+          <div role="tabpanel" id="admin-panel-overview" aria-labelledby="admin-tab-overview" hidden={sub !== "overview"}>
+            <AdminOverview lang={lang} call={call} refreshNonce={refreshNonce} />
+          </div>
+        )}
+
         {/* ---------------- Users & Auth ---------------- */}
         {sub === "users" && (
-          <div className="space-y-3">
+          <div className="space-y-3" role="tabpanel" id="admin-panel-users" aria-labelledby="admin-tab-users">
             <div className="card p-3 flex flex-wrap items-center gap-2.5">
               <div className="relative flex-1 min-w-[240px]">
                 <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -970,7 +1013,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
 
         {/* ---------------- Invite Codes ---------------- */}
         {sub === "invites" && (
-          <div className="space-y-3">
+          <div className="space-y-3" role="tabpanel" id="admin-panel-invites" aria-labelledby="admin-tab-invites">
             <form
               className="card p-4 flex flex-wrap items-end gap-4"
               onSubmit={(e) => {
@@ -1136,7 +1179,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
 
         {/* ---------------- Audit Log ---------------- */}
         {sub === "audit" && (
-          <div className="card overflow-hidden">
+          <div className="card overflow-hidden" role="tabpanel" id="admin-panel-audit" aria-labelledby="admin-tab-audit">
             <div className="card-header !px-4">
               <span className="text-xs font-bold">{zh ? "最近 100 条记录" : "Latest 100 events"}</span>
               <button type="button" className="btn !py-0.5 !px-2 !text-[11px]" onClick={() => void loadAudit()} disabled={auditLoading}>

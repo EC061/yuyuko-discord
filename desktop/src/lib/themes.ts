@@ -37,6 +37,8 @@ export interface ThemeTokens {
   chartGrid: string;
   chartAxis: string;
   chartTooltipBg: string;
+  /** Categorical chart series colours: accent-independent, distinct from each other and from danger. */
+  chartSeries: [string, string, string, string, string];
 }
 
 export interface ThemeDefinition {
@@ -70,6 +72,7 @@ const NEUTRAL: Record<ThemeMode, NeutralTokens> = {
     chartGrid: "#eceef1",
     chartAxis: "#8a919c",
     chartTooltipBg: "#ffffff",
+    chartSeries: ["#3b82f6", "#f59e0b", "#10b981", "#8b5cf6", "#ec4899"],
   },
   dark: {
     bgApp: "#0e0f12",
@@ -90,6 +93,7 @@ const NEUTRAL: Record<ThemeMode, NeutralTokens> = {
     chartGrid: "#22262c",
     chartAxis: "#6b7280",
     chartTooltipBg: "#15171b",
+    chartSeries: ["#60a5fa", "#fbbf24", "#34d399", "#a78bfa", "#f472b6"],
   },
 };
 
@@ -227,6 +231,7 @@ export function applyTheme(prefs: ThemePrefs): ThemeTokens {
   if (typeof document === "undefined") return tokens;
   const root = document.documentElement;
   for (const [k, v] of Object.entries(tokens)) {
+    if (typeof v !== "string") continue; // chart-only arrays (e.g. chartSeries) aren't CSS variables
     root.style.setProperty(toCssVar(k), v);
   }
   root.classList.toggle("dark", prefs.mode === "dark");

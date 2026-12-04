@@ -28,6 +28,16 @@ describe("themes", () => {
     }
   });
 
+  it("has distinct categorical chart series per theme and mode, never equal to danger", () => {
+    for (const theme of Object.values(THEMES)) {
+      for (const mode of ["light", "dark"] as const) {
+        const t = theme[mode];
+        expect(new Set(t.chartSeries.map((c) => c.toLowerCase())).size).toBe(t.chartSeries.length);
+        expect(t.chartSeries.map((c) => c.toLowerCase())).not.toContain(t.danger.toLowerCase());
+      }
+    }
+  });
+
   it("resolves tokens by mode", () => {
     expect(getThemeTokens({ theme: "sakura", mode: "dark" })).toBe(THEMES.sakura.dark);
     expect(getThemeTokens({ theme: "imperial", mode: "light" })).toBe(THEMES.imperial.light);

@@ -25,6 +25,7 @@ import {
   Area,
 } from "recharts";
 import { domToBlob } from "modern-screenshot";
+import { chartTooltipStyle } from "../lib/chartStyle";
 import {
   buildKdeSeries,
   buildSortedComparisonSeries,
@@ -181,22 +182,6 @@ function TeamStat({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ChartTooltipStyle(tokens: ThemeTokens) {
-  return {
-    contentStyle: {
-      background: tokens.chartTooltipBg,
-      border: `1px solid ${tokens.borderColor}`,
-      borderRadius: 6,
-      fontSize: 11,
-      padding: "4px 8px",
-      boxShadow: tokens.shadowPopover,
-      color: tokens.textPrimary,
-    },
-    labelStyle: { color: tokens.textMuted, fontSize: 10 },
-    itemStyle: { padding: 0 },
-    cursor: { stroke: tokens.chartGrid, strokeWidth: 1 },
-  };
-}
 
 export const LiveRadarView: React.FC<Props> = ({
   lang,
@@ -318,7 +303,7 @@ export const LiveRadarView: React.FC<Props> = ({
 
   const briefing = match ? (zh ? match.summary.briefing_zh : match.summary.briefing_en) : "";
   const edgeMeta = EDGE_LABELS[match?.summary.edge || "even"] || EDGE_LABELS.even;
-  const tooltip = ChartTooltipStyle(tokens);
+  const tooltip = chartTooltipStyle(tokens);
   const axisTick = { fontSize: 10, fill: tokens.chartAxis };
 
   async function handleScreenshot() {
