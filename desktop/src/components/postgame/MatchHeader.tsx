@@ -21,6 +21,7 @@ import type {
   RadarPlayer,
   ReplayScanErrorCode,
 } from "../../types";
+import type { ReplayRegenFailureCode, ReplayRegenState } from "../../lib/replayAttach";
 
 export function formatScanError(code: ReplayScanErrorCode, zh: boolean): string {
   switch (code) {
@@ -50,6 +51,21 @@ export function formatScanError(code: ReplayScanErrorCode, zh: boolean): string 
       return zh ? "无法解析该回放文件" : "Failed to parse replay file";
     default:
       return zh ? "上传回放失败，请重试" : "Failed to upload replay; retry";
+  }
+}
+
+export function formatRegenFailure(code: ReplayRegenFailureCode, zh: boolean): string {
+  switch (code) {
+    case "replay_not_found":
+      return zh ? "未找到本地回放文件" : "Local replay file not found";
+    case "replay_pending":
+      return zh ? "回放仍在写入，请稍后再试" : "Replay still being written; try again shortly";
+    case "path_not_configured":
+      return zh ? "未设置游戏目录" : "Game folder not set";
+    case "busy":
+      return zh ? "正在处理回放，请稍后再试" : "Replay is busy; try again shortly";
+    default:
+      return formatScanError(code, zh);
   }
 }
 
@@ -464,6 +480,9 @@ export interface MatchHeaderProps {
   onPickReplayFile?: (match: LiveMatch) => void;
   onCancelAutoScan?: (matchId: string) => void;
   onOpenSettings?: () => void;
+  /** Re-parse the local replay so the server recomputes credits/XP etc. Omit to hide the action. */
+  onRegenerateFromReplay?: (match: LiveMatch) => void;
+  regenState?: ReplayRegenState;
 }
 
 /**
@@ -488,6 +507,8 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
   onPickReplayFile,
   onCancelAutoScan,
   onOpenSettings,
+  onRegenerateFromReplay,
+  regenState,
 }) => {
   const zh = lang === "zh";
   const om = outcomeMeta(match.outcome, match.status, zh);
@@ -502,12 +523,29 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
 
   const showQuietImport =
     !hasReplay && localReplayConcluded && waitingCount === 0 && Boolean(onPickReplayFile);
-  const showAttachOwnEarnings =
+  const missingOwnEarnings =
+    Boolean(selfPlayer) && (selfPlayer!.earned_credits == null || selfPlayer!.earned_xp == null);
+  const showRegenerate =
     hasReplay &&
+    match.status !== "live" &&
     !localReplayConcluded &&
     Boolean(selfPlayer) &&
-    (selfPlayer!.earned_credits == null || selfPlayer!.earned_xp == null) &&
+    Boolean(onRegenerateFromReplay);
+  // Legacy narrow action, superseded by the regenerate button when that is wired.
+  const showAttachOwnEarnings =
+    !showRegenerate &&
+    hasReplay &&
+    !localReplayConcluded &&
+    missingOwnEarnings &&
     Boolean(onScanReplay);
+  const regenRunning = regenState?.status === "running";
+  const regenLabel = missingOwnEarnings
+    ? zh
+      ? "补全个人银币/经验"
+      : "Attach own credits/XP"
+    : zh
+      ? "重新解析"
+      : "Re-parse";
 
   const replayTooltip = zh
     ? `单局实测 ${match.coverage.exact_count}/${match.coverage.total_humans} · 含裸经验、承伤、命中率、伤害构成与勋章`
@@ -587,6 +625,60 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
                 >
                   {zh ? "导入回放…" : "Import Replay…"}
                 </button>
+              </>
+            )}
+            {showRegenerate && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => onRegenerateFromReplay!(match)}
+                  disabled={regenRunning}
+                  data-testid="replay-regenerate-button"
+                  title={
+                    zh
+                      ? "从本地回放重新解析，重新计算银币、经验等结算数据"
+                      : "Re-parse the local replay and recompute credits, XP and other results"
+                  }
+                  className="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer disabled:opacity-60 disabled:cursor-default disabled:no-underline"
+                >
+                  {regenRunning ? (
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  )}
+                  {regenRunning ? (zh ? "解析中…" : "Re-parsing…") : regenLabel}
+                </button>
+                {regenState && regenState.status !== "running" && (
+                  <span
+                    data-testid="replay-regenerate-status"
+                    role="status"
+                    className={
+                      regenState.status === "failed" ? "text-[var(--warning)]" : "text-[var(--text-muted)]"
+                    }
+                  >
+                    {regenState.status === "updated"
+                      ? zh
+                        ? "已重新计算"
+                        : "Recomputed"
+                      : regenState.status === "unchanged"
+                        ? zh
+                          ? "已是最新"
+                          : "Up to date"
+                        : formatRegenFailure(regenState.code, zh)}
+                    {regenState.status === "failed" &&
+                      regenState.code === "path_not_configured" &&
+                      onOpenSettings && (
+                        <button
+                          type="button"
+                          onClick={onOpenSettings}
+                          className="ml-1 text-[var(--accent-text)] hover:underline cursor-pointer"
+                        >
+                          {zh ? "去设置" : "Settings"}
+                        </button>
+                      )}
+                  </span>
+                )}
               </>
             )}
             {showAttachOwnEarnings && (

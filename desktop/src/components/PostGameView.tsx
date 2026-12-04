@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPrediction } from "../lib/radarMath";
 import { isReplaySourced } from "../lib/replayStats";
+import type { ReplayRegenState } from "../lib/replayAttach";
 import { computeMatchTags, tagsFor, type PlayerTag } from "../lib/postgameTags";
 import {
   areAllRowsExpanded,
@@ -63,6 +64,8 @@ interface Props {
   onCancelAutoScan?: (matchId: string) => void;
   onOpenSettings?: () => void;
   summaryReadySignal?: SummaryReadySignal | null;
+  onRegenerateFromReplay?: (match: LiveMatch) => void;
+  replayRegenStates?: Record<string, ReplayRegenState>;
 }
 
 const DENSITY_CLASSES = {
@@ -732,6 +735,8 @@ export const PostGameView: React.FC<Props> = ({
   onCancelAutoScan,
   onOpenSettings,
   summaryReadySignal,
+  onRegenerateFromReplay,
+  replayRegenStates,
 }) => {
   const zh = lang === "zh";
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -891,8 +896,20 @@ export const PostGameView: React.FC<Props> = ({
             >
               <div className="flex items-center justify-between gap-2 text-[12px] font-medium min-w-0">
                 {renderHistoryTitle(item)}
-                <span className="text-[11px] font-semibold shrink-0" style={{ color: om.color }}>
-                  {om.short}
+                <span className="inline-flex items-baseline gap-1.5 shrink-0">
+                  {typeof item.self_actual_rating === "number" && Number.isFinite(item.self_actual_rating) && (
+                    <span
+                      className="text-[11px] font-semibold num"
+                      style={{ color: item.self_actual_color || "var(--text-secondary)" }}
+                      title={zh ? `评分 ${item.self_actual_rating.toFixed(1)}` : `Rating ${item.self_actual_rating.toFixed(1)}`}
+                      data-testid={`history-rating-${item.id}`}
+                    >
+                      {item.self_actual_rating.toFixed(1)}
+                    </span>
+                  )}
+                  <span className="text-[11px] font-semibold" style={{ color: om.color }}>
+                    {om.short}
+                  </span>
                 </span>
               </div>
               <div className="meta mt-0.5 flex items-center justify-between gap-1.5 num min-w-0">
@@ -1023,6 +1040,8 @@ export const PostGameView: React.FC<Props> = ({
                 onPickReplayFile={onPickReplayFile}
                 onCancelAutoScan={onCancelAutoScan}
                 onOpenSettings={onOpenSettings}
+                onRegenerateFromReplay={onRegenerateFromReplay}
+                regenState={replayRegenStates?.[match.id]}
               />
 
               <SquadSpotlight

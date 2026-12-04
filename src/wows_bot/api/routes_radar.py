@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from typing import Any, Literal
 
@@ -110,6 +111,17 @@ async def list_matches(
     compact = []
     for m in matches:
         self_p = next((p for p in m["players"] if p.get("is_self")), None)
+        self_rating: float | None = None
+        self_color: str | None = None
+        if (
+            self_p
+            and self_p.get("post_status") in ("exact", "diluted")
+            and isinstance(self_p.get("actual_rating"), (int, float))
+            and not isinstance(self_p.get("actual_rating"), bool)
+            and math.isfinite(float(self_p["actual_rating"]))
+        ):
+            self_rating = float(self_p["actual_rating"])
+            self_color = str(self_p.get("actual_color") or "") or None
         compact.append(
             {
                 "id": m["id"],
@@ -127,6 +139,8 @@ async def list_matches(
                 "self_ship_tier": int(self_p.get("ship_tier") or 0) if self_p else 0,
                 "self_ship_name_zh": str(self_p.get("ship_name_zh") or "") if self_p else "",
                 "self_ship_name_en": str(self_p.get("ship_name_en") or "") if self_p else "",
+                "self_actual_rating": self_rating,
+                "self_actual_color": self_color,
             }
         )
     return {"matches": compact}

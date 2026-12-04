@@ -1021,6 +1021,8 @@ export const App: React.FC = () => {
               onCancelAutoScan={replayAttach.cancelAutoScan}
               onOpenSettings={() => setTab("settings")}
               summaryReadySignal={summaryReadySignal}
+              onRegenerateFromReplay={(m) => void replayAttach.regenerateFromReplay(m)}
+              replayRegenStates={replayAttach.regenStates}
             />
           )}
           {tab === "festive" && (

@@ -9,6 +9,7 @@ import {
   mergeMatchPreferReplay,
   projectMatchIntoHistory,
   saveAutoScanReplayPref,
+  selfRatingSummary,
 } from "./replayAttach";
 import type { LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
 
@@ -183,6 +184,50 @@ describe("replayAttach helpers", () => {
     const staleWgMatch = makeMatch(false);
     expect(mergeMatchPreferReplay(replayMatch, staleWgMatch)).toBe(replayMatch);
     expect(mergeMatchPreferReplay(staleWgMatch, replayMatch)).toBe(replayMatch);
+  });
+
+  it("derives the history-rail self rating only for exact/diluted players and projects it on update", () => {
+    const m = makeMatch(true);
+    const withSelf = (patch: Partial<RadarPlayer>): LiveMatch => ({
+      ...m,
+      players: m.players.map((p) => (p.is_self ? { ...p, ...patch } : p)),
+    });
+    expect(
+      selfRatingSummary(withSelf({ post_status: "exact", actual_rating: 7.5, actual_color: "#0a0" }))
+    ).toEqual({ self_actual_rating: 7.5, self_actual_color: "#0a0" });
+    expect(selfRatingSummary(withSelf({ post_status: "exact", actual_rating: 0, actual_color: null })))
+      .toEqual({ self_actual_rating: 0, self_actual_color: null });
+    expect(selfRatingSummary(withSelf({ post_status: "unresolved", actual_rating: 7.5 }))).toEqual({
+      self_actual_rating: null,
+      self_actual_color: null,
+    });
+    expect(selfRatingSummary(withSelf({ post_status: "exact", actual_rating: null }))).toEqual({
+      self_actual_rating: null,
+      self_actual_color: null,
+    });
+
+    const updated = withSelf({ post_status: "exact", actual_rating: 8.25, actual_color: "#123" });
+    const history: MatchSummaryItem[] = [
+      {
+        id: m.id,
+        realm: m.realm,
+        map_name: m.map_name,
+        map_display_name: m.map_display_name,
+        match_group: m.match_group,
+        started_at: m.started_at,
+        ended_at: m.ended_at,
+        status: m.status,
+        outcome: m.outcome,
+        coverage: m.coverage,
+        summary: m.summary,
+        player_count: 3,
+        self_actual_rating: 5,
+        self_actual_color: "#000",
+      },
+    ];
+    const projected = projectMatchIntoHistory(history, updated);
+    expect(projected[0].self_actual_rating).toBe(8.25);
+    expect(projected[0].self_actual_color).toBe("#123");
   });
 
   it("projects upgraded replay coverage into match history rail without downgrading", () => {
