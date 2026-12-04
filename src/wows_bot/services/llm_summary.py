@@ -101,29 +101,111 @@ _LATE_WORDS_ZH = ("最后", "收尾", "最终", "临了", "尾声", "残局")
 _EARLY_WORDS_ZH = ("开局", "一上来", "一开始", "开场")
 _LATE_WORDS_EN = re.compile(r"\b(finally|at the end|to close it out|late game|in the end|endgame)\b", re.I)
 _EARLY_WORDS_EN = re.compile(r"\b(early on|opened with|right away|from the start|at the start)\b", re.I)
+_KILL_VERBS_ZH = re.compile(r"(击沉|击杀|送走|抬走|带走|收掉|干掉|收割|收走|拿下|送回港|带回港|秒了|点名送)")
+_KILL_VERBS_EN = re.compile(r"\b(sank|sunk|sink|sinks|killed|kill|deleted|delete|finished off|took out|sent .{0,20}back to port)\b", re.I)
+_CLAUSE_SPLIT = re.compile(r"[。！？；，、!?;,\n]|\.(?=\s|$)")
+_TIME_KEYS_SEC = ("at_sec", "start_sec", "kill_t_sec", "t_sec")
+_MMSS_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+_MIN_RE = re.compile(r"(?:第\s*(\d+)\s*分|\b(\d+)\s*min(?:ute)?s?\b)", re.I)
+
+
+def _cited_times_sec(evs: list[dict[str, Any]]) -> list[int]:
+    out: list[int] = []
+    for e in evs:
+        for k in _TIME_KEYS_SEC:
+            v = e.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out.append(int(v))
+        if isinstance(e.get("start_ms"), (int, float)):
+            out.append(int(e["start_ms"]) // 1000)
+        for sub in e.get("events") or []:
+            if isinstance(sub, dict) and isinstance(sub.get("t_sec"), (int, float)):
+                out.append(int(sub["t_sec"]))
+    return out
+
+
+def _claim_times_match(text: str, cited: list[int]) -> bool:
+    """Every clock time in a claim must match a cited event (mm:ss ±15 s, whole minutes ±60 s)."""
+    for m in _MMSS_RE.finditer(text):
+        t = int(m.group(1)) * 60 + int(m.group(2))
+        if not any(abs(t - c) <= 15 for c in cited):
+            return False
+    for m in _MIN_RE.finditer(text):
+        t = int(m.group(1) or m.group(2)) * 60
+        if not any(abs(t - c) <= 60 for c in cited):
+            return False
+    return True
+
+
+def _sunk_phases(evidence: list[dict[str, Any]]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for ev in evidence:
+        if ev.get("kind") == "victim" and ev.get("killed") and ev.get("kill_phase") and ev.get("ship"):
+            out[str(ev["ship"]).lower()] = str(ev["kill_phase"])
+        if ev.get("kind") == "battle_arc":
+            for e in ev.get("events") or []:
+                if isinstance(e, dict) and e.get("event") == "you_sank" and e.get("ship") and e.get("phase"):
+                    out.setdefault(str(e["ship"]).lower(), str(e["phase"]))
+    return out
+
+
+def _all_ship_names(evidence: list[dict[str, Any]]) -> list[str]:
+    names = {str(ev["ship"]).lower() for ev in evidence if ev.get("ship")}
+    for ev in evidence:
+        for e in ev.get("events") or []:
+            if isinstance(e, dict) and e.get("ship"):
+                names.add(str(e["ship"]).lower())
+    return sorted(names, key=len, reverse=True)
+
+
+def _mentions(clause: str, names: list[str]) -> list[str]:
+    """Ship names in a clause, longest first and non-overlapping (Bismarck B is not Bismarck)."""
+    low = clause.lower()
+    taken = [False] * len(low)
+    found: list[str] = []
+    for name in names:
+        start = 0
+        while (i := low.find(name, start)) >= 0:
+            j = i + len(name)
+            if not any(taken[i:j]):
+                for x in range(i, j):
+                    taken[x] = True
+                found.append(name)
+            start = j
+    return found
 
 
 def _timeline_order_issues(text: str, evidence: list[dict[str, Any]], lang: str) -> list[str]:
-    """Reject sequencing words placed right before a sunk ship whose kill phase contradicts them."""
+    """Reject early/late sequencing cues tied (same clause, with a kill verb) to a kill from another phase."""
+    sunk = _sunk_phases(evidence)
+    if not sunk:
+        return []
+    names = _all_ship_names(evidence)
+    zh = lang == "zh"
     issues: list[str] = []
-    for ev in evidence:
-        if ev.get("kind") != "victim" or not ev.get("killed") or not ev.get("kill_phase") or not ev.get("ship"):
+    for clause in _CLAUSE_SPLIT.split(text):
+        if not clause.strip():
             continue
-        ship = str(ev["ship"])
-        phase = str(ev["kill_phase"])
-        for m in re.finditer(re.escape(ship), text):
-            window = text[max(0, m.start() - 24) : m.start()]
-            if lang == "zh":
-                late = any(w in window for w in _LATE_WORDS_ZH)
-                early = any(w in window for w in _EARLY_WORDS_ZH)
-                is_late, is_early = phase == "后期", phase == "前期"
-            else:
-                late = bool(_LATE_WORDS_EN.search(window))
-                early = bool(_EARLY_WORDS_EN.search(window))
-                is_late, is_early = phase == "late", phase == "early"
+        if zh:
+            late = any(w in clause for w in _LATE_WORDS_ZH)
+            early = any(w in clause for w in _EARLY_WORDS_ZH)
+            has_kill = bool(_KILL_VERBS_ZH.search(clause))
+        else:
+            late = bool(_LATE_WORDS_EN.search(clause))
+            early = bool(_EARLY_WORDS_EN.search(clause))
+            has_kill = bool(_KILL_VERBS_EN.search(clause))
+        if not (late or early) or not has_kill:
+            continue
+        for name in _mentions(clause, names):
+            phase = sunk.get(name)
+            if phase is None:
+                continue
+            is_late = phase in ("后期", "late")
+            is_early = phase in ("前期", "early")
             if (late and not is_late) or (early and not is_early):
-                issues.append(f"timeline_order:{ship}")
-                break
+                issue = f"timeline_order:{name}"
+                if issue not in issues:
+                    issues.append(issue)
     return issues
 
 
@@ -211,12 +293,12 @@ def validate_llm_summary(
                 reasons.append(f"unknown_fact_refs:{','.join(bad_refs)}")
             else:
                 cited_evs = [ev_by_id[r] for r in ref_strs]
-                cited_has_time = any(
-                    any(k in e for k in ("at_sec", "start_sec", "start_ms", "kill_t_sec", "duration_sec"))
-                    for e in cited_evs
-                )
-                if not cited_has_time and _TIMESTAMP_RE.search(ctext):
-                    reasons.append("claim_hallucinated_timestamp")
+                cited_times = _cited_times_sec(cited_evs)
+                if _TIMESTAMP_RE.search(ctext):
+                    if not cited_times:
+                        reasons.append("claim_hallucinated_timestamp")
+                    elif not _claim_times_match(ctext, cited_times):
+                        reasons.append("claim_timestamp_mismatch")
                 cited_nums = _extract_numeric_values(cited_evs)
                 for q in _extract_claim_large_quantities(ctext):
                     if cited_nums and not any(
@@ -228,6 +310,9 @@ def validate_llm_summary(
     full_text = " ".join([headline, summary, *(c["text"] for c in claims), role_fit["note"]])
 
     # 3. Time-window & pursuit attribution honesty check
+    # Visible prose narrates with phase words only; exact clock times may appear in claims (fact-checked above).
+    if _TIMESTAMP_RE.search(" ".join([headline, summary, role_fit["note"]])):
+        reasons.append("prose_timestamp")
     if data_tier in ("wg_api_exact", "wg_api_diluted", "replay_results"):
         # Only allow timestamps if death/kill_t_sec exists in replay_results, never on wg_api
         has_time_ev = any(
