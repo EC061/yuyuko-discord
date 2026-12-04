@@ -23,6 +23,7 @@ from wows_bot.clients.wg_api import (
 from wows_bot.config import Realm
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import Repository, ShipMeta
+from wows_bot.services import econ_items
 from wows_bot.services.events import EventBus
 from wows_bot.services.pr import calculate_pr_aggregate, calculate_pr_single_ship, classify_pr
 from wows_bot.services.rating import (
@@ -247,13 +248,25 @@ def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
     """
     is_enemy = p.get("team") != "friendly"
     is_self = bool(p.get("is_self"))
-    return {
+    out = {
         k: v
         for k, v in p.items()
         if k != "pre_ship_snapshot"
         and not (is_enemy and k in ("earned_xp", "earned_credits"))
         and not ((is_enemy or not is_self) and k in _SELF_ONLY_EARNING_KEYS)
     }
+    bd = out.get("earned_breakdown")
+    if isinstance(bd, dict):
+        sources = [
+            str(item.get("source"))
+            for section in ("credits", "xp", "free_xp")
+            for item in ((bd.get(section) or {}).get("bonuses") or [])
+            if isinstance(item, dict)
+        ]
+        names = econ_items.names_for(sources)
+        if names:
+            out["earned_source_names"] = names
+    return out
 
 
 def serialize_match_for_client(match_doc: dict[str, Any]) -> dict[str, Any]:

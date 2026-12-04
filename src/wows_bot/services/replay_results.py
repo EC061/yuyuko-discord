@@ -1133,8 +1133,16 @@ MAX_ECON_ITEMS = 24
 
 
 def _econ_source(raw: Any) -> str:
-    """Bounded, full-match ASCII id for a client-supplied economics modifier source."""
+    """Bounded id for a client-supplied economics modifier source.
+
+    String ids (FIRST_WIN, CLAN_SUPPLY_BONUS) are kept when they are plain ASCII; numeric game item ids
+    (camo boosts, bonus packages, signals) become `ITEM:<id>` so their in-game name can be looked up.
+    """
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw < (1 << 40):
+        return f"ITEM:{raw}"
     s = raw if isinstance(raw, str) else ""
+    if s.isdigit() and 0 < len(s) <= 13:
+        return f"ITEM:{int(s)}"
     return s if _ECON_SOURCE_RE.fullmatch(s) else "OTHER"
 
 

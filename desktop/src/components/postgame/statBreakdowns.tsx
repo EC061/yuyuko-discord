@@ -1,6 +1,6 @@
 import React from "react";
 import type { EarnedBonusItem, EarnedBreakdown, RadarPlayer } from "../../types";
-import { earningsSourceLabel, formatFactorPct, formatSignedAmount } from "../../lib/earningsLabels";
+import { earningsSourceLabel, formatFactorPct, formatSignedAmount, type SourceNames } from "../../lib/earningsLabels";
 import { DAMAGE_CATEGORIES } from "../../lib/replayStats";
 import { BreakdownTable, type BreakdownRow } from "./StatHover";
 
@@ -17,17 +17,21 @@ function adjustmentRow(n: number | undefined, zh: boolean): BreakdownRow[] {
   return [{ label: zh ? "其他调整" : "Other adjustment", value: formatSignedAmount(n), tone: n > 0 ? "pos" : "neg" }];
 }
 
-function bonusRows(items: EarnedBonusItem[], zh: boolean): BreakdownRow[] {
+function bonusRows(items: EarnedBonusItem[], zh: boolean, names?: SourceNames): BreakdownRow[] {
   return items
     .filter((b) => b.amount !== 0)
-    .map((b) => ({
-      label: b.factor !== null && b.factor !== 0 ? `${earningsSourceLabel(b.source, zh)} ${formatFactorPct(b.factor)}` : earningsSourceLabel(b.source, zh),
+    .map((b) => {
+      const name = earningsSourceLabel(b.source, zh, names);
+      // In-game names often already carry the percentage (「全局经验+2400%」): don't repeat it.
+      const withPct = b.factor !== null && b.factor !== 0 && !name.includes("%") ? `${name} ${formatFactorPct(b.factor)}` : name;
+      return { label: withPct,
       value: formatSignedAmount(b.amount),
       tone: b.amount > 0 ? ("pos" as const) : ("neg" as const),
-    }));
+      };
+    });
 }
 
-export function creditsBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactNode | null {
+export function creditsBreakdown(bd: EarnedBreakdown, zh: boolean, names?: SourceNames): React.ReactNode | null {
   const c = bd.credits;
   if (!c) return null;
   const rows: BreakdownRow[] = [{ label: zh ? "原始收益" : "Earned (raw)", value: full(c.base) }];
@@ -40,7 +44,7 @@ export function creditsBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactN
       value: formatSignedAmount(c.premium_amount),
       tone: "pos",
     });
-  rows.push(...bonusRows(c.bonuses, zh));
+  rows.push(...bonusRows(c.bonuses, zh, names));
   const costs: Array<[keyof typeof c.costs, string, string]> = [
     ["repair", "维修", "Repair"],
     ["ammo", "弹药与消耗品", "Ammo & consumables"],
@@ -53,7 +57,7 @@ export function creditsBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactN
     rows.push({ label: zh ? z : e, value: formatSignedAmount(-c.costs[k]), tone: "neg" });
     if (k === "repair") {
       for (const d of c.repair_discounts) {
-        rows.push({ label: `${earningsSourceLabel(d.source, zh)} ${formatFactorPct(d.factor)}`, value: zh ? "已计入" : "incl.", tone: "muted", sub: true });
+        rows.push({ label: `${earningsSourceLabel(d.source, zh, names)} ${formatFactorPct(d.factor)}`, value: zh ? "已计入" : "incl.", tone: "muted", sub: true });
       }
     }
   }
@@ -62,7 +66,7 @@ export function creditsBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactN
   return <BreakdownTable title={zh ? "银币明细" : "Credits breakdown"} rows={rows} />;
 }
 
-export function xpBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactNode | null {
+export function xpBreakdown(bd: EarnedBreakdown, zh: boolean, names?: SourceNames): React.ReactNode | null {
   const x = bd.xp;
   if (!x) return null;
   const rows: BreakdownRow[] = [{ label: zh ? "裸经验" : "Base XP", value: full(x.base) }];
@@ -73,18 +77,18 @@ export function xpBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactNode |
       value: formatSignedAmount(x.premium_amount),
       tone: "pos",
     });
-  rows.push(...bonusRows(x.bonuses, zh));
+  rows.push(...bonusRows(x.bonuses, zh, names));
   rows.push(...adjustmentRow(x.adjustment, zh));
   rows.push({ label: zh ? "结算经验" : "Total ship XP", value: full(x.total), tone: "total" });
   return <BreakdownTable title={zh ? "经验明细" : "Ship XP breakdown"} rows={rows} />;
 }
 
-export function freeXpBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactNode | null {
+export function freeXpBreakdown(bd: EarnedBreakdown, zh: boolean, names?: SourceNames): React.ReactNode | null {
   const f = bd.free_xp;
   if (!f) return null;
   const rows: BreakdownRow[] = [
     { label: zh ? `基础（结算前经验 ×${f.factor}）` : `Base (pre-bonus XP ×${f.factor})`, value: full(f.base) },
-    ...bonusRows(f.bonuses, zh),
+    ...bonusRows(f.bonuses, zh, names),
     ...adjustmentRow(f.adjustment, zh),
     { label: zh ? "全局经验" : "Free XP", value: full(f.total), tone: "total" },
   ];

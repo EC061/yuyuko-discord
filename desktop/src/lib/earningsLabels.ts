@@ -2,7 +2,7 @@
 
 const EXACT: Record<string, { zh: string; en: string }> = {
   FIRST_WIN: { zh: "首胜", en: "First victory" },
-  CLAN_SUPPLY_BONUS: { zh: "军团补给", en: "Clan supply" },
+  CLAN_SUPPLY_BONUS: { zh: "军团奖励", en: "Clan bonus" },
   IDS_CLAN_SUPPLY_REPAIR_DISCOUNT: { zh: "军团维修折扣", en: "Clan repair discount" },
   IDS_SSE_REPAIR_DISCOUNT: { zh: "活动维修折扣", en: "Event repair discount" },
 };
@@ -24,7 +24,13 @@ export function humanizeSourceId(id: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
-export function earningsSourceLabel(id: string, zh: boolean): string {
+export type SourceNames = Record<string, { en: string; zh: string }> | null | undefined;
+
+export function earningsSourceLabel(id: string, zh: boolean, names?: SourceNames): string {
+  const named = names?.[id];
+  if (named) return (zh ? named.zh : named.en) || named.en || named.zh;
+  if (/^ITEM:\d+$/.test(id || "")) return zh ? "加成道具" : "Bonus item";
+  if ((id || "").toUpperCase() === "OTHER") return zh ? "其他加成" : "Other bonus";
   const key = (id || "").toUpperCase();
   const exact = EXACT[key];
   if (exact) return zh ? exact.zh : exact.en;

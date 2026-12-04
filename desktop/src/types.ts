@@ -253,6 +253,8 @@ export interface RadarPlayer {
   /** Own ship only: free XP and the in-game style economics breakdown. */
   earned_free_xp?: number | null;
   earned_breakdown?: EarnedBreakdown | null;
+  /** In-game names for numeric bonus sources (`ITEM:<id>`) in `earned_breakdown`, resolved by the server. */
+  earned_source_names?: Record<string, { en: string; zh: string }> | null;
   /** Replay only: damage taken by category (same keys as actual_damage_breakdown). */
   actual_received_damage_breakdown?: Record<string, number> | null;
   /** Replay only: lower bound of HP healed (damage taken − HP actually lost). */
