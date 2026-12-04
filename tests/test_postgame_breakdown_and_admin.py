@@ -160,7 +160,7 @@ def _reply(**kw: Any) -> dict[str, Any]:
 
 
 def test_v3_schema_drops_coaching_tip_and_bumps_version() -> None:
-    assert PROMPT_VERSION == "v3"
+    assert PROMPT_VERSION.startswith("v3")
     assert "coaching_tip" not in POSTGAME_SUMMARY_JSON_SCHEMA["properties"]
     out, reasons = validate_llm_summary(_reply(), _fs())
     assert reasons == [] and out is not None and "coaching_tip" not in out

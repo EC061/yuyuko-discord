@@ -97,6 +97,36 @@ def _count_quantities(text: str) -> int:
     return n + len(_NUM_TOKEN_RE.findall(t)) + len(_ZH_QTY_RE.findall(t)) + len(_EN_QTY_RE.findall(t))
 
 
+_LATE_WORDS_ZH = ("最后", "收尾", "最终", "临了", "尾声", "残局")
+_EARLY_WORDS_ZH = ("开局", "一上来", "一开始", "开场")
+_LATE_WORDS_EN = re.compile(r"\b(finally|at the end|to close it out|late game|in the end|endgame)\b", re.I)
+_EARLY_WORDS_EN = re.compile(r"\b(early on|opened with|right away|from the start|at the start)\b", re.I)
+
+
+def _timeline_order_issues(text: str, evidence: list[dict[str, Any]], lang: str) -> list[str]:
+    """Reject sequencing words placed right before a sunk ship whose kill phase contradicts them."""
+    issues: list[str] = []
+    for ev in evidence:
+        if ev.get("kind") != "victim" or not ev.get("killed") or not ev.get("kill_phase") or not ev.get("ship"):
+            continue
+        ship = str(ev["ship"])
+        phase = str(ev["kill_phase"])
+        for m in re.finditer(re.escape(ship), text):
+            window = text[max(0, m.start() - 24) : m.start()]
+            if lang == "zh":
+                late = any(w in window for w in _LATE_WORDS_ZH)
+                early = any(w in window for w in _EARLY_WORDS_ZH)
+                is_late, is_early = phase == "后期", phase == "前期"
+            else:
+                late = bool(_LATE_WORDS_EN.search(window))
+                early = bool(_EARLY_WORDS_EN.search(window))
+                is_late, is_early = phase == "late", phase == "early"
+            if (late and not is_late) or (early and not is_early):
+                issues.append(f"timeline_order:{ship}")
+                break
+    return issues
+
+
 def _sanitize_text(text: str) -> str:
     cleaned = _CONTROL_AND_BIDI_RE.sub("", text or "")
     cleaned = _HTML_TAG_RE.sub("", cleaned)
@@ -245,6 +275,9 @@ def validate_llm_summary(
         pat = re.compile(r"(大保健|回血|维修小组)") if lang == "zh" else re.compile(r"\b(repair party|superheal)\b", re.I)
         if _has_affirmative(full_text, pat, lang):
             reasons.append("anti_cap_heal")
+
+    # 4b. Timeline order: "finally / at the end" must not be attached to a kill that wasn't late.
+    reasons.extend(_timeline_order_issues(f"{headline} {summary}", evidence, lang))
 
     # 5. Tone consistency vs rating_0_10
     rating = (fact_sheet.get("subject") or {}).get("rating_0_10")
