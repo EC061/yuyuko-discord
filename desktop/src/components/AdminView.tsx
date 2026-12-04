@@ -11,6 +11,7 @@ import {
   ClipboardList,
   LayoutDashboard,
   UserSearch,
+  Gauge,
   Copy,
   Hourglass,
   KeyRound,
@@ -33,6 +34,7 @@ import {
 import { apiRequest, type ApiEnvelope } from "../lib/bridge";
 import { AdminOverview } from "./admin/AdminOverview";
 import { AdminPlayers } from "./admin/AdminPlayers";
+import { AdminCalibration } from "./admin/AdminCalibration";
 import type {
   AdminAccountItem,
   AdminAccountsResponse,
@@ -52,8 +54,8 @@ interface Props {
   onLog?: (message: string) => void;
 }
 
-type SubTab = "overview" | "players" | "users" | "invites" | "audit";
-const SUB_TABS: SubTab[] = ["overview", "players", "users", "invites", "audit"];
+type SubTab = "overview" | "players" | "calibration" | "users" | "invites" | "audit";
+const SUB_TABS: SubTab[] = ["overview", "players", "calibration", "users", "invites", "audit"];
 type StatusFilter = "all" | "pending" | "approved" | "banned";
 type AuthFilter = "all" | "discord" | "email";
 type TtlPreset = "24" | "168" | "720" | "never";
@@ -159,6 +161,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
   const [visited, setVisited] = useState<Set<SubTab>>(() => new Set<SubTab>(["overview"]));
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [playersNonce, setPlayersNonce] = useState(0);
+  const [calibNonce, setCalibNonce] = useState(0);
   const [selectedPlayer, setSelectedPlayer] = useState<{ account_id: string; label: string } | null>(null);
   // Global player filter: scopes Overview, Players, Users & Auth and Audit Log. Persisted per admin
   // (account id only — the label, which may be an email, is fetched again on restore).
@@ -660,6 +663,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
     setNotice(null);
     if (sub === "overview") setRefreshNonce((n) => n + 1);
     if (sub === "players") setPlayersNonce((n) => n + 1);
+    if (sub === "calibration") setCalibNonce((n) => n + 1);
     void loadUsers();
     if (sub === "invites") void loadInvites();
     if (sub === "audit") void loadAudit();
@@ -775,6 +779,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
             [
               ["overview", zh ? "数据总览" : "Overview", <LayoutDashboard key="i" className="w-3.5 h-3.5" />],
               ["players", zh ? "玩家统计" : "Players", <UserSearch key="i" className="w-3.5 h-3.5" />],
+              ["calibration", zh ? "评分校准" : "Rating calibration", <Gauge key="i" className="w-3.5 h-3.5" />],
               ["users", zh ? "用户与认证" : "Users & Auth", <Users key="i" className="w-3.5 h-3.5" />],
               ["invites", zh ? "邀请码管理" : "Invite Codes", <Ticket key="i" className="w-3.5 h-3.5" />],
               ["audit", zh ? "审计日志" : "Audit Log", <ClipboardList key="i" className="w-3.5 h-3.5" />],
@@ -823,6 +828,12 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
               filterId={filterId}
               onFilter={setPlayerFilter}
             />
+          </div>
+        )}
+
+        {visited.has("calibration") && (
+          <div role="tabpanel" id="admin-panel-calibration" aria-labelledby="admin-tab-calibration" hidden={sub !== "calibration"}>
+            <AdminCalibration lang={lang} call={call} accountId={filterId} refreshNonce={calibNonce} />
           </div>
         )}
 
