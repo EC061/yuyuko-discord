@@ -27,6 +27,7 @@ from wows_bot.db.repository import Repository
 from wows_bot.db.schema import DatabaseManager
 from wows_bot.db.wg_auth_repo import WgAuthRepository
 from wows_bot.i18n import I18n
+from wows_bot.services import econ_items
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
 from wows_bot.services.festive.service import FestiveService
@@ -221,6 +222,7 @@ async def run_app(settings: Settings) -> None:
             loop.add_signal_handler(sig, _request_shutdown)
 
     # Explicit independent component supervision (never cancels sibling components on error)
+    aux_tasks: list[asyncio.Task[None]] = []
     supervised_tasks: list[asyncio.Task[None]] = []
 
     if run_api:
@@ -280,6 +282,11 @@ async def run_app(settings: Settings) -> None:
                         await asyncio.wait_for(shutdown_event.wait(), timeout=5.0)
 
         supervised_tasks.append(asyncio.create_task(_run_api_supervised(), name="api-server"))
+        # In-game names for economy bonus items in post-game breakdowns (Vortex catalog, refreshed daily).
+        # Auxiliary: not supervised, so it never keeps the process alive; cancelled on shutdown.
+        aux_tasks.append(
+            asyncio.create_task(econ_items.refresh_loop(repo.db, shutdown_event), name="econ-item-names")
+        )
 
     if wg_auth.enabled and not settings.workers_enabled and settings.wg_auth_origin == "prod":
         logger.warning(
@@ -322,6 +329,10 @@ async def run_app(settings: Settings) -> None:
             await asyncio.gather(*supervised_tasks, return_exceptions=True)
     finally:
         shutdown_event.set()
+        for t in aux_tasks:
+            t.cancel()
+        if aux_tasks:
+            await asyncio.gather(*aux_tasks, return_exceptions=True)
         if uvicorn_server is not None:
             uvicorn_server.should_exit = True
         cur = bot_holder[0]

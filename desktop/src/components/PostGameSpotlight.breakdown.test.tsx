@@ -37,7 +37,16 @@ const BREAKDOWN: EarnedBreakdown = {
     ],
     total: 4615,
   },
-  free_xp: { base: 302, factor: 0.1, enabled: true, bonuses: [], total: 302 },
+  free_xp: {
+    base: 258,
+    factor: 0.1,
+    enabled: true,
+    bonuses: [
+      { source: "ITEM:4249874352", bucket: "mod", factor: 24, amount: 6192 },
+      { source: "ITEM:4284870576", bucket: "mod", factor: 1, amount: 258 },
+    ],
+    total: 6708,
+  },
 };
 
 function mkPlayer(overrides: Partial<RadarPlayer> = {}): RadarPlayer {
@@ -72,6 +81,10 @@ function mkPlayer(overrides: Partial<RadarPlayer> = {}): RadarPlayer {
     earned_credits: 244414,
     earned_free_xp: 302,
     earned_breakdown: BREAKDOWN,
+    earned_source_names: {
+      "ITEM:4249874352": { en: "Free XP +2,400%", zh: "全局经验+2400%" },
+      "ITEM:4284870576": { en: "Bonus Package", zh: "加成包" },
+    },
     highlight_tags: [],
     ...overrides,
   } as RadarPlayer;
@@ -159,12 +172,16 @@ describe("Spotlight stat hover breakdowns", () => {
     fireEvent.focus(screen.getByTestId("stat-xp-SelfPlayer"));
     let t = within(screen.getByRole("tooltip"));
     expect(t.getByText("First victory +50%")).toBeTruthy();
-    expect(t.getByText("Clan supply +3%")).toBeTruthy();
+    expect(t.getByText("Clan bonus +3%")).toBeTruthy();
     expect(t.getByText("4,615")).toBeTruthy();
     fireEvent.blur(screen.getByTestId("stat-xp-SelfPlayer"));
 
     fireEvent.focus(screen.getByTestId("stat-freexp-SelfPlayer"));
-    expect(within(screen.getByRole("tooltip")).getByText(/Estimated from replay/)).toBeTruthy();
+    t = within(screen.getByRole("tooltip"));
+    expect(t.getByText(/Estimated from replay/)).toBeTruthy();
+    // In-game names; the name already carries its % so it isn't repeated, else the % is appended
+    expect(t.getByText("Free XP +2,400%")).toBeTruthy();
+    expect(t.getByText("Bonus Package +100%")).toBeTruthy();
     fireEvent.blur(screen.getByTestId("stat-freexp-SelfPlayer"));
 
     fireEvent.focus(screen.getByTestId("stat-damage-SelfPlayer"));

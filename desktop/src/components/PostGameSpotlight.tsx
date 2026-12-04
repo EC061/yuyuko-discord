@@ -866,7 +866,7 @@ function SpotlightCard({
                   <MiniStat
                     label={zh ? "结算经验" : "Ship XP"}
                     value={p.earned_xp.toLocaleString()}
-                    breakdown={earned ? xpBreakdown(earned, zh) : null}
+                    breakdown={earned ? xpBreakdown(earned, zh, p.earned_source_names) : null}
                     testId={`stat-xp-${p.nickname}`}
                   />
                 )}
@@ -874,7 +874,7 @@ function SpotlightCard({
                   <MiniStat
                     label={zh ? "全局经验" : "Free XP"}
                     value={p.earned_free_xp.toLocaleString()}
-                    breakdown={earned ? freeXpBreakdown(earned, zh) : null}
+                    breakdown={earned ? freeXpBreakdown(earned, zh, p.earned_source_names) : null}
                     testId={`stat-freexp-${p.nickname}`}
                   />
                 )}
@@ -884,7 +884,7 @@ function SpotlightCard({
                       label={zh ? "银币（原始）" : "Credits (raw)"}
                       value={earned.credits.base.toLocaleString()}
                       sub={`${zh ? "净" : "net"} ${formatCompactNumber(p.earned_credits)}`}
-                      breakdown={creditsBreakdown(earned, zh)}
+                      breakdown={creditsBreakdown(earned, zh, p.earned_source_names)}
                       testId={`stat-credits-${p.nickname}`}
                       className="@[320px]:col-span-2"
                     />
