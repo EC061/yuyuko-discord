@@ -161,6 +161,7 @@ function MiniStat({
   sub,
   breakdown,
   testId,
+  className,
 }: {
   label: string;
   value: React.ReactNode;
@@ -168,9 +169,10 @@ function MiniStat({
   /** Hover / focus / tap popover content; stats without one render exactly as before. */
   breakdown?: React.ReactNode | null;
   testId?: string;
+  className?: string;
 }) {
   return (
-    <div className="min-w-0">
+    <div className={`min-w-0 ${className ?? ""}`}>
       <div className="text-[11px] text-[var(--text-muted)] truncate">{label}</div>
       <div className="text-[12px] font-semibold num text-[var(--text-primary)] truncate flex items-baseline gap-1">
         {breakdown ? (
@@ -236,6 +238,13 @@ function SpotlightCard({
   const replay = exact && isReplaySourced(p);
   const reviewReady = hasDisplayableReview(aiResp);
   const showAiView = reviewView === "ai" && reviewReady && aiResp?.summary != null;
+
+  useEffect(
+    () => () => {
+      reqGenRef.current += 1; // stop any in-flight poll loop on unmount
+    },
+    []
+  );
 
   useEffect(() => {
     reqGenRef.current += 1;
@@ -405,6 +414,7 @@ function SpotlightCard({
           setAiTimedOut(false);
           setAiUnavailable(null);
           setAiError(null);
+          setRegenState((st) => (st === "running" ? null : st));
         } else if (isLlmUnavailableResponse(res.body)) {
           setAiByLang((prev) => {
             const next = { ...prev };
@@ -535,13 +545,19 @@ function SpotlightCard({
         setRegenState("failed");
         return;
       }
-      if (res.body.status !== "pending") {
-        if (hasDisplayableReview(res.body)) {
-          setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
-          setRegenState(null);
+      const applyResult = (body: PostGameSummaryResponse) => {
+        if (hasDisplayableReview(body)) {
+          // An unchanged review means the server kept/restored the previous one.
+          const unchanged = JSON.stringify(body.summary) === prevSummaryJson;
+          setAiByLang((prev) => ({ ...prev, [targetLang]: body }));
+          setReviewView("ai");
+          setRegenState(unchanged ? "failed" : null);
         } else {
           setRegenState("failed");
         }
+      };
+      if (res.body.status !== "pending" && !res.body.regenerating) {
+        applyResult(res.body);
         return;
       }
       for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt += 1) {
@@ -554,16 +570,9 @@ function SpotlightCard({
           continue;
         }
         if (reqGenRef.current !== gen) return;
-        if (!poll.ok || !poll.body || !sameTarget(poll.body) || poll.body.status === "pending") continue;
-        if (hasDisplayableReview(poll.body)) {
-          // An unchanged review means the server restored the previous one after a failed run.
-          const unchanged = JSON.stringify(poll.body.summary) === prevSummaryJson;
-          setAiByLang((prev) => ({ ...prev, [targetLang]: poll.body }));
-          setReviewView("ai");
-          setRegenState(unchanged ? "failed" : null);
-        } else {
-          setRegenState("failed");
-        }
+        if (!poll.ok || !poll.body || !sameTarget(poll.body)) continue;
+        if (poll.body.status === "pending" || poll.body.regenerating) continue;
+        applyResult(poll.body);
         return;
       }
       setRegenState("failed");
@@ -571,6 +580,8 @@ function SpotlightCard({
       if (reqGenRef.current === gen) setRegenState("failed");
     } finally {
       regenInFlightRef.current = false;
+      // Superseded (WS push applied the new review, another request, ...): never leave it spinning.
+      if (reqGenRef.current !== gen) setRegenState((st) => (st === "running" ? null : st));
     }
   };
 
@@ -847,6 +858,7 @@ function SpotlightCard({
                       sub={`${zh ? "净" : "net"} ${formatCompactNumber(p.earned_credits)}`}
                       breakdown={creditsBreakdown(earned, zh)}
                       testId={`stat-credits-${p.nickname}`}
+                      className="@[320px]:col-span-2"
                     />
                   ) : (
                     <MiniStat label={zh ? "银币" : "Credits"} value={formatCompactNumber(p.earned_credits)} />
@@ -958,7 +970,7 @@ function SpotlightCard({
                   </p>
                 )}
               {regenState === "failed" && (
-                <p className="text-[11px] text-[var(--text-muted)]" role="status">
+                <p className="text-[11px] text-[var(--text-muted)]">
                   {zh ? "重新生成失败，已保留原复盘。" : "Regenerate failed — kept the previous review."}
                 </p>
               )}
@@ -1016,6 +1028,11 @@ function SpotlightCard({
               {aiUnavailable === "temporarily_unavailable" && (
                 <p className="text-[11px] text-[var(--text-muted)]">
                   {zh ? "AI 复盘暂不可用，请稍后重试。" : "AI review temporarily unavailable — please retry later."}
+                </p>
+              )}
+              {regenState === "failed" && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "重新生成失败，已保留原复盘。" : "Regenerate failed — kept the previous review."}
                 </p>
               )}
               {aiTimedOut && (

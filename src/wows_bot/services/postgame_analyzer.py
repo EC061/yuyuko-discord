@@ -976,51 +976,41 @@ def build_deterministic_summary_v2(
     if not claims and evidence:
         claims.append({"text": profile.playstyle(lang), "fact_refs": [evidence[0]["id"]]})
 
+    # Fallback only knows the rating and the result: judge those, never invent a battle story.
     won = outcome == "win"
     lost = outcome == "loss"
     if rating >= 7.5:
-        hl = (
-            ("一个人把对面送回港口" if won else "水表站着输，队友躺着输")
-            if zh
-            else ("Solo-carried the whole lobby" if won else "Did everything except win")
-        )
         verdict = "exemplary"
+        hl = ("这把发挥是真的顶" if won else "打得很顶，结果不给面子" if lost else "这把发挥是真的顶") if zh else (
+            "Top-tier game, GG" if won else "Played great, result didn't care" if lost else "Top-tier game"
+        )
+        jab_zh, jab_en = "这种发挥值得在车队里吹一周。", "Brag about this one all week."
     elif rating >= 6.0:
-        hl = ("这把有活，没白开" if won else "打得不赖，可惜没赢") if zh else ("Pulled your weight, nice" if won else "Decent game, wrong result")
         verdict = "solid"
+        hl = ("这把有活，没白开" if won else "打得不赖，可惜没赢" if lost else "这把有活") if zh else (
+            "Pulled your weight" if won else "Decent game, wrong result" if lost else "Pulled your weight"
+        )
+        jab_zh, jab_en = "不错，但离“带飞”还差一口气。", "Good, just not carry-good."
     elif rating >= 4.5:
-        hl = ("中规中矩，跟着赢了" if won else "平平无奇的一把") if zh else ("Along for the ride" if won else "Forgettable, honestly")
         verdict = "mixed"
+        hl = ("中规中矩，跟着赢了" if won else "平平无奇的一把" if lost else "平平无奇的一把") if zh else (
+            "Along for the ride" if won else "Forgettable, honestly"
+        )
+        jab_zh, jab_en = "不功不过，下把多带点存在感。", "Fine, not memorable."
     else:
-        hl = ("赢了，但别说是你带的" if won else "这把纯纯白给") if zh else ("Won, but not thanks to you" if won else "Free points for the enemy")
         verdict = "off_role"
+        hl = ("赢了，但别说是你带的" if won else "这把纯纯白给" if lost else "这把属实没开好") if zh else (
+            "Won, but not thanks to you" if won else "Free points for the enemy" if lost else "Rough one"
+        )
+        jab_zh, jab_en = "下把别光顾着看风景。", "Maybe try participating next time."
 
     role_txt = profile.role_label(lang)
     if zh:
-        story = (
-            f"这把你开{ship}打{role_txt}，"
-            + ("队友争气把局拿下了。" if won else "最后还是没能翻盘。" if lost else "打完收工。")
-        )
-        jab = (
-            "这种发挥值得在车队里吹一周。"
-            if rating >= 7.5
-            else "下把别光顾着看风景。"
-            if rating < 4.5
-            else "不功不过，下把多带点存在感。"
-        )
-        summary_txt = story + jab
+        result_zh = "这把赢了" if won else "这把输了" if lost else "这把打完了"
+        summary_txt = f"你开{ship}打{role_txt}，{result_zh}。{jab_zh}"
     else:
-        story = f"You took {ship} out as a {role_txt}" + (
-            " and the team got it done." if won else ", but it slipped away." if lost else "."
-        )
-        jab = (
-            " Brag about this one all week."
-            if rating >= 7.5
-            else " Maybe try participating next time."
-            if rating < 4.5
-            else " Fine, not memorable."
-        )
-        summary_txt = story + jab
+        result_en = "took the win" if won else "took the loss" if lost else "finished the match"
+        summary_txt = f"You took {ship} out as a {role_txt} and {result_en}. {jab_en}"
 
     return {
         "headline": hl,

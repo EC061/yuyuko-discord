@@ -327,7 +327,7 @@ def test_grounding_gate_rejects_anti_cap_pursuit_and_timestamps() -> None:
     # Explicit negation ("未带烟") + valid ref + positive tone passes!
     good = {
         "headline": "雷达米诺陶稳健输出带队取胜",
-        "summary": "未带烟雾的米诺陶本场打出9.8万伤害与2次击杀，表现出色。",
+        "summary": "未带烟雾的米诺陶这把靠雷达和AP把对面驱逐点得明明白白，赢得漂亮。",
         "claims": [{"text": "全场打出9.8万伤害与2击杀", "fact_refs": ["E1"]}],
         "role_fit": {"verdict": "exemplary", "note": "发挥了纯AP轻巡的核心威力。"},
         "coaching_tip": "未带烟时注意利用岛屿掩体控制交战距离。",
@@ -368,7 +368,7 @@ async def test_battle_scoped_dedup_one_generation_across_squad(tmp_path: Path) -
 
         llm_reply = {
             "headline": "大和稳健输出带队取胜",
-            "summary": "驾驶大和打出12万伤害与2次击杀，稳健带队赢下对局。",
+            "summary": "大和这把站稳正面一路轰过去，对面战列线被你按着打，赢得很轻松。",
             "claims": [{"text": "全场打出12万伤害、2击杀", "fact_refs": ["E1"]}],
             "role_fit": {"verdict": "exemplary", "note": "精准发挥460mm主炮压制力。"},
             "coaching_tip": "保持中远距离交叉火力并留意侧翼鱼雷。",
@@ -831,7 +831,7 @@ async def test_auto_generate_self_summary_triggers_on_replay_and_broadcasts_ws(t
 
         llm_reply = {
             "headline": "大和自动复盘测试成功",
-            "summary": "驾驶大和打出15万伤害与2次击杀，稳健赢下对局。",
+            "summary": "大和这把站稳正面一路轰过去，对面根本扛不住，稳稳拿下。",
             "claims": [{"text": "全场打出15万伤害、2击杀", "fact_refs": ["E1"]}],
             "role_fit": {"verdict": "exemplary", "note": "主炮压制力拉满。"},
             "coaching_tip": "继续保持中远距离交叉火力。",

@@ -1286,16 +1286,22 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                         discounts.append({"source": _econ_source(item[0]), "factor": round(f, 4)})
         net_credits = after_prem_credits + credit_bonuses - sum(costs.values())
         out["credits"] = max(-MAX_PRIVATE_CREDITS, min(MAX_PRIVATE_CREDITS, net_credits))
+        eff_pen = init_credits - max(0, init_credits - credits_pen)
+        prem_amt = after_prem_credits - credits_base if credits_enabled is not False else 0
+        shown = init_credits - eff_pen + credits_comp + prem_amt + credit_bonuses - sum(costs.values())
         breakdown["credits"] = {
             "base": init_credits,
-            "penalty": credits_pen,
+            "penalty": eff_pen,
             "compensation": credits_comp,
             "enabled": credits_enabled is not False,
+            "premium_type": prem_type,
             "premium_factor": round(cf, 4),
-            "premium_amount": after_prem_credits - credits_base if credits_enabled is not False else 0,
+            "premium_amount": prem_amt,
             "bonuses": credit_items,
             "costs": costs,
             "repair_discounts": discounts,
+            # Disabled earnings / bound clamps: rows always sum exactly to `net`.
+            "adjustment": out["credits"] - shown,
             "net": out["credits"],
         }
 
@@ -1316,13 +1322,18 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         xp_items = _subtotal_bonus_items(_sub_entry("ship_exp"), after_prem_xp)
         total_xp = after_prem_xp + sum(it["amount"] for it in xp_items)
         out["xp"] = max(0, min(MAX_PRIVATE_XP, total_xp))
+        xp_pen_eff = init_exp - exp_base
+        xp_prem_amt = after_prem_xp - exp_base if exp_enabled is not False else 0
+        xp_shown = init_exp - xp_pen_eff + xp_prem_amt + sum(it["amount"] for it in xp_items)
         breakdown["xp"] = {
             "base": init_exp,
-            "penalty": exp_pen,
+            "penalty": xp_pen_eff,
             "enabled": exp_enabled is not False,
+            "premium_type": prem_type,
             "premium_factor": round(xf, 4),
-            "premium_amount": after_prem_xp - exp_base if exp_enabled is not False else 0,
+            "premium_amount": xp_prem_amt,
             "bonuses": xp_items,
+            "adjustment": out["xp"] - xp_shown,
             "total": out["xp"],
         }
 
@@ -1331,7 +1342,9 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
         free_factor_raw = _com_val("free_exp_factor")
         if free_enabled is False:
             out["free_xp"] = 0
-            breakdown["free_xp"] = {"base": 0, "factor": 0.0, "enabled": False, "bonuses": [], "total": 0}
+            breakdown["free_xp"] = {
+                "base": 0, "factor": 0.0, "enabled": False, "bonuses": [], "adjustment": 0, "total": 0,
+            }
         elif isinstance(free_factor_raw, (int, float)) and not isinstance(free_factor_raw, bool):
             ff = _safe_econ_factor(free_factor_raw, default=0.0, lo=0.0, hi=1.0)
             free_base = int(round(after_prem_xp * ff))
@@ -1343,6 +1356,7 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 "factor": round(ff, 4),
                 "enabled": True,
                 "bonuses": free_items,
+                "adjustment": free_total - (free_base + sum(it["amount"] for it in free_items)),
                 "total": free_total,
             }
 
@@ -1367,9 +1381,8 @@ def _merge_private_earnings(cur: dict[str, Any], inc: dict[str, Any]) -> dict[st
         if c in src_bd:
             bd[c] = src_bd[c]
     if bd:
-        prem_src = inc_bd if inc_bd.get("premium_type") is not None and any(
-            inc.get(c) is not None for c in _PRIVATE_CURRENCIES
-        ) else cur_bd
+        # premium_type also lives in each currency section; the top-level copy follows credits.
+        prem_src = inc_bd if inc.get("credits") is not None else cur_bd
         if prem_src.get("premium_type") is not None:
             bd["premium_type"] = prem_src["premium_type"]
         out["breakdown"] = bd

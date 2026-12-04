@@ -646,16 +646,20 @@ async def get_player_postgame_summary(
         prompt_version=PROMPT_VERSION,
         schema_version=FACT_SHEET_SCHEMA_VERSION,
     )
+    regenerating = False
     if (
         cached
-        and cached.get("status") == "ready"
+        and cached.get("status") in ("ready", "pending")
         and cached.get("generator_kind") == "llm"
         and cached.get("summary")
     ):
+        # A pending row that still carries an LLM summary is an admin regenerate in flight (or an
+        # interrupted one): keep serving the previous review instead of hiding it.
         summary_out: dict[str, Any] | None = cached["summary"]
         gen_kind = "llm"
         cur_status = "ready"
         out_model_id = model_id
+        regenerating = cached.get("status") == "pending" and int(cached.get("lease_expires_at") or 0) > now
     elif (
         cached
         and cached.get("status") == "failed_cooldown"
@@ -692,6 +696,7 @@ async def get_player_postgame_summary(
         "model_id": out_model_id,
         "llm_enabled": llm_svc.enabled,
         "summary": summary_out,
+        "regenerating": regenerating,
         "verified_tags": verified_tags,
         "ship_profile": fact_sheet["ship_profile"],
         "evidence": fact_sheet["evidence"],
@@ -845,11 +850,12 @@ async def trigger_player_postgame_summary(
     )
     if (
         cached
-        and cached.get("status") == "ready"
+        and cached.get("status") in ("ready", "pending")
         and cached.get("generator_kind") == "llm"
         and cached.get("summary")
     ):
         return {
+            "regenerating": cached.get("status") == "pending" and int(cached.get("lease_expires_at") or 0) > now,
             "match_id": match_id,
             "battle_key": battle_key,
             "account_db_id": account_db_id,

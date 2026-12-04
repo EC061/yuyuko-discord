@@ -196,6 +196,27 @@ describe("Spotlight stat hover breakdowns", () => {
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
+  it("clicks inside a pinned popover never open the drawer; Escape anywhere closes it", () => {
+    const onOpen = renderCard(mkPlayer());
+    fireEvent.click(screen.getByTestId("stat-credits-SelfPlayer"));
+    const pop = screen.getByRole("tooltip");
+    fireEvent.click(within(pop).getByText("Repair"));
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(screen.getByRole("tooltip")).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    // Tap pin then outside tap closes
+    fireEvent.click(screen.getByTestId("stat-credits-SelfPlayer"));
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("falls back to the plain net credits cell without a credits breakdown", () => {
+    renderCard(mkPlayer({ earned_breakdown: { premium_type: 0 } }));
+    expect(screen.queryByTestId("stat-credits-SelfPlayer")).toBeNull();
+    expect(screen.getByText("Credits")).toBeTruthy();
+  });
+
   it("renders plain stats without breakdown data (teammates, older matches)", () => {
     renderCard(
       mkPlayer({
@@ -267,6 +288,65 @@ describe("Admin AI regenerate", () => {
     });
     expect(screen.getByText("Fresh roast just dropped")).toBeTruthy();
     expect(screen.getByText("Regenerate")).toBeTruthy();
+  });
+
+  it("a WS summary_ready push mid-regenerate applies the review and clears the spinner", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const onOpenBreakdown = vi.fn();
+    const props = {
+      title: "Spotlight",
+      players: [mkPlayer()],
+      tagMap: new Map(),
+      outcome: "win",
+      matchId: "m1",
+      lang: "en" as const,
+      onOpenBreakdown,
+      isAdmin: true,
+    };
+    const { rerender } = render(<SquadSpotlight {...props} />);
+    await act(async () => {});
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 202,
+      ok: true,
+      body: mkResp({ status: "pending", generator_kind: "none", summary: null }),
+    });
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValue({
+      status: 200,
+      ok: true,
+      body: mkResp({ summary: { ...mkResp().summary!, headline: "Pushed over the socket" } }),
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-regenerate-SelfPlayer"));
+    });
+    expect(screen.getByText("Regenerating…")).toBeTruthy();
+    rerender(
+      <SquadSpotlight
+        {...props}
+        summaryReadySignal={{ match_id: "m1", account_db_id: 1001, lang: "en", status: "ready", nonce: 1 }}
+      />
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(screen.getByText("Pushed over the socket")).toBeTruthy();
+    expect(screen.getByText("Regenerate")).toBeTruthy();
+  });
+
+  it("shows the admin quota message on 429 and hides Retry for admins on fallback", async () => {
+    vi.mocked(getPlayerPostGameSummary).mockReset();
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValue({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "failed_cooldown", generator_kind: "deterministic_v2", model_id: "deterministic_v2" }),
+    });
+    renderCard(mkPlayer(), { isAdmin: true, autoGenerateSelf: true });
+    await act(async () => {});
+    expect(screen.queryByTestId("spotlight-ai-retry-SelfPlayer")).toBeNull();
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({ status: 429, ok: false, body: null as never });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("spotlight-ai-regenerate-SelfPlayer"));
+    });
+    expect(screen.getByText("Regenerate limit reached — try again later.")).toBeTruthy();
   });
 
   it("reports a restored (unchanged) review as a failed regenerate and shows 403 text", async () => {

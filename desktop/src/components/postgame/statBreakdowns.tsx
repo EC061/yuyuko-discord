@@ -12,6 +12,11 @@ function premiumLabel(zh: boolean, premiumType: number | undefined, factor: numb
   return `${name} ×${factor}`;
 }
 
+function adjustmentRow(n: number | undefined, zh: boolean): BreakdownRow[] {
+  if (!n) return [];
+  return [{ label: zh ? "其他调整" : "Other adjustment", value: formatSignedAmount(n), tone: n > 0 ? "pos" : "neg" }];
+}
+
 function bonusRows(items: EarnedBonusItem[], zh: boolean): BreakdownRow[] {
   return items
     .filter((b) => b.amount !== 0)
@@ -31,7 +36,7 @@ export function creditsBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactN
     rows.push({ label: zh ? "补偿" : "Compensation", value: formatSignedAmount(c.compensation), tone: "pos" });
   if (c.premium_amount)
     rows.push({
-      label: premiumLabel(zh, bd.premium_type, c.premium_factor),
+      label: premiumLabel(zh, c.premium_type ?? bd.premium_type, c.premium_factor),
       value: formatSignedAmount(c.premium_amount),
       tone: "pos",
     });
@@ -52,6 +57,7 @@ export function creditsBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactN
       }
     }
   }
+  rows.push(...adjustmentRow(c.adjustment, zh));
   rows.push({ label: zh ? "净收益" : "Net", value: full(c.net), tone: "total" });
   return <BreakdownTable title={zh ? "银币明细" : "Credits breakdown"} rows={rows} />;
 }
@@ -62,8 +68,13 @@ export function xpBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactNode |
   const rows: BreakdownRow[] = [{ label: zh ? "裸经验" : "Base XP", value: full(x.base) }];
   if (x.penalty) rows.push({ label: zh ? "惩罚" : "Penalty", value: formatSignedAmount(-x.penalty), tone: "neg" });
   if (x.premium_amount)
-    rows.push({ label: premiumLabel(zh, bd.premium_type, x.premium_factor), value: formatSignedAmount(x.premium_amount), tone: "pos" });
+    rows.push({
+      label: premiumLabel(zh, x.premium_type ?? bd.premium_type, x.premium_factor),
+      value: formatSignedAmount(x.premium_amount),
+      tone: "pos",
+    });
   rows.push(...bonusRows(x.bonuses, zh));
+  rows.push(...adjustmentRow(x.adjustment, zh));
   rows.push({ label: zh ? "结算经验" : "Total ship XP", value: full(x.total), tone: "total" });
   return <BreakdownTable title={zh ? "经验明细" : "Ship XP breakdown"} rows={rows} />;
 }
@@ -74,6 +85,7 @@ export function freeXpBreakdown(bd: EarnedBreakdown, zh: boolean): React.ReactNo
   const rows: BreakdownRow[] = [
     { label: zh ? `基础（结算前经验 ×${f.factor}）` : `Base (pre-bonus XP ×${f.factor})`, value: full(f.base) },
     ...bonusRows(f.bonuses, zh),
+    ...adjustmentRow(f.adjustment, zh),
     { label: zh ? "全局经验" : "Free XP", value: full(f.total), tone: "total" },
   ];
   return (

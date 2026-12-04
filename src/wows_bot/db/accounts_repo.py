@@ -2326,6 +2326,33 @@ class AccountsRepository:
                         "generator_kind": r["generator_kind"],
                         "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
                     }
+                kept_llm = r["generator_kind"] == "llm" and bool(r["summary_json"])
+                if not force and st == "pending" and kept_llm:
+                    tx.execute(
+                        """
+                        UPDATE match_ai_summaries
+                        SET status = 'ready', lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+                        WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                          AND lang = ? AND input_revision = ? AND model_id = ?
+                          AND prompt_version = ? AND schema_version = ?
+                        """,
+                        [
+                            now,
+                            deployment_scope,
+                            battle_key,
+                            int(subject_account_db_id),
+                            lang,
+                            input_revision,
+                            model_id,
+                            prompt_version,
+                            int(schema_version),
+                        ],
+                    )
+                    return False, {
+                        "status": "ready",
+                        "generator_kind": "llm",
+                        "summary": json.loads(r["summary_json"]),
+                    }
                 if not force and st == "ready" and r["generator_kind"] == "llm":
                     return False, {
                         "status": st,
@@ -2469,7 +2496,7 @@ class AccountsRepository:
         schema_version: int,
         lease_token: str,
         cooldown_seconds: int = 60,
-    ) -> None:
+    ) -> bool:
         now = int(time.time())
         with self.db.transaction() as tx:
             tx.execute(
@@ -2494,6 +2521,7 @@ class AccountsRepository:
                     lease_token,
                 ],
             )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
 
     def restore_ai_summary_ready(
         self,
@@ -2548,8 +2576,11 @@ class AccountsRepository:
         prompt_version: str,
         schema_version: int,
         lease_token: str,
-    ) -> None:
-        """Delete a pending job row if this worker still holds its lease (e.g. skipped due to open circuit)."""
+    ) -> bool:
+        """Drop a pending job row if this worker still holds its lease (e.g. skipped due to open circuit).
+
+        A row still carrying a previous LLM summary (forced regenerate) is never deleted.
+        """
         with self.db.transaction() as tx:
             tx.execute(
                 """
@@ -2558,6 +2589,7 @@ class AccountsRepository:
                   AND lang = ? AND input_revision = ? AND model_id = ?
                   AND prompt_version = ? AND schema_version = ?
                   AND status = 'pending' AND lease_token = ?
+                  AND NOT (generator_kind = 'llm' AND summary_json IS NOT NULL)
                 """,
                 [
                     deployment_scope,
@@ -2571,6 +2603,49 @@ class AccountsRepository:
                     lease_token,
                 ],
             )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
+
+    def renew_ai_summary_lease(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+        lease_ttl_seconds: int,
+    ) -> bool:
+        """Extend a pending lease this worker still holds (called once LLM capacity is acquired)."""
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                UPDATE match_ai_summaries
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                  AND status = 'pending' AND lease_token = ?
+                """,
+                [
+                    now + max(15, int(lease_ttl_seconds)),
+                    now,
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                ],
+            )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
 
     def list_owner_matches_by_correlation(self, realm: str, correlation_key: str) -> list[dict[str, str]]:
         rows = self.db.query(

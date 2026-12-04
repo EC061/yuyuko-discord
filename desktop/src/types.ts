@@ -280,6 +280,9 @@ export interface EarnedBreakdown {
     bonuses: EarnedBonusItem[];
     costs: { repair: number; ammo: number; camo: number; signals: number; boosters: number };
     repair_discounts: Array<{ source: string; factor: number }>;
+    premium_type?: number;
+    /** Disabled earnings / bound clamps so the rows always sum to `net`. */
+    adjustment?: number;
     net: number;
   };
   xp?: {
@@ -289,9 +292,18 @@ export interface EarnedBreakdown {
     premium_factor: number;
     premium_amount: number;
     bonuses: EarnedBonusItem[];
+    premium_type?: number;
+    adjustment?: number;
     total: number;
   };
-  free_xp?: { base: number; factor: number; enabled: boolean; bonuses: EarnedBonusItem[]; total: number };
+  free_xp?: {
+    base: number;
+    factor: number;
+    enabled: boolean;
+    bonuses: EarnedBonusItem[];
+    adjustment?: number;
+    total: number;
+  };
 }
 
 export interface TeamAggregate {

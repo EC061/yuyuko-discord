@@ -173,9 +173,25 @@ def test_gate_rejects_stat_dumps_but_allows_story_numbers_and_hull_names() -> No
     hl = _reply(headline="吾妻打出13.9万输出")
     _, reasons = validate_llm_summary(hl, _fs())
     assert "headline_stat" in reasons
-    hull = _reply(summary="你开 U-2501 在 1v3 里一个人拿了 5 kills，对面直接崩了。")
-    out, reasons = validate_llm_summary(hull, _fs())
-    assert reasons == [] and out is not None
+    for dumpy in (
+        "You went off: 5 kills, 4 fires and the enemy just melted.",
+        "这把你5击杀、4点火，对面直接崩了。",
+        "这把你 AP100k, HE90k 把对面打穿了。",
+        "这把你拿了五杀还点了三次火。",
+        "This was wild — five kills and three citadels before the cap fell.",
+    ):
+        _, reasons = validate_llm_summary(_reply(summary=dumpy), _fs())
+        assert "summary_stat_dump" in reasons, dumpy
+    _, reasons = validate_llm_summary(_reply(headline="5 kills and a dream"), _fs())
+    assert "headline_stat" in reasons
+    for story in (
+        "你开 U-2501 硬是在 1v3 里守住了点，对面直接崩了。",
+        "队友前期崩得稀碎，你一个人拿了 5 杀硬是把局翻了过来。",
+        "You held the cap 1v3 in your U-2501 and they just folded.",
+        "一发鱼雷把对面送走，一个人扛住了整条线。",
+    ):
+        out, reasons = validate_llm_summary(_reply(summary=story), _fs())
+        assert reasons == [] and out is not None, (story, reasons)
 
 
 # ---------------------------------------------------------------- admin forced regenerate
@@ -366,3 +382,88 @@ def test_roster_has_carriers() -> None:
     assert roster_has_carriers(["Cruiser", "Destroyer"]) is False
     assert roster_has_carriers(["Cruiser", None]) is None
     assert roster_has_carriers([]) is None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "rating", "must_not"),
+    [("win", 8.5, "carry"), ("draw", 8.5, "except win"), ("unknown", 2.0, "白给")],
+)
+def test_deterministic_fallback_never_invents_a_story(outcome: str, rating: float, must_not: str) -> None:
+    from wows_bot.services.postgame_analyzer import build_deterministic_summary_v2
+
+    ship = ShipMeta(
+        ship_id=1, name_en="Yamato", name_zh="大和", tier=10, ship_type="Battleship", nation="japan",
+        is_premium=False, is_special=False, icon_small="", icon_medium="", icon_large="",
+    )
+    for lang in ("zh", "en"):
+        fs, profile, _, _ = build_match_fact_sheet(
+            match_doc={"id": "m", "realm": "na", "correlation_key": "c", "match_group": "pvp", "outcome": outcome},
+            player_view={"account_id": 1, "ship_id": 1, "is_self": True, "actual_rating": rating,
+                         "actual_damage": 50_000, "actual_frags": 0, "post_status": "exact"},
+            replay_results=None, timeline_row=None, ships_meta={1: ship}, lang=lang,
+        )
+        out = build_deterministic_summary_v2(fs, profile)
+        text = (out["headline"] + out["summary"]).lower()
+        assert must_not.lower() not in text
+        assert "solo" not in text and "一个人" not in text
+        assert "coaching_tip" not in out
+
+
+def _rows_total(section: dict[str, Any], kind: str) -> int:
+    bonus = sum(b["amount"] for b in section["bonuses"])
+    if kind == "credits":
+        return (section["base"] - section["penalty"] + section["compensation"] + section["premium_amount"] + bonus
+                - sum(section["costs"].values()) + section["adjustment"])
+    if kind == "xp":
+        return section["base"] - section["penalty"] + section["premium_amount"] + bonus + section["adjustment"]
+    return section["base"] + bonus + section["adjustment"]
+
+
+def test_rows_reconcile_with_disabled_earnings_penalty_floor_and_clamps() -> None:
+    c = _constants()
+    cidx, iidx, pidx = c["COMMON_ECONOMICS_INDICES"], c["INIT_ECONOMICS_INDICES"], c["PLAYER_PRIVATE_RESULTS_INDICES"]
+    raw = _raw_economics()
+    raw["privateDataList"][pidx["common_economics"]][cidx["exp_enabled"]] = False
+    raw["privateDataList"][pidx["init_economics"]][iidx["credits_penalty"]] = 224_781  # 7 above base
+    out = _private_earnings(raw, c)
+    bd = out["breakdown"]
+    assert out["xp"] == 0 and _rows_total(bd["xp"], "xp") == 0
+    assert bd["credits"]["penalty"] == 224_774  # floored at base
+    assert _rows_total(bd["credits"], "credits") == out["credits"]
+    assert _rows_total(bd["free_xp"], "free") == out["free_xp"]
+    assert bd["credits"]["premium_type"] == 2 and bd["xp"]["premium_type"] == 2
+
+
+@pytest.mark.asyncio
+async def test_interrupted_forced_regenerate_never_loses_the_previous_summary(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "i.db").open()
+    try:
+        accounts = AccountsRepository(dbm)
+        svc = LLMSummaryService(enabled=True, base_url="https://llm.test/v1", api_key="k", model="qwen3.8-flash-next")
+        k = _key(svc)
+        assert accounts.claim_ai_summary_job(**k, lease_token="t1")[0]
+        assert accounts.publish_ai_summary(**k, lease_token="t1", generator_kind="llm", summary=_reply(headline="旧的"))
+        # Worker claims a forced run and then dies (lease expires without restore).
+        assert accounts.claim_ai_summary_job(**k, lease_token="t2", force=True, lease_ttl_seconds=15)[0]
+        row = accounts.get_ai_summary(**k)
+        assert row["status"] == "pending" and row["summary"]["headline"] == "旧的"
+        # Release from a skipped run never deletes a row that still carries an LLM summary.
+        assert accounts.release_ai_summary_lease(**k, lease_token="t2") is False
+        assert accounts.get_ai_summary(**k) is not None
+        with accounts.db.transaction() as tx:
+            tx.execute("UPDATE match_ai_summaries SET lease_expires_at = 1")
+        # An ordinary claim after expiry recovers the kept review as ready instead of regenerating.
+        claimed, existing = accounts.claim_ai_summary_job(**k, lease_token="t3")
+        assert not claimed and existing["status"] == "ready" and existing["summary"]["headline"] == "旧的"
+        assert accounts.get_ai_summary(**k)["status"] == "ready"
+
+        # Stale workers: release/cooldown with a lost lease report False (so no events are published).
+        assert accounts.fail_ai_summary_cooldown(**k, lease_token="nope") is False
+        assert accounts.renew_ai_summary_lease(**k, lease_token="nope", lease_ttl_seconds=60) is False
+        await svc.aclose()
+    finally:
+        dbm.close()
+
+
+def test_roster_with_known_carrier_and_unknown_class_is_true() -> None:
+    assert roster_has_carriers(["AirCarrier", None]) is True

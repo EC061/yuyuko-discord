@@ -232,10 +232,12 @@ _SELF_ONLY_EARNING_KEYS: tuple[str, ...] = ("earned_breakdown", "earned_free_xp"
 
 
 def roster_has_carriers(ship_types: list[str | None]) -> bool | None:
-    """True/False when every roster ship class is known, else None (unknown → reward-only AA)."""
+    """True if any carrier is known; False only when every class is known; else None (reward-only AA)."""
+    if any(t == "AirCarrier" for t in ship_types):
+        return True
     if not ship_types or any(not t for t in ship_types):
         return None
-    return any(t == "AirCarrier" for t in ship_types)
+    return False
 
 
 def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
@@ -3487,13 +3489,19 @@ def apply_replay_results(
         else:
             p.pop("earned_xp", None)
             p.pop("earned_credits", None)
-        # Detailed economics (premium type, boosters, free XP) stay with the owner's own ship only.
-        if same_team and p.get("is_self") and isinstance(earn.get("breakdown"), dict):
+        # Detailed economics (premium type, boosters, free XP) stay with the owner's own ship only:
+        # the row must be marked self AND its replay account must be exclusively bound to the owner.
+        for k in _SELF_ONLY_EARNING_KEYS:
+            p.pop(k, None)
+        if (
+            same_team
+            and p.get("is_self")
+            and owner_exclusive_account_ids
+            and aid in owner_exclusive_account_ids
+            and isinstance(earn.get("breakdown"), dict)
+        ):
             p["earned_breakdown"] = earn["breakdown"]
             p["earned_free_xp"] = earn.get("free_xp")
-        elif not p.get("is_self") or not same_team:
-            for k in _SELF_ONLY_EARNING_KEYS:
-                p.pop(k, None)
         if (
             score_rows is not None and not hidden and not p.get("is_bot")
             and aid > 0 and aid not in seen_accounts and p.get("account_id") in (None, aid)

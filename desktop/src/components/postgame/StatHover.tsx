@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState
 import { createPortal } from "react-dom";
 
 const OPEN_DELAY_MS = 120;
-const CLOSE_DELAY_MS = 120;
+const CLOSE_DELAY_MS = 200;
 const GUTTER = 8;
 
 export interface BreakdownRow {
@@ -112,6 +112,7 @@ export function StatHover({
     const vh = window.innerHeight;
     let top = r.bottom + 6;
     if (top + ph > vh - GUTTER && r.top - 6 - ph >= GUTTER) top = r.top - 6 - ph;
+    top = Math.max(GUTTER, Math.min(top, vh - ph - GUTTER));
     let left = r.left;
     left = Math.max(GUTTER, Math.min(left, vw - pw - GUTTER));
     setPos({ top, left });
@@ -123,12 +124,15 @@ export function StatHover({
       return;
     }
     place();
-  }, [open, place]);
+  }, [open, place, content]);
 
   useEffect(() => {
     if (!open) return;
     const onScroll = () => close();
     const onResize = () => place();
+    const onDocKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
     const onDocPointer = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (target && (triggerRef.current?.contains(target) || popRef.current?.contains(target))) return;
@@ -137,7 +141,9 @@ export function StatHover({
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
     document.addEventListener("pointerdown", onDocPointer);
+    document.addEventListener("keydown", onDocKey);
     return () => {
+      document.removeEventListener("keydown", onDocKey);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("pointerdown", onDocPointer);
@@ -152,14 +158,13 @@ export function StatHover({
         data-stat-trigger=""
         data-testid={testId}
         aria-label={ariaLabel}
-        aria-expanded={open}
         aria-describedby={open ? id : undefined}
-        className="num font-semibold text-[var(--text-primary)] underline decoration-dotted decoration-[var(--text-muted)] underline-offset-[3px] cursor-help bg-transparent p-0 border-0 text-left max-w-full truncate"
+        className="num font-semibold text-[var(--text-primary)] underline decoration-dotted decoration-[var(--text-muted)] underline-offset-[3px] cursor-help bg-transparent p-0 border-0 text-left shrink-0 whitespace-nowrap"
         onMouseEnter={() => {
           if (!pinned) schedule(true, OPEN_DELAY_MS);
         }}
         onMouseLeave={() => {
-          if (!pinned) schedule(false, CLOSE_DELAY_MS);
+          if (!pinned && document.activeElement !== triggerRef.current) schedule(false, CLOSE_DELAY_MS);
         }}
         onFocus={() => {
           clearTimer();
@@ -177,9 +182,9 @@ export function StatHover({
           }
         }}
         onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === "Escape") {
+          if (e.key === "Escape" && open) {
             e.preventDefault();
+            e.stopPropagation();
             close();
           }
         }}
@@ -193,12 +198,16 @@ export function StatHover({
             id={id}
             role="tooltip"
             data-testid={testId ? `${testId}-popover` : undefined}
+            data-stat-trigger=""
+            // Portals bubble synthetic events up the React tree: keep popover clicks away from the card.
+            onClick={(e) => e.stopPropagation()}
             onMouseEnter={() => clearTimer()}
             onMouseLeave={() => {
               if (!pinned) schedule(false, CLOSE_DELAY_MS);
             }}
-            className="fixed z-[1000] rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-elevated,var(--bg-primary))] shadow-lg px-3 py-2.5"
+            className="fixed z-[1000] rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2.5"
             style={{
+              boxShadow: "var(--shadow-popover)",
               top: pos?.top ?? -9999,
               left: pos?.left ?? -9999,
               visibility: pos ? "visible" : "hidden",

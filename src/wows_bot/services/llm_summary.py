@@ -31,12 +31,23 @@ _NEG_EN = re.compile(r"\b(no|without|lacks?|cannot|can't|doesn't have|don't have
 _TIMESTAMP_RE = re.compile(r"(\b\d{1,2}:\d{2}\b|第\s*\d+\s*分|\b\d+\s*min(ute)?s?\b)", re.I)
 _PURSUIT_ZH = re.compile(r"(追击|被追|追杀|拖刀逃|逃跑)")
 _PURSUIT_EN = re.compile(r"\b(chasing|being chased|pursuing|pursued|fleeing)\b", re.I)
-_LARGE_NUM_RE = re.compile(r"(?<!\d)(\d+(?:,\d{3})+|\d+(?:\.\d+)?)\s*(万|[kKmM](?![A-Za-z]))?(?!\d)")
-# Digits glued to latin letters are model/hull names (U-2501, Z-52, 1v3), never counted as stats.
-_MODEL_NAME_RE = re.compile(r"[A-Za-z]+[-.]?\d+[A-Za-z0-9]*|\d+[vV]\d+")
-_ANY_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
-MAX_SUMMARY_NUMBERS = 2
-MAX_SUMMARY_LARGE_QUANTITIES = 1
+_LARGE_NUM_RE = re.compile(r"(?<![\d,.])(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|[kKmM](?![A-Za-z]))?(?![\d,])")
+# Hyphenated hull names (U-2501, Z-52) are names, not stats; "1v3" is one story quantity.
+_HULL_NAME_RE = re.compile(r"\b[A-Z][A-Za-z]*-\d+[A-Za-z]?\b")
+_MATCHUP_RE = re.compile(r"\d+\s*[vV]\s*\d+")
+_NUM_TOKEN_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+_ZH_DIGITS = "零一二两三四五六七八九十百千万"
+# Written Chinese counts ("五杀", "两艘", "十几发"); a bare "一" is a determiner, not a stat.
+_ZH_QTY_RE = re.compile(
+    rf"(?:[二两三四五六七八九十百千万][{_ZH_DIGITS}几]*|一[十百千万][{_ZH_DIGITS}几]*)\s*(?:杀|艘|架|发|次|处|条|个核心)"
+)
+_EN_QTY_RE = re.compile(
+    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
+    r"(?:kills?|frags?|fires?|floods?|citadels?|torps?|torpedoes|planes|ships|hits)\b",
+    re.I,
+)
+# The summary narrates; at most one quantity, and only when it is the story ("5 杀", "1v3").
+MAX_SUMMARY_QUANTITIES = 1
 
 
 def _extract_numeric_values(obj: Any) -> list[float]:
@@ -74,10 +85,12 @@ def _extract_claim_large_quantities(text: str) -> list[float]:
     return out
 
 
-def _stat_numbers(text: str) -> tuple[int, int]:
-    """(numeric tokens, quantities >= 1000) in visible prose, ignoring ship/hull model names."""
-    stripped = _MODEL_NAME_RE.sub(" ", text)
-    return len(_ANY_NUM_RE.findall(stripped)), len(_extract_claim_large_quantities(stripped))
+def _count_quantities(text: str) -> int:
+    """Stat-like quantities in visible prose (digits, matchups, written zh/en counts), minus hull names."""
+    t = _HULL_NAME_RE.sub(" ", text)
+    n = len(_MATCHUP_RE.findall(t))
+    t = _MATCHUP_RE.sub(" ", t)
+    return n + len(_NUM_TOKEN_RE.findall(t)) + len(_ZH_QTY_RE.findall(t)) + len(_EN_QTY_RE.findall(t))
 
 
 def _sanitize_text(text: str) -> str:
@@ -126,10 +139,9 @@ def validate_llm_summary(
     if not (8 <= len(summary) <= 400):
         reasons.append("summary_bounds")
     # Narrative, not a scoreboard: the summary may carry at most one story number (e.g. "5 杀").
-    n_nums, n_large = _stat_numbers(summary)
-    if n_nums > MAX_SUMMARY_NUMBERS or n_large > MAX_SUMMARY_LARGE_QUANTITIES:
+    if _count_quantities(summary) > MAX_SUMMARY_QUANTITIES:
         reasons.append("summary_stat_dump")
-    if _stat_numbers(headline)[1] > 0:
+    if _count_quantities(headline) > 0:
         reasons.append("headline_stat")
     if tone not in ("positive", "neutral", "negative"):
         reasons.append("invalid_tone")
@@ -311,8 +323,13 @@ class LLMSummaryService:
         self,
         fact_sheet: dict[str, Any],
         profile: ResolvedShipProfile,
+        on_acquire: Any | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        """Return `(summary_dict, generator_kind)` where kind is `'llm'`, `'deterministic_v2'` (actual failure), or `'unavailable'` (skipped)."""
+        """Return `(summary_dict, generator_kind)` where kind is `'llm'`, `'deterministic_v2'` (actual failure), or `'unavailable'` (skipped).
+
+        `on_acquire` (async, -> bool) runs once LLM capacity is acquired; False aborts as unavailable
+        (e.g. the caller's lease was lost while queued).
+        """
         if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted" or self.is_circuit_open():
             return None, "unavailable"
 
@@ -336,6 +353,8 @@ class LLMSummaryService:
 
         async with self._sem:
             if self.is_circuit_open():
+                return None, "unavailable"
+            if on_acquire is not None and not await on_acquire():
                 return None, "unavailable"
             try:
                 client = self._get_client()
@@ -542,7 +561,7 @@ class LLMSummaryService:
             }
 
         # Transient LLM failure: record short cooldown and return deterministic fallback only on failure
-        await asyncio.to_thread(
+        cooled = await asyncio.to_thread(
             accounts_repo.fail_ai_summary_cooldown,
             deployment_scope=self.deployment_scope,
             battle_key=battle_key,
@@ -555,7 +574,7 @@ class LLMSummaryService:
             lease_token=lease_token,
             cooldown_seconds=60,
         )
-        if events is not None and realm and correlation_key:
+        if cooled and events is not None and realm and correlation_key:
             owner_matches = await asyncio.to_thread(
                 accounts_repo.list_owner_matches_by_correlation, realm, correlation_key
             )
@@ -629,7 +648,18 @@ class LLMSummaryService:
         lang = str(fact_sheet.get("lang") or "zh")
         key = self._job_key(battle_key, subject_account_db_id, lang, input_revision)
         base_evt = {"account_db_id": subject_account_db_id, "lang": lang, "input_revision": input_revision}
-        summary, kind = await self.synthesize(fact_sheet, profile)
+        async def _renew() -> bool:
+            # Queue time on the semaphore must not expire the lease: re-arm it for this one call.
+            return bool(
+                await asyncio.to_thread(
+                    accounts_repo.renew_ai_summary_lease,
+                    **key,
+                    lease_token=lease_token,
+                    lease_ttl_seconds=int(self.timeout_seconds) + 30,
+                )
+            )
+
+        summary, kind = await self.synthesize(fact_sheet, profile, on_acquire=_renew)
         if kind == "llm" and summary is not None:
             published = await asyncio.to_thread(
                 accounts_repo.publish_ai_summary, **key, lease_token=lease_token, generator_kind=kind, summary=summary
@@ -653,15 +683,23 @@ class LLMSummaryService:
             )
             return {"status": "restored", "generator_kind": "llm", "model_id": self.model,
                     "input_revision": input_revision, "summary": None}
+        stale = {"status": "stale", "generator_kind": "none", "model_id": self.model,
+                 "input_revision": input_revision, "summary": None}
         if kind == "unavailable" or summary is None:
-            await asyncio.to_thread(accounts_repo.release_ai_summary_lease, **key, lease_token=lease_token)
+            released = await asyncio.to_thread(accounts_repo.release_ai_summary_lease, **key, lease_token=lease_token)
+            if not released:
+                return stale
             await self._notify(
                 accounts_repo, events, realm, correlation_key,
                 {**base_evt, "status": "unavailable", "generator_kind": "none"},
             )
             return {"status": "unavailable", "generator_kind": "none", "model_id": self.model,
                     "input_revision": input_revision, "summary": None}
-        await asyncio.to_thread(accounts_repo.fail_ai_summary_cooldown, **key, lease_token=lease_token, cooldown_seconds=60)
+        cooled = await asyncio.to_thread(
+            accounts_repo.fail_ai_summary_cooldown, **key, lease_token=lease_token, cooldown_seconds=60
+        )
+        if not cooled:
+            return stale
         await self._notify(
             accounts_repo, events, realm, correlation_key,
             {**base_evt, "status": "failed_cooldown", "generator_kind": "deterministic_v2"},
