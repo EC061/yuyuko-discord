@@ -31,9 +31,11 @@ _NEG_EN = re.compile(r"\b(no|without|lacks?|cannot|can't|doesn't have|don't have
 _TIMESTAMP_RE = re.compile(r"(\b\d{1,2}:\d{2}\b|第\s*\d+\s*分|\b\d+\s*min(ute)?s?\b)", re.I)
 _PURSUIT_ZH = re.compile(r"(追击|被追|追杀|拖刀逃|逃跑)")
 _PURSUIT_EN = re.compile(r"\b(chasing|being chased|pursuing|pursued|fleeing)\b", re.I)
-_LARGE_NUM_RE = re.compile(r"(?<![\d,.])(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|[kKmM](?![A-Za-z]))?(?![\d,])")
+_LARGE_NUM_RE = re.compile(r"(?<![\d,.])(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|[kKmM](?![A-Za-z]))?(?!\d|,\d)")
 # Hyphenated hull names (U-2501, Z-52) are names, not stats; "1v3" is one story quantity.
-_HULL_NAME_RE = re.compile(r"\b[A-Z][A-Za-z]*-\d+[A-Za-z]?\b")
+_HULL_NAME_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Za-z]*-\d+[A-Za-z]?(?![A-Za-z0-9])")
+# Fixed idioms with numerals are prose, not stats.
+_ZH_NUM_IDIOMS = ("三番五次", "三心二意", "七上八下", "九死一生", "四面八方", "十拿九稳", "五花八门", "一五一十", "三下五除二", "千钧一发", "千方百计", "乱七八糟", "八面玲珑", "一干二净")
 _MATCHUP_RE = re.compile(r"\d+\s*[vV]\s*\d+")
 _NUM_TOKEN_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
 _ZH_DIGITS = "零一二两三四五六七八九十百千万"
@@ -42,7 +44,7 @@ _ZH_QTY_RE = re.compile(
     rf"(?:[二两三四五六七八九十百千万][{_ZH_DIGITS}几]*|一[十百千万][{_ZH_DIGITS}几]*)\s*(?:杀|艘|架|发|次|处|条|个核心)"
 )
 _EN_QTY_RE = re.compile(
-    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
+    r"\b(?:one|a single|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
     r"(?:kills?|frags?|fires?|floods?|citadels?|torps?|torpedoes|planes|ships|hits)\b",
     re.I,
 )
@@ -88,6 +90,8 @@ def _extract_claim_large_quantities(text: str) -> list[float]:
 def _count_quantities(text: str) -> int:
     """Stat-like quantities in visible prose (digits, matchups, written zh/en counts), minus hull names."""
     t = _HULL_NAME_RE.sub(" ", text)
+    for idiom in _ZH_NUM_IDIOMS:
+        t = t.replace(idiom, " ")
     n = len(_MATCHUP_RE.findall(t))
     t = _MATCHUP_RE.sub(" ", t)
     return n + len(_NUM_TOKEN_RE.findall(t)) + len(_ZH_QTY_RE.findall(t)) + len(_EN_QTY_RE.findall(t))

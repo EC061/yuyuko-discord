@@ -1002,7 +1002,7 @@ def build_deterministic_summary_v2(
         hl = ("赢了，但别说是你带的" if won else "这把纯纯白给" if lost else "这把属实没开好") if zh else (
             "Won, but not thanks to you" if won else "Free points for the enemy" if lost else "Rough one"
         )
-        jab_zh, jab_en = "下把别光顾着看风景。", "Maybe try participating next time."
+        jab_zh, jab_en = "这把数据不太好看，下把再来。", "Rough numbers — shake it off."
 
     role_txt = profile.role_label(lang)
     if zh:

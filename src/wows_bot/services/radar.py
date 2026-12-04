@@ -3386,6 +3386,9 @@ def apply_replay_results(
             continue
         row = rows.get((str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0)))
         if row is None:
+            # No replay row backs this player: never keep (possibly stale) self-only economics.
+            for k in _SELF_ONLY_EARNING_KEYS:
+                p.pop(k, None)
             continue
         won = winner is not None and winner >= 0 and int(row["team_id"]) == int(winner)
         hidden = bool(p.get("hidden_profile") or p.get("is_hidden") or row.get("is_hidden"))

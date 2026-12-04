@@ -467,3 +467,31 @@ async def test_interrupted_forced_regenerate_never_loses_the_previous_summary(tm
 
 def test_roster_with_known_carrier_and_unknown_class_is_true() -> None:
     assert roster_has_carriers(["AirCarrier", None]) is True
+
+
+def test_gate_edge_cases_from_recheck() -> None:
+    from wows_bot.services.llm_summary import _count_quantities, _extract_claim_large_quantities
+
+    assert _extract_claim_large_quantities("Dealt 50,000, then left the flank") == [50000.0]
+    assert _extract_claim_large_quantities("打出9,999.5万伤害") == [99_995_000.0]
+    assert _count_quantities("你开U-2501稳住了") == 0
+    assert _count_quantities("三番五次被点名，还是活下来了") == 0
+    assert _count_quantities("你一个人收了两条战列") == 1
+    assert _count_quantities("one kill and one citadel") == 2
+
+
+@pytest.mark.asyncio
+async def test_expired_forced_lease_is_not_revived(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "e.db").open()
+    try:
+        accounts = AccountsRepository(dbm)
+        svc = LLMSummaryService(enabled=True, base_url="https://llm.test/v1", api_key="k", model="qwen3.8-flash-next")
+        k = _key(svc)
+        assert accounts.claim_ai_summary_job(**k, lease_token="t1", force=True)[0]
+        assert accounts.renew_ai_summary_lease(**k, lease_token="t1", lease_ttl_seconds=60) is True
+        with accounts.db.transaction() as tx:
+            tx.execute("UPDATE match_ai_summaries SET lease_expires_at = 1")
+        assert accounts.renew_ai_summary_lease(**k, lease_token="t1", lease_ttl_seconds=60) is False
+        await svc.aclose()
+    finally:
+        dbm.close()

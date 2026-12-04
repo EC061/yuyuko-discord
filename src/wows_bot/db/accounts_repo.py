@@ -2619,7 +2619,10 @@ class AccountsRepository:
         lease_token: str,
         lease_ttl_seconds: int,
     ) -> bool:
-        """Extend a pending lease this worker still holds (called once LLM capacity is acquired)."""
+        """Extend a still-live pending lease this worker holds (called once LLM capacity is acquired).
+
+        An already-expired lease is not revived: clients were told the job ended, so the worker aborts.
+        """
         now = int(time.time())
         with self.db.transaction() as tx:
             tx.execute(
@@ -2629,7 +2632,7 @@ class AccountsRepository:
                 WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
                   AND lang = ? AND input_revision = ? AND model_id = ?
                   AND prompt_version = ? AND schema_version = ?
-                  AND status = 'pending' AND lease_token = ?
+                  AND status = 'pending' AND lease_token = ? AND lease_expires_at > ?
                 """,
                 [
                     now + max(15, int(lease_ttl_seconds)),
@@ -2643,6 +2646,7 @@ class AccountsRepository:
                     prompt_version,
                     int(schema_version),
                     lease_token,
+                    now,
                 ],
             )
             return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
