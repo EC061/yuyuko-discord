@@ -505,3 +505,209 @@ def test_player_filter_endpoints(tmp_path: Path) -> None:
         assert all(x["account_id"] == u.id for x in logs)
     finally:
         dbm.close()
+
+
+# ---------------------------------------------------------------- PR 4: rating calibration
+
+
+def _rated(ship_type: str, *, dmg: int, frags: int, tier_a: bool = False, carriers: bool | None = None,
+           cap: float | None = None) -> dict[str, Any]:
+    from wows_bot.services.pr import ExpectedShipValues
+    from wows_bot.services.rating import rate_actual_match_v2
+
+    exp = {1: ExpectedShipValues(ship_id=1, average_damage=80_000, average_frags=0.8, win_rate=50.0)}
+    kw: dict[str, Any] = dict(
+        ship_id=1, tier=10, ship_type=ship_type, battles_delta=1, wins_delta=1, damage_delta=dmg,
+        frags_delta=frags, spotting_delta=20_000, potential_delta=600_000, planes_delta=3,
+        attribution_status="exact", predicted_rating=None, expected_map=exp, ships_meta={},
+        survived=True, match_has_carriers=carriers, capture_points=cap,
+    )
+    if tier_a:
+        kw.update(post_source="replay", raw_xp=1800, life_time_sec=800, duration_sec=900,
+                  match_xp_context={"lobby_median_raw_xp": 1500, "valid_xp_count": 10})
+    else:
+        kw.update(post_source="wg_api")
+    r = rate_actual_match_v2(**kw)
+    return {"actual_rating": r["actual_rating"], "actual_breakdown": r["breakdown"]}
+
+
+def _calib_doc(owner: str, mid: str, started: int, players: list[dict[str, Any]], *, arena: int = 0,
+               corr: str | None = None) -> dict[str, Any]:
+    doc = _match(owner, mid, started=started, replay=arena > 0)
+    if arena:
+        doc["coverage"]["replay_arena_unique_id"] = arena
+    if corr:
+        doc["correlation_key"] = corr
+    doc["players"] = players
+    return doc
+
+
+def _cp(acc: int, ship_type: str, is_self: bool = False, **rk: Any) -> dict[str, Any]:
+    return {"account_id": acc, "nickname": f"p{acc}", "ship_id": acc, "ship_type": ship_type, "team": "friendly",
+            "is_self": is_self, "post_status": "exact", **_rated(ship_type, **rk)}
+
+
+def test_calibration_dedup_grouping_and_whatif_parity(tmp_path: Path) -> None:
+    from wows_bot.services.admin_stats import calibration_rows, calibration_summary, whatif
+    from wows_bot.services.rating import v2_class_weights
+
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        acc = container.accounts
+        u1 = acc.create_email_account(email="a@example.com", password_hash="h", display_name="A", is_approved=True,
+                                      email_verified=True)
+        u2 = acc.create_email_account(email="b@example.com", password_hash="h", display_name="B", is_approved=True,
+                                      email_verified=True)
+        roster_api = [
+            _cp(1, "Cruiser", True, dmg=114_452, frags=0),
+            _cp(2, "Destroyer", dmg=40_000, frags=1, cap=120.0),
+            _cp(3, "Battleship", dmg=90_000, frags=1, carriers=False),
+        ]
+        # Same battle seen by two squad owners (same correlation key): counted once.
+        acc.save_live_match(_calib_doc(u1.id, "b1", NOW - 100, roster_api, corr="same"))
+        acc.save_live_match(_calib_doc(u2.id, "b1copy", NOW - 100, [{**p, "is_self": p["account_id"] == 2} for p in roster_api], corr="same"))
+        # A replay-verified copy of player 4 in another battle + an API copy of the same arena: replay wins.
+        acc.save_live_match(_calib_doc(u1.id, "b2", NOW - 50, [_cp(4, "Cruiser", True, dmg=150_000, frags=2, tier_a=True)], arena=9))
+        acc.save_live_match(_calib_doc(u2.id, "b2api", NOW - 50, [_cp(4, "Cruiser", dmg=150_000, frags=2)], arena=9))
+
+        data = calibration_rows(acc, days=7, now=NOW)
+        assert len(data["rows"]) == 4
+        tiers = sorted(r["signal_tier"] for r in data["rows"] if r["ship_type"] == "Cruiser")
+        assert tiers == ["api_exact", "replay_verified"]
+        summary = calibration_summary(data)
+        assert summary["by_class"]["Cruiser"]["count"] == 2 and sum(summary["overall"]["histogram"]) == 4
+        assert summary["current_weights"]["Cruiser"] == v2_class_weights("Cruiser")
+
+        # Default weights reproduce the stored scores (within stored 3-dp ratio rounding).
+        same = whatif(data, {c: v2_class_weights(c) for c in ("Cruiser", "Destroyer", "Battleship")})
+        for cls, r in same["by_class"].items():
+            assert abs(r["candidate_mean"] - r["current_mean"]) <= 0.03, cls
+        assert same["unsupported_rows"] == 0 and same["approximate"] is True
+
+        # More damage weight for cruisers raises the 0-kill high-damage cruiser.
+        heavier = dict(v2_class_weights("Cruiser"), D=0.5, K=0.02)
+        moved = whatif(data, {"Cruiser": heavier})["by_class"]["Cruiser"]
+        assert moved["candidate_mean"] > moved["current_mean"]
+
+        # Weight on a factor with no stored ratio (A dropped for the carrier-less BB) is flagged.
+        bb = whatif(data, {"Battleship": dict(v2_class_weights("Battleship"), A=0.5)})
+        assert bb["unsupported_rows"] == 0  # A is dropped by the carrier rule, not "unsupported"
+        dd = whatif(data, {"Destroyer": dict(v2_class_weights("Destroyer"))})
+        assert dd["by_class"]["Destroyer"]["count"] == 1
+
+        mine = calibration_rows(acc, days=7, account_id=u1.id, now=NOW)
+        assert {r["ship_type"] for r in mine["rows"]} == {"Cruiser"} and len(mine["rows"]) == 2
+    finally:
+        dbm.close()
+
+
+def test_calibration_routes_validation_and_scope(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        admin, u = _seed_players(container)
+        container.accounts.save_live_match(_calib_doc(u.id, "c1", int(time.time()) - 60, [_cp(1, "Cruiser", True, dmg=90_000, frags=1)]))
+        h = {"Authorization": f"Bearer {container.auth.issue_access_token(admin)}"}
+        uh = {"Authorization": f"Bearer {container.auth.issue_access_token(u)}"}
+        assert client.get("/api/v1/admin/rating/calibration", headers=uh).status_code == 403
+        r = client.get("/api/v1/admin/rating/calibration?days=7", headers=h)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        assert r.json()["by_class"]["Cruiser"]["count"] == 1
+        assert client.get("/api/v1/admin/rating/calibration?account_id=gone", headers=h).status_code == 404
+
+        ok = client.post("/api/v1/admin/rating/whatif", headers=h,
+                         json={"days": 7, "account_id": u.id, "weights": {"Cruiser": {"X": 0.4, "D": 0.3, "K": 0.1, "S": 0.1, "O": 0.0, "T": 0.05, "A": 0.05}}})
+        assert ok.status_code == 200 and ok.json()["by_class"]["Cruiser"]["count"] == 1
+        for bad in ({"Frigate": {"D": 1}}, {"Cruiser": {"Z": 1}}, {"Cruiser": {"D": -1}}, {"Cruiser": {"D": 0}},
+                    {"Cruiser": {"D": True}}, {}):
+            res = client.post("/api/v1/admin/rating/whatif", headers=h, json={"days": 7, "weights": bad})
+            assert res.status_code == 422, bad
+        assert client.post("/api/v1/admin/rating/whatif", headers=uh, json={"weights": {"Cruiser": {"D": 1}}}).status_code == 403
+    finally:
+        dbm.close()
+
+
+@pytest.mark.parametrize("ship_type", ["Destroyer", "Cruiser", "Battleship", "AirCarrier", "Submarine"])
+@pytest.mark.parametrize("tier_a", [False, True])
+@pytest.mark.parametrize("carriers", [None, False, True])
+@pytest.mark.parametrize("cap", [None, 90.0])
+def test_whatif_default_weight_parity_per_row(ship_type: str, tier_a: bool, carriers: bool | None, cap: float | None) -> None:
+    from wows_bot.services.admin_stats import whatif
+    from wows_bot.services.rating import v2_class_weights
+
+    rated = _rated(ship_type, dmg=95_000, frags=1, tier_a=tier_a, carriers=carriers, cap=cap)
+    bd = rated["actual_breakdown"]
+    row = {
+        "ship_type": ship_type, "signal_tier": bd["signal_tier"], "expected_source": bd["expected_source"],
+        "expected_fallback": bd["expected_fallback"], "rating": rated["actual_rating"],
+        "ratios": {f["key"]: f["ratio"] for f in bd["factors"]}, "weights": {f["key"]: f["weight"] for f in bd["factors"]},
+        "win_adjustment": bd["win_adjustment"], "team_damage_penalty": bd["team_damage_penalty"],
+    }
+    out = whatif({"since": 0, "until": 1, "truncated": False, "rows": [row]}, {ship_type: v2_class_weights(ship_type)})
+    assert out["incompatible_rows"] == 0 and out["unusable_rows"] == 0
+    r = out["by_class"][ship_type]
+    assert r["count"] == 1 and abs(r["candidate_mean"] - r["current_mean"]) <= 0.02
+
+
+def test_whatif_excludes_historical_and_unusable_rows() -> None:
+    from wows_bot.services.admin_stats import whatif
+    from wows_bot.services.rating import v2_class_weights
+
+    def row(rated: dict[str, Any], ship_type: str, **over: Any) -> dict[str, Any]:
+        bd = rated["actual_breakdown"]
+        base = {
+            "ship_type": ship_type, "signal_tier": bd["signal_tier"], "expected_source": bd["expected_source"],
+            "expected_fallback": bd["expected_fallback"], "rating": rated["actual_rating"],
+            "ratios": {f["key"]: f["ratio"] for f in bd["factors"]},
+            "weights": {f["key"]: f["weight"] for f in bd["factors"]},
+            "win_adjustment": bd["win_adjustment"], "team_damage_penalty": bd["team_damage_penalty"],
+        }
+        return {**base, **over}
+
+    cr = _rated("Cruiser", dmg=114_452, frags=0)
+    # Earlier model revision (Tier B proportional spread): stored weights differ from today's rules.
+    old_w = {"D": 0.444, "K": 0.185, "S": 0.148, "T": 0.130, "A": 0.093}
+    old = row(cr, "Cruiser", weights=old_w, rating=4.4)
+    bb = row(_rated("Battleship", dmg=90_000, frags=1, carriers=False), "Battleship")
+    ss = row(_rated("Submarine", dmg=40_000, frags=1), "Submarine")
+    data = {"since": 0, "until": 1, "truncated": False, "rows": [old, row(cr, "Cruiser"), bb, ss]}
+    out = whatif(data, {"Cruiser": v2_class_weights("Cruiser")})
+    assert out["incompatible_rows"] == 1 and out["by_class"]["Cruiser"]["count"] == 1
+    only_a = {k: 0.0 for k in "XDKSOTA"} | {"A": 1.0}
+    out_bb = whatif(data, {"Battleship": only_a})  # A is dropped in a carrier-less match: nothing left
+    assert out_bb["unusable_rows"] == 1 and "Battleship" not in out_bb["by_class"]
+    out_ss = whatif(data, {"Submarine": only_a})  # submarines never store A
+    assert out_ss["unsupported_rows"] == 1 and out_ss["unusable_rows"] == 1 and "Submarine" not in out_ss["by_class"]
+
+
+def test_calibration_joins_api_copy_to_its_replay_arena(tmp_path: Path) -> None:
+    from wows_bot.services.admin_stats import calibration_rows
+
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        acc = container.accounts
+        u1 = acc.create_email_account(email="a@example.com", password_hash="h", display_name="A", is_approved=True,
+                                      email_verified=True)
+        u2 = acc.create_email_account(email="b@example.com", password_hash="h", display_name="B", is_approved=True,
+                                      email_verified=True)
+        acc.save_live_match(_calib_doc(u1.id, "rp", NOW - 50, [_cp(5, "Cruiser", True, dmg=120_000, frags=2, tier_a=True)],
+                                       arena=11, corr="shared"))
+        acc.save_live_match(_calib_doc(u2.id, "api", NOW - 50, [_cp(5, "Cruiser", dmg=120_000, frags=2)], corr="shared"))
+        rows = calibration_rows(acc, days=7, now=NOW)["rows"]
+        assert len(rows) == 1 and rows[0]["signal_tier"] == "replay_verified"
+    finally:
+        dbm.close()
+
+
+def test_whatif_validation_overflow_and_quota(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        admin, _u = _seed_players(container)
+        h = {"Authorization": f"Bearer {container.auth.issue_access_token(admin)}"}
+        big = client.post("/api/v1/admin/rating/whatif", headers=h, json={"weights": {"Cruiser": {"D": 10**309}}})
+        assert big.status_code == 422
+        for _ in range(35):  # invalid requests never spend the 30/h quota
+            assert client.post("/api/v1/admin/rating/whatif", headers=h, json={"weights": {"Frigate": {"D": 1}}}).status_code == 422
+        good = {"weights": {"Cruiser": {"D": 1}}}
+        assert client.post("/api/v1/admin/rating/whatif", headers=h, json=good).status_code == 200
+    finally:
+        dbm.close()

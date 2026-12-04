@@ -687,3 +687,52 @@ export interface AdminPlayerMatchesResponse {
   matches: AdminPlayerMatch[];
   next_cursor: { before_started: number; before_id: string } | null;
 }
+
+export type RatingFactorKey = "X" | "D" | "K" | "S" | "O" | "T" | "A";
+
+export interface AdminRatingDist {
+  count: number;
+  mean: number | null;
+  median: number | null;
+  p10: number | null;
+  p90: number | null;
+  histogram: number[];
+}
+
+export interface AdminCalibrationResponse {
+  days: number;
+  account_id: string | null;
+  since: number;
+  until: number;
+  truncated: boolean;
+  overall: AdminRatingDist;
+  by_class: Record<string, AdminRatingDist>;
+  by_class_tier: Array<AdminRatingDist & { ship_type: string; signal_tier: string }>;
+  expected_source_mix: Record<string, number>;
+  factor_keys: RatingFactorKey[];
+  current_weights: Record<string, Record<RatingFactorKey, number>>;
+}
+
+export interface AdminWhatIfResponse {
+  approximate: boolean;
+  days: number;
+  account_id: string | null;
+  truncated: boolean;
+  unsupported_rows: number;
+  /** Rows left with no usable weight under the candidate (excluded). */
+  unusable_rows: number;
+  /** Rows rated by an earlier model revision (excluded from the comparison). */
+  incompatible_rows: number;
+  skipped_rows: number;
+  by_class: Record<
+    string,
+    {
+      count: number;
+      current_mean: number;
+      candidate_mean: number;
+      current_median: number | null;
+      candidate_median: number | null;
+      delta_histogram: Record<string, number>;
+    }
+  >;
+}
