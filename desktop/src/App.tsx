@@ -1022,6 +1022,7 @@ export const App: React.FC = () => {
               onCancelAutoScan={replayAttach.cancelAutoScan}
               onOpenSettings={() => setTab("settings")}
               summaryReadySignal={summaryReadySignal}
+              isAdmin={account.is_admin}
               onRegenerateFromReplay={
                 isTauriRuntime() ? (m) => void replayAttach.regenerateFromReplay(m) : undefined
               }

@@ -66,6 +66,8 @@ interface Props {
   summaryReadySignal?: SummaryReadySignal | null;
   onRegenerateFromReplay?: (match: LiveMatch) => void;
   replayRegenStates?: Record<string, ReplayRegenState>;
+  /** Shows admin-only controls (forced AI review regenerate). */
+  isAdmin?: boolean;
 }
 
 const DENSITY_CLASSES = {
@@ -736,6 +738,7 @@ export const PostGameView: React.FC<Props> = ({
   onOpenSettings,
   summaryReadySignal,
   onRegenerateFromReplay,
+  isAdmin = false,
   replayRegenStates,
 }) => {
   const zh = lang === "zh";
@@ -1063,6 +1066,7 @@ export const PostGameView: React.FC<Props> = ({
                   return typeof refTs === "number" && refTs > 0 && Date.now() / 1000 - refTs <= 15 * 60;
                 })()}
                 summaryReadySignal={summaryReadySignal}
+                isAdmin={isAdmin}
                 title={
                   spotlightPlayers.length > 1
                     ? zh

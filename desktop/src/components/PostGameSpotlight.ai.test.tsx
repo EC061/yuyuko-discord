@@ -176,15 +176,16 @@ describe("PostGameSpotlight AI Review", () => {
     expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
     expect(vi.mocked(triggerPlayerPostGameSummary)).toHaveBeenCalledTimes(1);
 
-    // Expand coaching tip, then return to short comment
-    fireEvent.click(screen.getByText("Coaching tip"));
-    expect(screen.getByText("Keep an island escape angle.")).toBeTruthy();
+    // Legacy cached summaries may still carry coaching_tip: it is never rendered
+    expect(screen.queryByText("Coaching tip")).toBeNull();
+    expect(screen.queryByText(/战术建议/)).toBeNull();
+    expect(screen.queryByText("Keep an island escape angle.")).toBeNull();
 
     fireEvent.click(screen.getByTestId("spotlight-ai-back-SelfPlayer"));
     expect(screen.queryByText("Minotaur carries with radar ambushes")).toBeNull();
     expect(screen.getByTestId("spotlight-ai-view-SelfPlayer")).toBeTruthy();
 
-    // Toggle back to AI view without triggering another API call; tip should be collapsed
+    // Toggle back to AI view without triggering another API call
     const getCountBefore = vi.mocked(getPlayerPostGameSummary).mock.calls.length;
     fireEvent.click(screen.getByTestId("spotlight-ai-view-SelfPlayer"));
     expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();

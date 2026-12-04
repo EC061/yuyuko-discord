@@ -2280,11 +2280,18 @@ class AccountsRepository:
         schema_version: int,
         lease_token: str,
         lease_ttl_seconds: int = 120,
+        force: bool = False,
+        audit_account_id: str | None = None,
+        audit_detail: dict[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Atomically claim a battle-scoped summary generation job (1 per player per battle).
 
         Returns `(claimed, existing_row)`. If `claimed` is False, another squadmate/client/worker
         already owns an active lease, completed `'ready'`, or recorded a `'failed_cooldown'`.
+
+        `force=True` (admin regenerate) also reclaims `'ready'` / `'failed_cooldown'` rows, but never
+        steals a live pending lease. The previous `summary_json` is kept so a failed regenerate can
+        restore it via `restore_ai_summary_ready`.
         """
         now = int(time.time())
         expires = now + max(15, int(lease_ttl_seconds))
@@ -2313,13 +2320,19 @@ class AccountsRepository:
                 r = rows[0]
                 st = str(r["status"])
                 exp = int(r["lease_expires_at"] or 0)
-                if st == "ready" and r["generator_kind"] == "llm":
+                if st == "pending" and exp > now:
                     return False, {
                         "status": st,
                         "generator_kind": r["generator_kind"],
                         "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
                     }
-                if st in ("pending", "failed_cooldown") and exp > now:
+                if not force and st == "ready" and r["generator_kind"] == "llm":
+                    return False, {
+                        "status": st,
+                        "generator_kind": r["generator_kind"],
+                        "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+                    }
+                if not force and st == "failed_cooldown" and exp > now:
                     return False, {
                         "status": st,
                         "generator_kind": r["generator_kind"],
@@ -2347,6 +2360,8 @@ class AccountsRepository:
                         int(schema_version),
                     ],
                 )
+                if force and audit_account_id:
+                    self._write_audit_tx(tx, audit_account_id, "ai_summary_regenerated", audit_detail or {}, now)
                 return True, None
 
             tx.execute(
@@ -2373,6 +2388,8 @@ class AccountsRepository:
                     now,
                 ],
             )
+            if force and audit_account_id:
+                self._write_audit_tx(tx, audit_account_id, "ai_summary_regenerated", audit_detail or {}, now)
             return True, None
 
     def publish_ai_summary(
@@ -2477,6 +2494,47 @@ class AccountsRepository:
                     lease_token,
                 ],
             )
+
+    def restore_ai_summary_ready(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+    ) -> bool:
+        """Undo a failed forced regenerate: flip back to the kept LLM summary if this lease still holds."""
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                UPDATE match_ai_summaries
+                SET status = 'ready', lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                  AND status = 'pending' AND lease_token = ?
+                  AND generator_kind = 'llm' AND summary_json IS NOT NULL
+                """,
+                [
+                    now,
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                ],
+            )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
 
     def release_ai_summary_lease(
         self,

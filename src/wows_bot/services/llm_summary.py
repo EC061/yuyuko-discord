@@ -31,7 +31,12 @@ _NEG_EN = re.compile(r"\b(no|without|lacks?|cannot|can't|doesn't have|don't have
 _TIMESTAMP_RE = re.compile(r"(\b\d{1,2}:\d{2}\b|第\s*\d+\s*分|\b\d+\s*min(ute)?s?\b)", re.I)
 _PURSUIT_ZH = re.compile(r"(追击|被追|追杀|拖刀逃|逃跑)")
 _PURSUIT_EN = re.compile(r"\b(chasing|being chased|pursuing|pursued|fleeing)\b", re.I)
-_LARGE_NUM_RE = re.compile(r"(?<!\d)(\d+(?:,\d{3})+|\d+(?:\.\d+)?)\s*(万|k|K|m|M)?(?!\d)")
+_LARGE_NUM_RE = re.compile(r"(?<!\d)(\d+(?:,\d{3})+|\d+(?:\.\d+)?)\s*(万|[kKmM](?![A-Za-z]))?(?!\d)")
+# Digits glued to latin letters are model/hull names (U-2501, Z-52, 1v3), never counted as stats.
+_MODEL_NAME_RE = re.compile(r"[A-Za-z]+[-.]?\d+[A-Za-z0-9]*|\d+[vV]\d+")
+_ANY_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+MAX_SUMMARY_NUMBERS = 2
+MAX_SUMMARY_LARGE_QUANTITIES = 1
 
 
 def _extract_numeric_values(obj: Any) -> list[float]:
@@ -67,6 +72,12 @@ def _extract_claim_large_quantities(text: str) -> list[float]:
         if val >= 1000.0:
             out.append(val)
     return out
+
+
+def _stat_numbers(text: str) -> tuple[int, int]:
+    """(numeric tokens, quantities >= 1000) in visible prose, ignoring ship/hull model names."""
+    stripped = _MODEL_NAME_RE.sub(" ", text)
+    return len(_ANY_NUM_RE.findall(stripped)), len(_extract_claim_large_quantities(stripped))
 
 
 def _sanitize_text(text: str) -> str:
@@ -106,7 +117,6 @@ def validate_llm_summary(
     # 1. Schema & bounds + sanitization
     headline = _sanitize_text(str(raw.get("headline") or ""))
     summary = _sanitize_text(str(raw.get("summary") or ""))
-    coaching_tip = _sanitize_text(str(raw.get("coaching_tip") or ""))
     tone = str(raw.get("tone") or "")
     role_fit_raw = raw.get("role_fit")
     claims_raw = raw.get("claims")
@@ -115,8 +125,12 @@ def validate_llm_summary(
         reasons.append("headline_bounds")
     if not (8 <= len(summary) <= 400):
         reasons.append("summary_bounds")
-    if not (4 <= len(coaching_tip) <= 220):
-        reasons.append("coaching_tip_bounds")
+    # Narrative, not a scoreboard: the summary may carry at most one story number (e.g. "5 杀").
+    n_nums, n_large = _stat_numbers(summary)
+    if n_nums > MAX_SUMMARY_NUMBERS or n_large > MAX_SUMMARY_LARGE_QUANTITIES:
+        reasons.append("summary_stat_dump")
+    if _stat_numbers(headline)[1] > 0:
+        reasons.append("headline_stat")
     if tone not in ("positive", "neutral", "negative"):
         reasons.append("invalid_tone")
 
@@ -165,7 +179,7 @@ def validate_llm_summary(
                         reasons.append(f"claim_ungrounded_number:{int(q)}")
             claims.append({"text": ctext, "fact_refs": ref_strs})
 
-    full_text = " ".join([headline, summary, *(c["text"] for c in claims), role_fit["note"], coaching_tip])
+    full_text = " ".join([headline, summary, *(c["text"] for c in claims), role_fit["note"]])
 
     # 3. Time-window & pursuit attribution honesty check
     if data_tier in ("wg_api_exact", "wg_api_diluted", "replay_results"):
@@ -232,7 +246,6 @@ def validate_llm_summary(
         "summary": summary,
         "claims": claims,
         "role_fit": role_fit,
-        "coaching_tip": coaching_tip,
         "tone": tone,
     }, []
 
@@ -249,7 +262,7 @@ class LLMSummaryService:
         model: str,
         timeout_seconds: float = 180.0,
         max_concurrency: int = 1,
-        temperature: float = 0.35,
+        temperature: float = 0.6,
         reasoning_effort: str = "default",
         max_tokens: int = 1800,
         deployment_scope: str = "prod",
@@ -390,9 +403,27 @@ class LLMSummaryService:
         events: Any | None = None,
         realm: str | None = None,
         correlation_key: str | None = None,
+        forced_lease_token: str | None = None,
     ) -> dict[str, Any]:
-        """Battle-scoped deduplicated generation: 1 LLM call per (battle_key, subject, lang, input_revision)."""
+        """Battle-scoped deduplicated generation: 1 LLM call per (battle_key, subject, lang, input_revision).
+
+        `forced_lease_token` is an admin regenerate whose lease the caller already claimed with
+        `claim_ai_summary_job(force=True)`; on any non-LLM outcome the previous summary is restored.
+        """
         lang = str(fact_sheet.get("lang") or "zh")
+        if forced_lease_token is not None:
+            return await self._regenerate_forced(
+                accounts_repo=accounts_repo,
+                battle_key=battle_key,
+                subject_account_db_id=subject_account_db_id,
+                fact_sheet=fact_sheet,
+                profile=profile,
+                input_revision=input_revision,
+                events=events,
+                realm=realm,
+                correlation_key=correlation_key,
+                lease_token=forced_lease_token,
+            )
         if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted" or self.is_circuit_open():
             return {
                 "status": "unavailable",
@@ -548,3 +579,92 @@ class LLMSummaryService:
             "input_revision": input_revision,
             "summary": summary,
         }
+
+    def forced_lease_ttl_seconds(self) -> int:
+        """Admin regenerate lease: covers one queued call ahead of it on the semaphore plus its own."""
+        return int(self.timeout_seconds) * 2 + 30
+
+    def _job_key(self, battle_key: str, subject_account_db_id: int, lang: str, input_revision: str) -> dict[str, Any]:
+        return {
+            "deployment_scope": self.deployment_scope,
+            "battle_key": battle_key,
+            "subject_account_db_id": subject_account_db_id,
+            "lang": lang,
+            "input_revision": input_revision,
+            "model_id": self.model,
+            "prompt_version": PROMPT_VERSION,
+            "schema_version": FACT_SHEET_SCHEMA_VERSION,
+        }
+
+    async def _notify(
+        self,
+        accounts_repo: Any,
+        events: Any | None,
+        realm: str | None,
+        correlation_key: str | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if events is None or not realm or not correlation_key:
+            return
+        owner_matches = await asyncio.to_thread(accounts_repo.list_owner_matches_by_correlation, realm, correlation_key)
+        for om in owner_matches:
+            events.publish_to_account(
+                om["owner_account_id"], {"type": "radar.summary_ready", "match_id": om["match_id"], **payload}
+            )
+
+    async def _regenerate_forced(
+        self,
+        *,
+        accounts_repo: Any,
+        battle_key: str,
+        subject_account_db_id: int,
+        fact_sheet: dict[str, Any],
+        profile: ResolvedShipProfile,
+        input_revision: str,
+        events: Any | None,
+        realm: str | None,
+        correlation_key: str | None,
+        lease_token: str,
+    ) -> dict[str, Any]:
+        lang = str(fact_sheet.get("lang") or "zh")
+        key = self._job_key(battle_key, subject_account_db_id, lang, input_revision)
+        base_evt = {"account_db_id": subject_account_db_id, "lang": lang, "input_revision": input_revision}
+        summary, kind = await self.synthesize(fact_sheet, profile)
+        if kind == "llm" and summary is not None:
+            published = await asyncio.to_thread(
+                accounts_repo.publish_ai_summary, **key, lease_token=lease_token, generator_kind=kind, summary=summary
+            )
+            if published:
+                await self._notify(
+                    accounts_repo, events, realm, correlation_key,
+                    {**base_evt, "status": "ready", "generator_kind": "llm"},
+                )
+                return {"status": "ready", "generator_kind": "llm", "model_id": self.model,
+                        "input_revision": input_revision, "summary": summary}
+            return {"status": "stale", "generator_kind": "none", "model_id": self.model,
+                    "input_revision": input_revision, "summary": None}
+
+        # Regenerate failed or was skipped: put the previous LLM summary back when there was one.
+        restored = await asyncio.to_thread(accounts_repo.restore_ai_summary_ready, **key, lease_token=lease_token)
+        if restored:
+            await self._notify(
+                accounts_repo, events, realm, correlation_key,
+                {**base_evt, "status": "ready", "generator_kind": "llm"},
+            )
+            return {"status": "restored", "generator_kind": "llm", "model_id": self.model,
+                    "input_revision": input_revision, "summary": None}
+        if kind == "unavailable" or summary is None:
+            await asyncio.to_thread(accounts_repo.release_ai_summary_lease, **key, lease_token=lease_token)
+            await self._notify(
+                accounts_repo, events, realm, correlation_key,
+                {**base_evt, "status": "unavailable", "generator_kind": "none"},
+            )
+            return {"status": "unavailable", "generator_kind": "none", "model_id": self.model,
+                    "input_revision": input_revision, "summary": None}
+        await asyncio.to_thread(accounts_repo.fail_ai_summary_cooldown, **key, lease_token=lease_token, cooldown_seconds=60)
+        await self._notify(
+            accounts_repo, events, realm, correlation_key,
+            {**base_evt, "status": "failed_cooldown", "generator_kind": "deterministic_v2"},
+        )
+        return {"status": "failed_cooldown", "generator_kind": "deterministic_v2", "model_id": "deterministic_v2",
+                "input_revision": input_revision, "summary": summary}
