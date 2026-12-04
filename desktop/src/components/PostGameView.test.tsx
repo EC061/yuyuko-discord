@@ -759,3 +759,122 @@ describe("PostGameView replay action bar, single source header, and history indi
     expect(screen.queryByText("补全个人银币/经验")).toBeNull();
   });
 });
+
+describe("PostGameView history rating & replay regenerate", () => {
+  it("shows the self rating next to the outcome in the history rail", () => {
+    const match = makeMatch(true);
+    const history = makeHistory(match).map((h) => ({ ...h, self_actual_rating: 7.5, self_actual_color: "#0a0" }));
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={history}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+    const rating = screen.getAllByTestId(`history-rating-${match.id}`)[0];
+    expect(rating.textContent).toBe("7.5");
+    expect(rating.nextElementSibling?.textContent).toBe("胜");
+  });
+
+  it("hides the history rating when none is available", () => {
+    const match = makeMatch(true);
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+    expect(screen.queryByTestId(`history-rating-${match.id}`)).toBeNull();
+  });
+
+  it("renders the re-parse button for replay-backed matches and reports its status", () => {
+    const match = makeMatch(true);
+    match.players = match.players.map((p) =>
+      p.is_self ? { ...p, earned_credits: 1_885_400, earned_xp: 1876 } : p
+    );
+    const onRegen = vi.fn();
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onScanReplay={vi.fn()}
+        onRegenerateFromReplay={onRegen}
+      />
+    );
+    const btn = screen.getByTestId("replay-regenerate-button");
+    expect(btn.textContent).toContain("重新解析");
+    fireEvent.click(btn);
+    expect(onRegen).toHaveBeenCalledWith(match);
+    expect(screen.getByTestId("replay-regenerate-status").textContent).toBe("");
+
+    const props = {
+      lang: "zh" as const,
+      match,
+      history: makeHistory(match),
+      onSelectMatch: vi.fn(),
+      onTriggerPoll: vi.fn(),
+      polling: false,
+      onRegenerateFromReplay: onRegen,
+    };
+    rerender(<PostGameView {...props} replayRegenStates={{ [match.id]: { status: "running" } }} />);
+    expect((screen.getByTestId("replay-regenerate-button") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("replay-regenerate-button").textContent).toContain("解析中");
+
+    rerender(
+      <PostGameView {...props} replayRegenStates={{ [match.id]: { status: "unchanged", at: Date.now() } }} />
+    );
+    expect(screen.getByTestId("replay-regenerate-status").textContent).toBe("已是最新");
+
+    rerender(
+      <PostGameView
+        {...props}
+        replayRegenStates={{ [match.id]: { status: "failed", at: Date.now(), code: "replay_not_found" } }}
+      />
+    );
+    expect(screen.getByTestId("replay-regenerate-status").textContent).toBe("未找到本地回放文件");
+  });
+
+  it("uses the attach-earnings label when own credits/XP are missing and hides without a replay", () => {
+    const match = makeMatch(true);
+    match.players = match.players.map((p) => (p.is_self ? { ...p, earned_credits: null, earned_xp: null } : p));
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onScanReplay={vi.fn()}
+        onRegenerateFromReplay={vi.fn()}
+      />
+    );
+    expect(screen.getAllByText("补全个人银币/经验")).toHaveLength(1);
+    expect(screen.getByTestId("replay-regenerate-button").textContent).toContain("补全个人银币/经验");
+
+    const noReplay = makeMatch(false);
+    rerender(
+      <PostGameView
+        lang="zh"
+        match={noReplay}
+        history={makeHistory(noReplay)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onRegenerateFromReplay={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("replay-regenerate-button")).toBeNull();
+  });
+});

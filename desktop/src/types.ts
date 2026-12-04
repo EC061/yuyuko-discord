@@ -459,6 +459,8 @@ export interface MatchSummaryItem {
   self_ship_tier?: number;
   self_ship_name_zh?: string;
   self_ship_name_en?: string;
+  self_actual_rating?: number | null;
+  self_actual_color?: string | null;
 }
 
 export interface LogEntry {

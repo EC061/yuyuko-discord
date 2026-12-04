@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from typing import Any, Literal
 
@@ -98,6 +99,23 @@ async def ingest_live_match(
     return {"match": match}
 
 
+def _self_rating_summary(self_p: dict[str, Any] | None) -> tuple[float | None, str | None]:
+    """Displayable self 0–10 rating + color for the history rail (both null unless exact/diluted & finite)."""
+    if not self_p or self_p.get("post_status") not in ("exact", "diluted"):
+        return None, None
+    raw = self_p.get("actual_rating")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, None
+    try:
+        rating = float(raw)
+    except OverflowError:
+        return None, None
+    if not math.isfinite(rating):
+        return None, None
+    color = self_p.get("actual_color")
+    return rating, color if isinstance(color, str) and color else None
+
+
 @router.get("/matches")
 async def list_matches(
     limit: int = Query(default=25, ge=1, le=100),
@@ -110,6 +128,7 @@ async def list_matches(
     compact = []
     for m in matches:
         self_p = next((p for p in m["players"] if p.get("is_self")), None)
+        self_rating, self_color = _self_rating_summary(self_p)
         compact.append(
             {
                 "id": m["id"],
@@ -127,6 +146,8 @@ async def list_matches(
                 "self_ship_tier": int(self_p.get("ship_tier") or 0) if self_p else 0,
                 "self_ship_name_zh": str(self_p.get("ship_name_zh") or "") if self_p else "",
                 "self_ship_name_en": str(self_p.get("ship_name_en") or "") if self_p else "",
+                "self_actual_rating": self_rating,
+                "self_actual_color": self_color,
             }
         )
     return {"matches": compact}
