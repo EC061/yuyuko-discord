@@ -46,7 +46,7 @@ def _health(container: ApiContainer) -> dict[str, Any]:
 async def admin_stats_overview(
     response: Response,
     window: str = Query(default="7d", pattern="^(24h|7d|30d)$"),
-    account_id: str | None = Query(default=None, max_length=64),
+    account_id: str | None = Query(default=None, min_length=1, max_length=64),
     _: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
@@ -139,3 +139,22 @@ async def admin_player_matches(
         raise HTTPException(status_code=404, detail="account_not_found") from None
     await asyncio.to_thread(_audit_view, container, admin, account_id, "matches", {"page": before_id is not None})
     return data
+
+
+@router.get("/players/{account_id}/summary")
+async def admin_player_summary(
+    account_id: str,
+    response: Response,
+    _: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Identity only (label + bindings) to restore a saved player filter; not audited, no statistics."""
+    _no_store(response)
+    try:
+        scope = await asyncio.to_thread(admin_stats.owner_scope, container.accounts, account_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=404, detail="account_not_found", headers={"Cache-Control": "no-store"}
+        ) from None
+    assert scope is not None
+    return {"account_id": scope["account_id"], "label": scope["label"], "bindings": scope["bindings"]}
