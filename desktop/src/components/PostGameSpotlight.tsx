@@ -10,6 +10,7 @@ import {
   Eye,
   Flag,
   Flame,
+  Loader2,
   RefreshCw,
   Shield,
   Skull,
@@ -201,6 +202,7 @@ function SpotlightCard({
   autoGenerateSelf,
   summaryReadySignal,
   isAdmin = false,
+  freshPostGame = false,
 }: {
   p: RadarPlayer;
   tags: PlayerTag[];
@@ -214,6 +216,8 @@ function SpotlightCard({
   autoGenerateSelf?: boolean;
   summaryReadySignal?: SummaryReadySignal | null;
   isAdmin?: boolean;
+  /** Fresh post-game (incl. while the local replay is still being attached): hold for the LLM review. */
+  freshPostGame?: boolean;
 }) {
   const zh = lang === "zh";
   const exact = p.post_status === "exact" && p.actual_rating !== null;
@@ -228,6 +232,8 @@ function SpotlightCard({
   const [aiUnavailable, setAiUnavailable] = useState<null | "disabled" | "temporarily_unavailable">(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [regenState, setRegenState] = useState<null | "running" | "failed">(null);
+  // Fresh post-game (auto-generate) mode: the user opted back to the short comment.
+  const [autoDismissed, setAutoDismissed] = useState(false);
   const regenInFlightRef = useRef(false);
   const reqGenRef = useRef(0);
   const cacheCheckedKeyRef = useRef<string | null>(null);
@@ -257,6 +263,7 @@ function SpotlightCard({
     setAiUnavailable(null);
     setAiError(null);
     setRegenState(null);
+    setAutoDismissed(false);
   }, [matchId, p.account_id]);
 
   useEffect(() => {
@@ -295,7 +302,11 @@ function SpotlightCard({
     (async () => {
       try {
         const res = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
-        if (cancelled || reqGenRef.current !== gen || !res || !res.ok || !res.body) return;
+        if (cancelled || reqGenRef.current !== gen) return;
+        if (!res || !res.ok || !res.body) {
+          if (shouldAuto) setAiUnavailable("temporarily_unavailable");
+          return;
+        }
         if (
           res.body.match_id !== targetMatch ||
           res.body.account_db_id !== targetAccount ||
@@ -329,6 +340,7 @@ function SpotlightCard({
         }
         if (res.body.llm_enabled === false) {
           autoTriggeredKeyRef.current = key;
+          if (shouldAuto) setAiUnavailable("disabled");
           return;
         }
         if (shouldAuto && autoTriggeredKeyRef.current !== key) {
@@ -338,9 +350,10 @@ function SpotlightCard({
           setAiUnavailable(null);
           setAiError(null);
           const postRes = await triggerPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
-          if (cancelled || reqGenRef.current !== gen || !postRes) return;
-          if (!postRes.ok || !postRes.body) {
+          if (cancelled || reqGenRef.current !== gen) return;
+          if (!postRes || !postRes.ok || !postRes.body) {
             setAiLoading(false);
+            setAiUnavailable("temporarily_unavailable");
             return;
           }
           if (
@@ -370,6 +383,7 @@ function SpotlightCard({
       } catch {
         if (!cancelled && reqGenRef.current === gen) {
           setAiLoading(false);
+          if (shouldAuto) setAiUnavailable("temporarily_unavailable");
         }
       }
     })();
@@ -509,6 +523,7 @@ function SpotlightCard({
   }, [aiResp?.status, pollNonce, matchId, p.account_id, lang]);
 
   const handleSwitchView = (next: "short" | "ai") => {
+    if (next === "short") setAutoDismissed(true);
     setReviewView(next);
   };
 
@@ -666,6 +681,19 @@ function SpotlightCard({
   const showDilutedWarn = signalTier === "api_diluted";
   const showFallbackWarn = fallback;
   const showFooter = Boolean(comment.text) || canAiReview || showAiView;
+  // Fresh post-game: hide the programmatic comment until the LLM answers; on failure show it as a fallback.
+  const autoMode = Boolean((autoGenerateSelf || freshPostGame) && p.is_self && canAiReview);
+  const llmFailed =
+    aiUnavailable !== null || aiError !== null || aiTimedOut || aiResp?.status === "failed_cooldown";
+  const awaitingLlm = autoMode && !showAiView && !llmFailed && !autoDismissed;
+  const showFallbackNote = autoMode && llmFailed && !showAiView && !autoDismissed;
+
+  // Safety net: never leave a fresh card on the skeleton forever (pending polls time out separately).
+  useEffect(() => {
+    if (!awaitingLlm) return;
+    const t = window.setTimeout(() => setAiTimedOut(true), POLL_DELAY_MS * (MAX_POLL_ATTEMPTS + 2));
+    return () => window.clearTimeout(t);
+  }, [awaitingLlm]);
 
   return (
     <div
@@ -976,8 +1004,23 @@ function SpotlightCard({
               )}
               {aiError && <p className="text-[11px] text-[var(--danger)]">{aiError}</p>}
             </>
+          ) : awaitingLlm ? (
+            <div className="space-y-1.5" data-testid={`spotlight-ai-loading-${p.nickname}`} aria-busy="true">
+              <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                {zh ? "AI 复盘生成中…" : "Generating AI review…"}
+              </div>
+              <div className="h-3 w-2/3 rounded bg-[var(--bg-subtle)] animate-pulse" />
+              <div className="h-3 w-full rounded bg-[var(--bg-subtle)] animate-pulse" />
+              <div className="h-3 w-5/6 rounded bg-[var(--bg-subtle)] animate-pulse" />
+            </div>
           ) : (
             <div className="space-y-1">
+              {showFallbackNote && (
+                <span className="chip chip-warn" data-testid={`spotlight-ai-fallback-${p.nickname}`}>
+                  {zh ? "AI 生成失败 · 本地点评" : "AI failed · local comment"}
+                </span>
+              )}
               <div className="flex items-start justify-between gap-2.5">
                 {comment.text ? (
                   <p className="flex-1 min-w-0 text-[12px] leading-relaxed text-[var(--text-secondary)] break-words">
@@ -1062,6 +1105,7 @@ export function SquadSpotlight({
   autoGenerateSelf,
   summaryReadySignal,
   isAdmin = false,
+  freshPostGame = false,
 }: {
   players: RadarPlayer[];
   tagMap: Map<string, PlayerTag[]>;
@@ -1077,6 +1121,8 @@ export function SquadSpotlight({
   suppressReplayHint?: boolean;
   /** Shows the admin-only forced AI regenerate control (server still enforces admin). */
   isAdmin?: boolean;
+  /** Fresh post-game: self card shows a loading state until the LLM review (or a fallback). */
+  freshPostGame?: boolean;
 }) {
   const [prFocus] = usePrFocus();
   const [fallbackDrawerPlayer, setFallbackDrawerPlayer] = useState<RadarPlayer | null>(null);
@@ -1112,6 +1158,7 @@ export function SquadSpotlight({
             autoGenerateSelf={autoGenerateSelf}
             summaryReadySignal={summaryReadySignal}
             isAdmin={isAdmin}
+            freshPostGame={freshPostGame}
           />
         ))}
       </div>
