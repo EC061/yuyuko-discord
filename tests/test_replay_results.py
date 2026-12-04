@@ -2503,3 +2503,39 @@ def test_replay_unavailable_solo_and_teammate_coordination(tmp_path: Path) -> No
         assert wait_notifs[0]["pending_teammate_count"] == 0
     finally:
         dbm.close()
+
+
+def test_self_only_breakdown_requires_owner_bound_replay_account() -> None:
+    from wows_bot.services.radar import serialize_match_for_client
+
+    raw = _raw()
+    norm = normalize_results(raw, _constants())
+    rows = norm["players"]
+    uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+    mate = next(r for r in rows if r["team_id"] == uploader["team_id"] and r is not uploader)
+    bd = {"premium_type": 2, "credits": {"net": 1}}
+    norm["private"][str(uploader["account_db_id"])].update({"breakdown": bd, "free_xp": 300})
+    norm["private"][str(mate["account_db_id"])] = {"credits": 5, "xp": 6, "free_xp": 7, "breakdown": {"premium_type": 1}}
+
+    # Owner bound to uploader, doc correctly marks uploader as self -> breakdown on that row only.
+    doc = _match_doc("owner_u", "m_ok", uploader, rows, "")
+    apply_replay_results(doc, norm, expected_map={}, ships_meta={}, pop_baselines=None,
+                         owner_exclusive_account_ids={uploader["account_db_id"]})
+    me = next(p for p in doc["players"] if p["is_self"])
+    assert me["earned_breakdown"] == bd and me["earned_free_xp"] == 300
+    out = serialize_match_for_client(doc)
+    assert sum(1 for p in out["players"] if "earned_breakdown" in p) == 1
+
+    # Client roster wrongly marks the teammate as self: the teammate's premium/booster detail never projects.
+    forged = _match_doc("owner_u", "m_forged_self", mate, rows, "")
+    apply_replay_results(forged, norm, expected_map={}, ships_meta={}, pop_baselines=None,
+                         owner_exclusive_account_ids={uploader["account_db_id"]})
+    assert all("earned_breakdown" not in p and "earned_free_xp" not in p for p in forged["players"])
+
+    # A later merge without detail clears the stale projection.
+    norm2 = copy.deepcopy(norm)
+    norm2["private"][str(uploader["account_db_id"])].pop("breakdown")
+    apply_replay_results(doc, norm2, expected_map={}, ships_meta={}, pop_baselines=None,
+                         owner_exclusive_account_ids={uploader["account_db_id"]})
+    me = next(p for p in doc["players"] if p["is_self"])
+    assert "earned_breakdown" not in me

@@ -228,13 +228,31 @@ def _is_bot_name(name: str) -> bool:
     return bool(_BOT_NAME_RE.match(name.strip()))
 
 
+_SELF_ONLY_EARNING_KEYS: tuple[str, ...] = ("earned_breakdown", "earned_free_xp")
+
+
+def roster_has_carriers(ship_types: list[str | None]) -> bool | None:
+    """True if any carrier is known; False only when every class is known; else None (reward-only AA)."""
+    if any(t == "AirCarrier" for t in ship_types):
+        return True
+    if not ship_types or any(not t for t in ship_types):
+        return None
+    return False
+
+
 def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
-    """Strip internal pre-match snapshot state and opponent-only earnings before sending to clients."""
+    """Strip internal pre-match snapshot state and opponent-only earnings before sending to clients.
+
+    Detailed economics (`earned_breakdown`, `earned_free_xp`) are only ever sent for the owner's own row.
+    """
     is_enemy = p.get("team") != "friendly"
+    is_self = bool(p.get("is_self"))
     return {
         k: v
         for k, v in p.items()
-        if k != "pre_ship_snapshot" and not (is_enemy and k in ("earned_xp", "earned_credits"))
+        if k != "pre_ship_snapshot"
+        and not (is_enemy and k in ("earned_xp", "earned_credits"))
+        and not ((is_enemy or not is_self) and k in _SELF_ONLY_EARNING_KEYS)
     }
 
 
@@ -2943,6 +2961,9 @@ class RadarService:
             expected_map = self.repo.get_pr_expected_map()
             ships_meta = self.repo.get_ships_map()
             pop_baselines = self.accounts.get_ship_population_baselines()
+            api_has_carriers = roster_has_carriers(
+                [str(pp.get("ship_type") or "") or None for pp in (match_doc.get("players") or [])]
+            )
 
             # Attribution upper bound: WG last_battle_time is battle start time (~started_at + 28..80s).
             # Any battle starting >5 min after started_at belongs to a later match (prevents rescue misattribution).
@@ -3045,6 +3066,7 @@ class RadarService:
                     expected_map=expected_map,
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
+                    match_has_carriers=api_has_carriers if status == "exact" else None,
                     **wg_obj,
                 )
 
@@ -3323,6 +3345,12 @@ def apply_replay_results(
     if xp_verified is not None:
         context["xp_verified"] = xp_verified
     baselines = rating_baselines or {}
+    has_carriers = roster_has_carriers(
+        [
+            (ships_meta.get(int(r.get("ship_id") or 0)).ship_type if ships_meta and ships_meta.get(int(r.get("ship_id") or 0)) else None)
+            for r in replay_players
+        ]
+    )
     arena_uid = int(results.get("arena_unique_id") or 0)
     score_identity = {}
     if score_rows is not None:
@@ -3358,6 +3386,9 @@ def apply_replay_results(
             continue
         row = rows.get((str(p.get("nickname") or "").lower(), int(p.get("ship_id") or 0)))
         if row is None:
+            # No replay row backs this player: never keep (possibly stale) self-only economics.
+            for k in _SELF_ONLY_EARNING_KEYS:
+                p.pop(k, None)
             continue
         won = winner is not None and winner >= 0 and int(row["team_id"]) == int(winner)
         hidden = bool(p.get("hidden_profile") or p.get("is_hidden") or row.get("is_hidden"))
@@ -3412,6 +3443,7 @@ def apply_replay_results(
             expected_map=expected_map,
             ships_meta=ships_meta,
             population_baselines=pop_baselines,
+            match_has_carriers=has_carriers,
         )
         same_team = single_verified_team_id is not None and int(row["team_id"]) == single_verified_team_id
         earn = (private.get(str(row["account_db_id"])) or {}) if same_team else {}
@@ -3448,6 +3480,8 @@ def apply_replay_results(
                 "actual_capture_points": round(capture or 0),
                 "actual_dropped_capture_points": round(dropped or 0),
                 "actual_ribbons": dict(row.get("ribbons") or {}),
+                "actual_received_damage_breakdown": dict(row.get("received_damage_breakdown") or {}),
+                "actual_healed_hp_min": row.get("healed_hp_min"),
             }
         )
         if same_team:
@@ -3458,6 +3492,19 @@ def apply_replay_results(
         else:
             p.pop("earned_xp", None)
             p.pop("earned_credits", None)
+        # Detailed economics (premium type, boosters, free XP) stay with the owner's own ship only:
+        # the row must be marked self AND its replay account must be exclusively bound to the owner.
+        for k in _SELF_ONLY_EARNING_KEYS:
+            p.pop(k, None)
+        if (
+            same_team
+            and p.get("is_self")
+            and owner_exclusive_account_ids
+            and aid in owner_exclusive_account_ids
+            and isinstance(earn.get("breakdown"), dict)
+        ):
+            p["earned_breakdown"] = earn["breakdown"]
+            p["earned_free_xp"] = earn.get("free_xp")
         if (
             score_rows is not None and not hidden and not p.get("is_bot")
             and aid > 0 and aid not in seen_accounts and p.get("account_id") in (None, aid)

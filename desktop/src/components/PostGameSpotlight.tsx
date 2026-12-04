@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Anchor,
@@ -10,6 +10,7 @@ import {
   Eye,
   Flag,
   Flame,
+  RefreshCw,
   Shield,
   Skull,
   TrendingDown,
@@ -24,6 +25,14 @@ import { TAG_META, tagsFor, type PlayerTag, type TagId } from "../lib/postgameTa
 import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPrediction } from "../lib/radarMath";
 import { damageSegments, formatDuration, isReplaySourced, mainAccuracy, topRibbons } from "../lib/replayStats";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
+import { StatHover } from "./postgame/StatHover";
+import {
+  creditsBreakdown,
+  damageBreakdown,
+  freeXpBreakdown,
+  receivedBreakdown,
+  xpBreakdown,
+} from "./postgame/statBreakdowns";
 import { isExpectedFallback, resolvePlayerSignalTier, usePrFocus } from "./SignalQualityBadge";
 import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "../types";
 
@@ -146,13 +155,34 @@ export function TagPill({ tag, zh, size = "md" }: { tag: PlayerTag; zh: boolean;
   );
 }
 
-function MiniStat({ label, value, sub }: { label: string; value: React.ReactNode; sub?: React.ReactNode }) {
+function MiniStat({
+  label,
+  value,
+  sub,
+  breakdown,
+  testId,
+  className,
+}: {
+  label: string;
+  value: React.ReactNode;
+  sub?: React.ReactNode;
+  /** Hover / focus / tap popover content; stats without one render exactly as before. */
+  breakdown?: React.ReactNode | null;
+  testId?: string;
+  className?: string;
+}) {
   return (
-    <div className="min-w-0">
+    <div className={`min-w-0 ${className ?? ""}`}>
       <div className="text-[11px] text-[var(--text-muted)] truncate">{label}</div>
       <div className="text-[12px] font-semibold num text-[var(--text-primary)] truncate flex items-baseline gap-1">
-        <span>{value}</span>
-        {sub && <span className="text-[11px] font-medium text-[var(--text-muted)]">{sub}</span>}
+        {breakdown ? (
+          <StatHover content={breakdown} ariaLabel={`${label} ${typeof value === "string" ? value : ""}`.trim()} testId={testId}>
+            {value}
+          </StatHover>
+        ) : (
+          <span>{value}</span>
+        )}
+        {sub && <span className="text-[11px] font-medium text-[var(--text-muted)] truncate">{sub}</span>}
       </div>
     </div>
   );
@@ -170,6 +200,7 @@ function SpotlightCard({
   justUpgraded,
   autoGenerateSelf,
   summaryReadySignal,
+  isAdmin = false,
 }: {
   p: RadarPlayer;
   tags: PlayerTag[];
@@ -182,6 +213,7 @@ function SpotlightCard({
   justUpgraded?: boolean;
   autoGenerateSelf?: boolean;
   summaryReadySignal?: SummaryReadySignal | null;
+  isAdmin?: boolean;
 }) {
   const zh = lang === "zh";
   const exact = p.post_status === "exact" && p.actual_rating !== null;
@@ -195,17 +227,24 @@ function SpotlightCard({
   const [aiTimedOut, setAiTimedOut] = useState(false);
   const [aiUnavailable, setAiUnavailable] = useState<null | "disabled" | "temporarily_unavailable">(null);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [showTip, setShowTip] = useState(false);
+  const [regenState, setRegenState] = useState<null | "running" | "failed">(null);
+  const regenInFlightRef = useRef(false);
   const reqGenRef = useRef(0);
   const cacheCheckedKeyRef = useRef<string | null>(null);
   const autoTriggeredKeyRef = useRef<string | null>(null);
-  const tipPanelId = useId();
 
   const aiResp = aiByLang[lang] ?? null;
   const canAiReview = exact && Boolean(p.account_id) && (p.is_self || p.team === "friendly");
   const replay = exact && isReplaySourced(p);
   const reviewReady = hasDisplayableReview(aiResp);
   const showAiView = reviewView === "ai" && reviewReady && aiResp?.summary != null;
+
+  useEffect(
+    () => () => {
+      reqGenRef.current += 1; // stop any in-flight poll loop on unmount
+    },
+    []
+  );
 
   useEffect(() => {
     reqGenRef.current += 1;
@@ -217,7 +256,7 @@ function SpotlightCard({
     setAiTimedOut(false);
     setAiUnavailable(null);
     setAiError(null);
-    setShowTip(false);
+    setRegenState(null);
   }, [matchId, p.account_id]);
 
   useEffect(() => {
@@ -233,7 +272,7 @@ function SpotlightCard({
     setAiTimedOut(false);
     setAiUnavailable(null);
     setAiError(null);
-    setShowTip(false);
+    setRegenState(null);
   }, [lang]);
 
   // Automatic cache lookup on mount/upgrade + auto-trigger generation for fresh matches (self only).
@@ -375,6 +414,7 @@ function SpotlightCard({
           setAiTimedOut(false);
           setAiUnavailable(null);
           setAiError(null);
+          setRegenState((st) => (st === "running" ? null : st));
         } else if (isLlmUnavailableResponse(res.body)) {
           setAiByLang((prev) => {
             const next = { ...prev };
@@ -469,8 +509,80 @@ function SpotlightCard({
   }, [aiResp?.status, pollNonce, matchId, p.account_id, lang]);
 
   const handleSwitchView = (next: "short" | "ai") => {
-    setShowTip(false);
     setReviewView(next);
+  };
+
+  /**
+   * Admin-only forced regenerate. The current review stays on screen while the server works;
+   * it is only replaced once a new displayable review arrives, and kept if regeneration fails.
+   */
+  const handleAdminRegenerate = async () => {
+    if (!p.account_id || aiLoading || regenInFlightRef.current) return;
+    regenInFlightRef.current = true;
+    const gen = ++reqGenRef.current;
+    const targetMatch = matchId;
+    const targetAccount = p.account_id;
+    const targetLang = lang;
+    setRegenState("running");
+    setAiError(null);
+    const prevSummaryJson = JSON.stringify(aiByLang[targetLang]?.summary ?? null);
+    const sameTarget = (b: PostGameSummaryResponse) =>
+      b.match_id === targetMatch && b.account_db_id === targetAccount && b.lang === targetLang;
+    try {
+      const res = await triggerPlayerPostGameSummary(targetMatch, targetAccount, targetLang, { force: true });
+      if (reqGenRef.current !== gen) return;
+      if (res.status === 403) {
+        setAiError(zh ? "仅管理员可重新生成 AI 复盘。" : "Only admins can regenerate AI reviews.");
+        setRegenState(null);
+        return;
+      }
+      if (res.status === 429) {
+        setAiError(zh ? "重新生成过于频繁，请稍后再试。" : "Regenerate limit reached — try again later.");
+        setRegenState(null);
+        return;
+      }
+      if (!res.ok || !res.body || !sameTarget(res.body)) {
+        setRegenState("failed");
+        return;
+      }
+      const applyResult = (body: PostGameSummaryResponse) => {
+        if (hasDisplayableReview(body)) {
+          // An unchanged review means the server kept/restored the previous one.
+          const unchanged = JSON.stringify(body.summary) === prevSummaryJson;
+          setAiByLang((prev) => ({ ...prev, [targetLang]: body }));
+          setReviewView("ai");
+          setRegenState(unchanged ? "failed" : null);
+        } else {
+          setRegenState("failed");
+        }
+      };
+      if (res.body.status !== "pending" && !res.body.regenerating) {
+        applyResult(res.body);
+        return;
+      }
+      for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt += 1) {
+        await new Promise((r) => window.setTimeout(r, POLL_DELAY_MS));
+        if (reqGenRef.current !== gen) return;
+        let poll;
+        try {
+          poll = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
+        } catch {
+          continue;
+        }
+        if (reqGenRef.current !== gen) return;
+        if (!poll.ok || !poll.body || !sameTarget(poll.body)) continue;
+        if (poll.body.status === "pending" || poll.body.regenerating) continue;
+        applyResult(poll.body);
+        return;
+      }
+      setRegenState("failed");
+    } catch {
+      if (reqGenRef.current === gen) setRegenState("failed");
+    } finally {
+      regenInFlightRef.current = false;
+      // Superseded (WS push applied the new review, another request, ...): never leave it spinning.
+      if (reqGenRef.current !== gen) setRegenState((st) => (st === "running" ? null : st));
+    }
   };
 
   const handleRequestAiReview = async (refreshOnly = false) => {
@@ -547,6 +659,7 @@ function SpotlightCard({
   const fallback = isExpectedFallback(p);
   const { impactPr, classicPr, hasFlashDivergence } = resolveRowPrPair(p);
   const baseXp = resolveBaseXp(p);
+  const earned = p.is_self ? (p.earned_breakdown ?? null) : null;
   const effectiveTeamRank = p.actual_breakdown?.base_xp_team_rank ?? bxpRank;
 
   // Only show a per-card warning chip when this player's data is degraded relative to the match.
@@ -561,17 +674,11 @@ function SpotlightCard({
     >
       {/* Top clickable stats area (sibling to review footer so nested buttons never collide with card click/keydown) */}
       <div
-        role={resolved ? "button" : undefined}
-        tabIndex={resolved ? 0 : undefined}
-        aria-label={resolved ? (zh ? `查看 ${p.nickname} 评分明细` : `Open ${p.nickname} breakdown`) : undefined}
-        onClick={resolved ? () => onOpenBreakdown(p) : undefined}
-        onKeyDown={
+        onClick={
           resolved
             ? (e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onOpenBreakdown(p);
-                }
+                if ((e.target as HTMLElement | null)?.closest?.("[data-stat-trigger]")) return;
+                onOpenBreakdown(p);
               }
             : undefined
         }
@@ -646,13 +753,20 @@ function SpotlightCard({
 
             <div className="flex flex-col items-end">
               {resolved ? (
-                <div
-                  className="text-[26px] font-bold leading-none num"
+                <button
+                  type="button"
+                  className="text-[26px] font-bold leading-none num bg-transparent border-0 p-0 cursor-pointer"
                   style={{ color: ratingColor }}
                   title={zh ? "0–10 实战评分" : "0–10 Impact Rating"}
+                  aria-label={zh ? `查看 ${p.nickname} 评分明细` : `Open ${p.nickname} breakdown`}
+                  data-testid={`spotlight-rating-${p.nickname}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenBreakdown(p);
+                  }}
                 >
                   {p.actual_rating!.toFixed(1)}
-                </div>
+                </button>
               ) : p.hidden_profile || p.post_status === "hidden" ? (
                 <div className="inline-flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
                   <Ban className="w-3.5 h-3.5" /> {zh ? "隐藏" : "Hidden"}
@@ -693,13 +807,23 @@ function SpotlightCard({
         {/* Compact stats grid (includes uploader XP & credits neutrally when present) */}
         {exact && (
           <div className="grid grid-cols-2 @[320px]:grid-cols-4 gap-x-3 gap-y-1.5 py-2 border-t border-[var(--border-color)] min-w-0">
-            <MiniStat label={zh ? "伤害" : "DMG"} value={formatCompactNumber(p.actual_damage)} />
+            <MiniStat
+              label={zh ? "伤害" : "DMG"}
+              value={formatCompactNumber(p.actual_damage)}
+              breakdown={replay ? damageBreakdown(p, zh) : null}
+              testId={`stat-damage-${p.nickname}`}
+            />
             <MiniStat label={zh ? "击杀" : "Kills"} value={String(p.actual_frags ?? "-")} />
             <MiniStat label={zh ? "点亮" : "Spot"} value={formatCompactNumber(p.actual_spotting)} />
             <MiniStat label={zh ? "潜在" : "Pot"} value={formatCompactNumber(p.actual_potential)} />
             {replay && (
               <>
-                <MiniStat label={zh ? "承伤" : "Taken"} value={formatCompactNumber(p.actual_damage_received)} />
+                <MiniStat
+                  label={zh ? "承伤" : "Taken"}
+                  value={formatCompactNumber(p.actual_damage_received)}
+                  breakdown={receivedBreakdown(p, zh)}
+                  testId={`stat-taken-${p.nickname}`}
+                />
                 <MiniStat
                   label={zh ? "存活" : "Alive"}
                   value={p.actual_survived ? (zh ? "存活" : "Survived") : formatDuration(p.actual_life_time_sec)}
@@ -711,11 +835,34 @@ function SpotlightCard({
                   sub={effectiveTeamRank === 1 ? "#1" : undefined}
                 />
                 {p.earned_xp != null && (
-                  <MiniStat label={zh ? "结算经验" : "Subtotal XP"} value={formatCompactNumber(p.earned_xp)} />
+                  <MiniStat
+                    label={zh ? "结算经验" : "Ship XP"}
+                    value={p.earned_xp.toLocaleString()}
+                    breakdown={earned ? xpBreakdown(earned, zh) : null}
+                    testId={`stat-xp-${p.nickname}`}
+                  />
                 )}
-                {p.earned_credits != null && (
-                  <MiniStat label={zh ? "银币" : "Credits"} value={formatCompactNumber(p.earned_credits)} />
+                {p.earned_free_xp != null && (
+                  <MiniStat
+                    label={zh ? "全局经验" : "Free XP"}
+                    value={p.earned_free_xp.toLocaleString()}
+                    breakdown={earned ? freeXpBreakdown(earned, zh) : null}
+                    testId={`stat-freexp-${p.nickname}`}
+                  />
                 )}
+                {p.earned_credits != null &&
+                  (earned?.credits ? (
+                    <MiniStat
+                      label={zh ? "银币（原始）" : "Credits (raw)"}
+                      value={earned.credits.base.toLocaleString()}
+                      sub={`${zh ? "净" : "net"} ${formatCompactNumber(p.earned_credits)}`}
+                      breakdown={creditsBreakdown(earned, zh)}
+                      testId={`stat-credits-${p.nickname}`}
+                      className="@[320px]:col-span-2"
+                    />
+                  ) : (
+                    <MiniStat label={zh ? "银币" : "Credits"} value={formatCompactNumber(p.earned_credits)} />
+                  ))}
               </>
             )}
           </div>
@@ -773,6 +920,7 @@ function SpotlightCard({
                   {aiResp.status === "failed_cooldown" ? (
                     <>
                       <span className="chip chip-warn">{zh ? "接口失败 · 本地回退" : "Fallback"}</span>
+                      {!isAdmin && (
                       <button
                         type="button"
                         onClick={() => handleRequestAiReview(false)}
@@ -782,9 +930,24 @@ function SpotlightCard({
                       >
                         {aiLoading ? (zh ? "重试中…" : "Retrying…") : zh ? "重试" : "Retry"}
                       </button>
+                      )}
                     </>
                   ) : (
                     <span className="chip chip-neutral">{formatModelLabel(aiResp.model_id)}</span>
+                  )}
+                  {isAdmin && canAiReview && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAdminRegenerate()}
+                      disabled={aiLoading || regenState === "running"}
+                      aria-busy={regenState === "running"}
+                      data-testid={`spotlight-ai-regenerate-${p.nickname}`}
+                      title={zh ? "管理员：忽略缓存重新生成 AI 复盘" : "Admin: regenerate AI review (bypass cache)"}
+                      className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${regenState === "running" ? "animate-spin" : ""}`} aria-hidden="true" />
+                      {regenState === "running" ? (zh ? "生成中…" : "Regenerating…") : zh ? "重新生成" : "Regenerate"}
+                    </button>
                   )}
                   <button
                     type="button"
@@ -806,32 +969,10 @@ function SpotlightCard({
                     {aiResp.summary.role_fit.note}
                   </p>
                 )}
-              {aiResp.summary.coaching_tip && (
-                <div className="pt-0.5">
-                  <button
-                    type="button"
-                    aria-expanded={showTip}
-                    aria-controls={tipPanelId}
-                    onClick={() => setShowTip((v) => !v)}
-                    className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
-                  >
-                    {showTip
-                      ? zh
-                        ? "收起战术建议"
-                        : "Hide coaching tip"
-                      : zh
-                        ? "查看战术建议"
-                        : "Coaching tip"}
-                  </button>
-                  {showTip && (
-                    <p
-                      id={tipPanelId}
-                      className="mt-1 text-[11px] text-[var(--text-secondary)] bg-[var(--bg-subtle)] px-2 py-1.5 rounded-[4px] border border-[var(--border-color)] break-words"
-                    >
-                      {aiResp.summary.coaching_tip}
-                    </p>
-                  )}
-                </div>
+              {regenState === "failed" && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "重新生成失败，已保留原复盘。" : "Regenerate failed — kept the previous review."}
+                </p>
               )}
               {aiError && <p className="text-[11px] text-[var(--danger)]">{aiError}</p>}
             </>
@@ -889,6 +1030,11 @@ function SpotlightCard({
                   {zh ? "AI 复盘暂不可用，请稍后重试。" : "AI review temporarily unavailable — please retry later."}
                 </p>
               )}
+              {regenState === "failed" && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "重新生成失败，已保留原复盘。" : "Regenerate failed — kept the previous review."}
+                </p>
+              )}
               {aiTimedOut && (
                 <p className="text-[11px] text-[var(--text-muted)]">
                   {zh ? "仍在后台生成中，请点击刷新获取结果。" : "Still generating in background — click Refresh to check."}
@@ -915,6 +1061,7 @@ export function SquadSpotlight({
   justUpgraded,
   autoGenerateSelf,
   summaryReadySignal,
+  isAdmin = false,
 }: {
   players: RadarPlayer[];
   tagMap: Map<string, PlayerTag[]>;
@@ -928,6 +1075,8 @@ export function SquadSpotlight({
   autoGenerateSelf?: boolean;
   summaryReadySignal?: SummaryReadySignal | null;
   suppressReplayHint?: boolean;
+  /** Shows the admin-only forced AI regenerate control (server still enforces admin). */
+  isAdmin?: boolean;
 }) {
   const [prFocus] = usePrFocus();
   const [fallbackDrawerPlayer, setFallbackDrawerPlayer] = useState<RadarPlayer | null>(null);
@@ -962,6 +1111,7 @@ export function SquadSpotlight({
             justUpgraded={justUpgraded}
             autoGenerateSelf={autoGenerateSelf}
             summaryReadySignal={summaryReadySignal}
+            isAdmin={isAdmin}
           />
         ))}
       </div>

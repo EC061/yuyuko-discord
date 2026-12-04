@@ -1128,42 +1128,70 @@ def _safe_econ_factor(v: Any, default: float = 1.0, *, lo: float = 0.0, hi: floa
     return max(lo, min(hi, f))
 
 
-def _sum_subtotal_bonuses(entry: Any, base_val: int) -> int:
-    """Sum applied WoWS subtotal_economics modifiers (`base`, `mod`, `sse`) matching client ceil rounding."""
+_ECON_SOURCE_RE = re.compile(r"[A-Z0-9_]{1,64}")
+MAX_ECON_ITEMS = 24
+
+
+def _econ_source(raw: Any) -> str:
+    """Bounded, full-match ASCII id for a client-supplied economics modifier source."""
+    s = raw if isinstance(raw, str) else ""
+    return s if _ECON_SOURCE_RE.fullmatch(s) else "OTHER"
+
+
+def _econ_flat(v: Any) -> int:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+        return max(-MAX_PRIVATE_CREDITS, min(MAX_PRIVATE_CREDITS, int(round(float(v)))))
+    return 0
+
+
+def _subtotal_bonus_items(entry: Any, base_val: int) -> list[dict[str, Any]]:
+    """Applied WoWS subtotal_economics modifiers (`base`, `mod`, `sse`) with client ceil rounding.
+
+    Display rows are capped at MAX_ECON_ITEMS; anything beyond is folded into one `OTHER` row so
+    the sum of the rows always equals the bonus total.
+    """
     if not isinstance(entry, dict) or base_val <= 0:
-        return 0
-    total_bonus = 0
+        return []
+    items: list[dict[str, Any]] = []
     for bucket_name in ("base", "mod", "sse"):
-        items = entry.get(bucket_name)
-        if not isinstance(items, list):
+        bucket = entry.get(bucket_name)
+        if not isinstance(bucket, list):
             continue
-        for item in items:
+        for item in bucket:
             if not isinstance(item, (list, tuple)) or len(item) < 3:
                 continue
-            applied = item[2]
-            if not applied:
+            if not item[2]:
                 continue
             factor = _safe_econ_factor(item[1], default=0.0, lo=-1.0, hi=100.0)
-            flat_raw = item[3] if len(item) >= 4 else 0
-            flat = (
-                int(round(float(flat_raw)))
-                if isinstance(flat_raw, (int, float))
-                and not isinstance(flat_raw, bool)
-                and math.isfinite(float(flat_raw))
-                else 0
-            )
+            flat = _econ_flat(item[3]) if len(item) >= 4 else 0
+            amount = 0
             if factor > 0:
-                total_bonus += math.ceil(base_val * factor)
+                amount = math.ceil(base_val * factor)
             elif factor < 0:
-                total_bonus += int(round(base_val * factor))
-            total_bonus += flat
-    return total_bonus
+                amount = int(round(base_val * factor))
+            amount += flat
+            items.append(
+                {"source": _econ_source(item[0]), "bucket": bucket_name, "factor": round(factor, 4), "amount": amount}
+            )
+    if len(items) > MAX_ECON_ITEMS:
+        keep = items[: MAX_ECON_ITEMS - 1]
+        rest = items[MAX_ECON_ITEMS - 1 :]
+        keep.append({"source": "OTHER", "bucket": "mod", "factor": None, "amount": sum(i["amount"] for i in rest)})
+        items = keep
+    return items
+
+
+def _sum_subtotal_bonuses(entry: Any, base_val: int) -> int:
+    """Sum applied WoWS subtotal_economics modifiers (`base`, `mod`, `sse`) matching client ceil rounding."""
+    return sum(i["amount"] for i in _subtotal_bonus_items(entry, base_val))
 
 
 def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[str, Any]:
-    """Uploader-only net credits & total ship XP (including premium, boosters & service costs).
+    """Uploader-only net credits, total ship XP & free XP (premium, boosters & service costs) + breakdown.
 
-    Falls back to `init_economics` base values when `common_economics` is absent (e.g. stripped fixtures).
+    The breakdown is produced in the same pass as the totals, so every row list always reconciles
+    with its stored total. Falls back to `init_economics` base values when `common_economics` is
+    absent (e.g. stripped fixtures), in which case no breakdown is attached.
     """
     out: dict[str, Any] = {"credits": None, "xp": None}
     pdl = raw.get("privateDataList")
@@ -1211,15 +1239,23 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
             return 0
         return _bounded_int(v, field=f"private_{key}", max_val=max_val)
 
+    def _sub_entry(key: str) -> Any:
+        if isinstance(sub, list) and key in sidx and sidx[key] < len(sub):
+            return sub[sidx[key]]
+        return None
+
     prem_pos = pidx.get("premium_type")
     prem_raw = pdl[prem_pos] if prem_pos is not None and prem_pos < len(pdl) else 0
-    prem_type = prem_raw if isinstance(prem_raw, int) and not isinstance(prem_raw, bool) else 0
+    prem_type = prem_raw if isinstance(prem_raw, int) and not isinstance(prem_raw, bool) and 0 <= prem_raw <= 2 else 0
+
+    breakdown: dict[str, Any] = {"premium_type": prem_type}
 
     if init_credits is not None:
         credits_pen = _init_int("credits_penalty", MAX_PRIVATE_CREDITS) or 0
         credits_comp = _init_int("credits_compensation", MAX_PRIVATE_CREDITS) or 0
         credits_base = max(0, init_credits - credits_pen) + credits_comp
         credits_enabled = _com_val("credits_enabled")
+        cf = 1.0
         if credits_enabled is False:
             after_prem_credits = 0
         else:
@@ -1227,30 +1263,53 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 cf = _safe_econ_factor(_com_val("wows_premium_credits_factor"), default=1.5)
             elif prem_type == 1:
                 cf = _safe_econ_factor(_com_val("premium_credits_factor"), default=1.5)
-            else:
-                cf = 1.0
             after_prem_credits = int(round(credits_base * cf))
 
-        credit_bonuses = 0
-        if isinstance(sub, list) and "credits" in sidx and sidx["credits"] < len(sub):
-            credit_bonuses = _sum_subtotal_bonuses(sub[sidx["credits"]], after_prem_credits)
+        credit_items = _subtotal_bonus_items(_sub_entry("credits"), after_prem_credits)
+        credit_bonuses = sum(it["amount"] for it in credit_items)
 
         service_enabled = _com_val("ship_service_enabled")
-        repair_cost = 0 if service_enabled is False else _com_int("auto_repair_credits", MAX_PRIVATE_CREDITS)
-        total_costs = (
-            repair_cost
-            + _com_int("auto_load_credits", MAX_PRIVATE_CREDITS)
-            + _com_int("auto_camo_credits", MAX_PRIVATE_CREDITS)
-            + _com_int("auto_signals_credits", MAX_PRIVATE_CREDITS)
-            + _com_int("auto_boost_credits", MAX_PRIVATE_CREDITS)
-        )
-        net_credits = after_prem_credits + credit_bonuses - total_costs
+        costs = {
+            "repair": 0 if service_enabled is False else _com_int("auto_repair_credits", MAX_PRIVATE_CREDITS),
+            "ammo": _com_int("auto_load_credits", MAX_PRIVATE_CREDITS),
+            "camo": _com_int("auto_camo_credits", MAX_PRIVATE_CREDITS),
+            "signals": _com_int("auto_signals_credits", MAX_PRIVATE_CREDITS),
+            "boosters": _com_int("auto_boost_credits", MAX_PRIVATE_CREDITS),
+        }
+        discounts: list[dict[str, Any]] = []
+        rep_list = _com_val("auto_repair_list")
+        if isinstance(rep_list, list):
+            for item in rep_list[:MAX_ECON_ITEMS]:
+                if isinstance(item, (list, tuple)) and len(item) >= 3 and item[2]:
+                    f = _safe_econ_factor(item[1], default=0.0, lo=-1.0, hi=1.0)
+                    if f != 0.0:
+                        discounts.append({"source": _econ_source(item[0]), "factor": round(f, 4)})
+        net_credits = after_prem_credits + credit_bonuses - sum(costs.values())
         out["credits"] = max(-MAX_PRIVATE_CREDITS, min(MAX_PRIVATE_CREDITS, net_credits))
+        eff_pen = init_credits - max(0, init_credits - credits_pen)
+        prem_amt = after_prem_credits - credits_base if credits_enabled is not False else 0
+        shown = init_credits - eff_pen + credits_comp + prem_amt + credit_bonuses - sum(costs.values())
+        breakdown["credits"] = {
+            "base": init_credits,
+            "penalty": eff_pen,
+            "compensation": credits_comp,
+            "enabled": credits_enabled is not False,
+            "premium_type": prem_type,
+            "premium_factor": round(cf, 4),
+            "premium_amount": prem_amt,
+            "bonuses": credit_items,
+            "costs": costs,
+            "repair_discounts": discounts,
+            # Disabled earnings / bound clamps: rows always sum exactly to `net`.
+            "adjustment": out["credits"] - shown,
+            "net": out["credits"],
+        }
 
     if init_exp is not None:
         exp_pen = _init_int("exp_penalty", MAX_PRIVATE_XP) or 0
         exp_base = max(0, init_exp - exp_pen)
         exp_enabled = _com_val("exp_enabled")
+        xf = 1.0
         if exp_enabled is False:
             after_prem_xp = 0
         else:
@@ -1258,17 +1317,75 @@ def _private_earnings(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 xf = _safe_econ_factor(_com_val("wows_premium_exp_factor"), default=1.65)
             elif prem_type == 1:
                 xf = _safe_econ_factor(_com_val("premium_exp_factor"), default=1.5)
-            else:
-                xf = 1.0
             after_prem_xp = int(round(exp_base * xf))
 
-        xp_bonuses = 0
-        if isinstance(sub, list) and "ship_exp" in sidx and sidx["ship_exp"] < len(sub):
-            xp_bonuses = _sum_subtotal_bonuses(sub[sidx["ship_exp"]], after_prem_xp)
-
-        total_xp = after_prem_xp + xp_bonuses
+        xp_items = _subtotal_bonus_items(_sub_entry("ship_exp"), after_prem_xp)
+        total_xp = after_prem_xp + sum(it["amount"] for it in xp_items)
         out["xp"] = max(0, min(MAX_PRIVATE_XP, total_xp))
+        xp_pen_eff = init_exp - exp_base
+        xp_prem_amt = after_prem_xp - exp_base if exp_enabled is not False else 0
+        xp_shown = init_exp - xp_pen_eff + xp_prem_amt + sum(it["amount"] for it in xp_items)
+        breakdown["xp"] = {
+            "base": init_exp,
+            "penalty": xp_pen_eff,
+            "enabled": exp_enabled is not False,
+            "premium_type": prem_type,
+            "premium_factor": round(xf, 4),
+            "premium_amount": xp_prem_amt,
+            "bonuses": xp_items,
+            "adjustment": out["xp"] - xp_shown,
+            "total": out["xp"],
+        }
 
+        # Free XP: premium-adjusted base XP x free_exp_factor, then its own subtotal bonuses.
+        free_enabled = _com_val("free_exp_enabled")
+        free_factor_raw = _com_val("free_exp_factor")
+        if free_enabled is False:
+            out["free_xp"] = 0
+            breakdown["free_xp"] = {
+                "base": 0, "factor": 0.0, "enabled": False, "bonuses": [], "adjustment": 0, "total": 0,
+            }
+        elif isinstance(free_factor_raw, (int, float)) and not isinstance(free_factor_raw, bool):
+            ff = _safe_econ_factor(free_factor_raw, default=0.0, lo=0.0, hi=1.0)
+            free_base = int(round(after_prem_xp * ff))
+            free_items = _subtotal_bonus_items(_sub_entry("free_exp"), free_base)
+            free_total = max(0, min(MAX_PRIVATE_XP, free_base + sum(it["amount"] for it in free_items)))
+            out["free_xp"] = free_total
+            breakdown["free_xp"] = {
+                "base": free_base,
+                "factor": round(ff, 4),
+                "enabled": True,
+                "bonuses": free_items,
+                "adjustment": free_total - (free_base + sum(it["amount"] for it in free_items)),
+                "total": free_total,
+            }
+
+    if "credits" in breakdown or "xp" in breakdown:
+        out["breakdown"] = breakdown
+    return out
+
+
+_PRIVATE_CURRENCIES: tuple[str, ...] = ("credits", "xp", "free_xp")
+
+
+def _merge_private_earnings(cur: dict[str, Any], inc: dict[str, Any]) -> dict[str, Any]:
+    """Per currency: a non-null incoming total wins together with its own breakdown section."""
+    out: dict[str, Any] = {}
+    cur_bd = cur.get("breakdown") if isinstance(cur.get("breakdown"), dict) else {}
+    inc_bd = inc.get("breakdown") if isinstance(inc.get("breakdown"), dict) else {}
+    bd: dict[str, Any] = {}
+    for c in _PRIVATE_CURRENCIES:
+        src, src_bd = (inc, inc_bd) if inc.get(c) is not None else (cur, cur_bd)
+        if src.get(c) is not None or c in ("credits", "xp"):
+            out[c] = src.get(c)
+        if c in src_bd:
+            bd[c] = src_bd[c]
+    if bd:
+        # premium_type also lives in each currency section; the top-level copy follows credits.
+        prem_src = inc_bd if inc.get("credits") is not None else cur_bd
+        if prem_src.get("premium_type") is not None:
+            bd["premium_type"] = prem_src["premium_type"]
+        out["breakdown"] = bd
     return out
 
 
@@ -1299,11 +1416,8 @@ def merge_results(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> 
         if cur_earn is None:
             merged_private[k] = dict(inc_earn)
         else:
-            # Never erase an already-known credits/xp value with None from a sparse upload.
-            merged_private[k] = {
-                "credits": inc_earn.get("credits") if inc_earn.get("credits") is not None else cur_earn.get("credits"),
-                "xp": inc_earn.get("xp") if inc_earn.get("xp") is not None else cur_earn.get("xp"),
-            }
+            # Never erase an already-known value with None from a sparse upload.
+            merged_private[k] = _merge_private_earnings(cur_earn, inc_earn)
     merged["private"] = merged_private
     merged_perspectives: dict[str, Any] = {
         k: copy.deepcopy(v) for k, v in (existing.get("perspectives") or {}).items() if isinstance(v, dict)

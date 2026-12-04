@@ -250,6 +250,60 @@ export interface RadarPlayer {
   /** Only for squadmates who uploaded their own replay. */
   earned_xp?: number | null;
   earned_credits?: number | null;
+  /** Own ship only: free XP and the in-game style economics breakdown. */
+  earned_free_xp?: number | null;
+  earned_breakdown?: EarnedBreakdown | null;
+  /** Replay only: damage taken by category (same keys as actual_damage_breakdown). */
+  actual_received_damage_breakdown?: Record<string, number> | null;
+  /** Replay only: lower bound of HP healed (damage taken − HP actually lost). */
+  actual_healed_hp_min?: number | null;
+}
+
+export interface EarnedBonusItem {
+  /** Sanitized game modifier id, e.g. FIRST_WIN, CLAN_SUPPLY_BONUS, OTHER. */
+  source: string;
+  bucket: "base" | "mod" | "sse";
+  factor: number | null;
+  amount: number;
+}
+
+export interface EarnedBreakdown {
+  /** 0 = none, 1 = Warships premium (legacy), 2 = WoWS premium. */
+  premium_type?: number;
+  credits?: {
+    base: number;
+    penalty: number;
+    compensation: number;
+    enabled: boolean;
+    premium_factor: number;
+    premium_amount: number;
+    bonuses: EarnedBonusItem[];
+    costs: { repair: number; ammo: number; camo: number; signals: number; boosters: number };
+    repair_discounts: Array<{ source: string; factor: number }>;
+    premium_type?: number;
+    /** Disabled earnings / bound clamps so the rows always sum to `net`. */
+    adjustment?: number;
+    net: number;
+  };
+  xp?: {
+    base: number;
+    penalty: number;
+    enabled: boolean;
+    premium_factor: number;
+    premium_amount: number;
+    bonuses: EarnedBonusItem[];
+    premium_type?: number;
+    adjustment?: number;
+    total: number;
+  };
+  free_xp?: {
+    base: number;
+    factor: number;
+    enabled: boolean;
+    bonuses: EarnedBonusItem[];
+    adjustment?: number;
+    total: number;
+  };
 }
 
 export interface TeamAggregate {
@@ -481,7 +535,8 @@ export interface PostGameAISummary {
     verdict: "exemplary" | "solid" | "mixed" | "off_role";
     note: string;
   };
-  coaching_tip: string;
+  /** Legacy (prompt <= v2.1) only; never rendered. */
+  coaching_tip?: string;
   tone: "positive" | "neutral" | "negative";
 }
 
@@ -501,4 +556,6 @@ export interface PostGameSummaryResponse {
   ship_profile: Record<string, unknown>;
   evidence: Array<Record<string, unknown>>;
   hp_curve?: Array<{ t_ms: number; hp: number }>;
+  /** Admin force regenerate accepted (a new generation lease was claimed). */
+  regenerating?: boolean;
 }

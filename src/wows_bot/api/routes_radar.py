@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import time
+import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -645,16 +646,20 @@ async def get_player_postgame_summary(
         prompt_version=PROMPT_VERSION,
         schema_version=FACT_SHEET_SCHEMA_VERSION,
     )
+    regenerating = False
     if (
         cached
-        and cached.get("status") == "ready"
+        and cached.get("status") in ("ready", "pending")
         and cached.get("generator_kind") == "llm"
         and cached.get("summary")
     ):
+        # A pending row that still carries an LLM summary is an admin regenerate in flight (or an
+        # interrupted one): keep serving the previous review instead of hiding it.
         summary_out: dict[str, Any] | None = cached["summary"]
         gen_kind = "llm"
         cur_status = "ready"
         out_model_id = model_id
+        regenerating = cached.get("status") == "pending" and int(cached.get("lease_expires_at") or 0) > now
     elif (
         cached
         and cached.get("status") == "failed_cooldown"
@@ -691,6 +696,7 @@ async def get_player_postgame_summary(
         "model_id": out_model_id,
         "llm_enabled": llm_svc.enabled,
         "summary": summary_out,
+        "regenerating": regenerating,
         "verified_tags": verified_tags,
         "ship_profile": fact_sheet["ship_profile"],
         "evidence": fact_sheet["evidence"],
@@ -704,11 +710,21 @@ async def trigger_player_postgame_summary(
     account_db_id: int,
     response: Response,
     lang: str | None = Query(default=None, pattern="^(zh|en)$"),
+    force: bool = Query(default=False),
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    """Trigger battle-scoped deduplicated AI summary generation (returns 200 if cached or 202 pending)."""
-    if not container.auth.rate_limiter.allow(f"ai_summary:{account.id}", limit=20, window_seconds=3600):
+    """Trigger battle-scoped deduplicated AI summary generation (returns 200 if cached or 202 pending).
+
+    `force=true` is admin-only: it regenerates even over a cached LLM summary (never over a live
+    pending lease), with its own quota, and keeps the old summary if the regenerate fails.
+    """
+    if force:
+        if not container.auth.is_effective_admin(account):
+            raise HTTPException(status_code=403, detail="admin_required")
+        if not container.auth.rate_limiter.allow(f"ai_summary_force:{account.id}", limit=60, window_seconds=3600):
+            raise HTTPException(status_code=429, detail="ai_summary_force_quota_exceeded")
+    elif not container.auth.rate_limiter.allow(f"ai_summary:{account.id}", limit=20, window_seconds=3600):
         raise HTTPException(status_code=429, detail="ai_summary_quota_exceeded")
 
     match_doc = await asyncio.to_thread(container.accounts.get_live_match_for_owner, match_id, account.id)
@@ -763,6 +779,64 @@ async def trigger_player_postgame_summary(
         }
 
     model_id = llm_svc.model
+    if force:
+        base = {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "generator_kind": "none",
+            "model_id": model_id,
+            "llm_enabled": True,
+            "summary": None,
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
+        if llm_svc.is_circuit_open():
+            return {**base, "status": "unavailable"}
+        lease_token = uuid.uuid4().hex
+        claimed, _existing = await asyncio.to_thread(
+            container.accounts.claim_ai_summary_job,
+            deployment_scope=llm_svc.deployment_scope,
+            battle_key=battle_key,
+            subject_account_db_id=account_db_id,
+            lang=eff_lang,
+            input_revision=input_revision,
+            model_id=model_id,
+            prompt_version=PROMPT_VERSION,
+            schema_version=FACT_SHEET_SCHEMA_VERSION,
+            lease_token=lease_token,
+            lease_ttl_seconds=llm_svc.forced_lease_ttl_seconds(),
+            force=True,
+            audit_account_id=account.id,
+            audit_detail={
+                "match_id": match_id,
+                "subject_account_db_id": account_db_id,
+                "lang": eff_lang,
+                "battle_key": battle_key,
+            },
+        )
+        if claimed:
+            _track_bg_task(
+                llm_svc.generate_and_cache(
+                    accounts_repo=container.accounts,
+                    battle_key=battle_key,
+                    subject_account_db_id=account_db_id,
+                    fact_sheet=fact_sheet,
+                    profile=profile,
+                    input_revision=input_revision,
+                    events=container.events,
+                    realm=str(match_doc.get("realm") or "na"),
+                    correlation_key=str(match_doc.get("correlation_key") or ""),
+                    forced_lease_token=lease_token,
+                )
+            )
+        response.status_code = status.HTTP_202_ACCEPTED
+        return {**base, "status": "pending", "regenerating": bool(claimed)}
+
     cached = await asyncio.to_thread(
         container.accounts.get_ai_summary,
         deployment_scope=llm_svc.deployment_scope,
@@ -776,11 +850,12 @@ async def trigger_player_postgame_summary(
     )
     if (
         cached
-        and cached.get("status") == "ready"
+        and cached.get("status") in ("ready", "pending")
         and cached.get("generator_kind") == "llm"
         and cached.get("summary")
     ):
         return {
+            "regenerating": cached.get("status") == "pending" and int(cached.get("lease_expires_at") or 0) > now,
             "match_id": match_id,
             "battle_key": battle_key,
             "account_db_id": account_db_id,

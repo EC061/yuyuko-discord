@@ -159,9 +159,14 @@ export async function getPlayerPostGameSummary(
 export async function triggerPlayerPostGameSummary(
   matchId: string,
   accountDbId: number,
-  lang: Lang
+  lang: Lang,
+  opts?: { force?: boolean }
 ): Promise<ApiEnvelope<PostGameSummaryResponse>> {
-  return apiRequest<PostGameSummaryResponse>("POST", playerSummaryPath(matchId, accountDbId, lang));
+  const path = playerSummaryPath(matchId, accountDbId, lang);
+  return apiRequest<PostGameSummaryResponse>(
+    "POST",
+    opts?.force ? `${path}${path.includes("?") ? "&" : "?"}force=true` : path
+  );
 }
 
 export async function extractReplayTimeline(filePath: string): Promise<Record<string, unknown> | null> {

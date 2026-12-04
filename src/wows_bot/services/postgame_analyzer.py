@@ -901,7 +901,6 @@ def build_deterministic_summary_v2(
     rating = _safe_float(subj.get("rating_0_10"), 5.0)
     data_tier = str(fact_sheet.get("data_tier") or "wg_api_exact")
     evidence = fact_sheet.get("evidence") or []
-    tags = fact_sheet.get("verified_tags") or []
 
     tone = "positive" if rating >= 6.0 else ("negative" if rating < 4.5 else "neutral")
 
@@ -920,7 +919,6 @@ def build_deterministic_summary_v2(
                 }
             ],
             "role_fit": {"verdict": "mixed", "note": profile.playstyle(lang)},
-            "coaching_tip": "附加本地 .wowsreplay 后即可获得精确的伤害与血量曲线复盘。" if zh else "Attach your local .wowsreplay for exact damage and HP timeline review.",
             "tone": "neutral",
         }
 
@@ -978,46 +976,46 @@ def build_deterministic_summary_v2(
     if not claims and evidence:
         claims.append({"text": profile.playstyle(lang), "fact_refs": [evidence[0]["id"]]})
 
-    win_zh = "取胜" if outcome == "win" else ("落败" if outcome == "loss" else "收官")
-    win_en = "win" if outcome == "win" else ("loss" if outcome == "loss" else "finish")
+    # Fallback only knows the rating and the result: judge those, never invent a battle story.
+    won = outcome == "win"
+    lost = outcome == "loss"
     if rating >= 7.5:
-        hl = f"{ship} 核心发挥{win_zh}（评分 {rating:.1f}）" if zh else f"{ship} carry {win_en} ({rating:.1f})"
         verdict = "exemplary"
+        hl = ("这把发挥是真的顶" if won else "打得很顶，结果不给面子" if lost else "这把发挥是真的顶") if zh else (
+            "Top-tier game, GG" if won else "Played great, result didn't care" if lost else "Top-tier game"
+        )
+        jab_zh, jab_en = "这种发挥值得在车队里吹一周。", "Brag about this one all week."
     elif rating >= 6.0:
-        hl = f"{ship} 稳健发挥{win_zh}（评分 {rating:.1f}）" if zh else f"{ship} solid {win_en} ({rating:.1f})"
         verdict = "solid"
+        hl = ("这把有活，没白开" if won else "打得不赖，可惜没赢" if lost else "这把有活") if zh else (
+            "Pulled your weight" if won else "Decent game, wrong result" if lost else "Pulled your weight"
+        )
+        jab_zh, jab_en = "不错，但离“带飞”还差一口气。", "Good, just not carry-good."
     elif rating >= 4.5:
-        hl = f"{ship} 常规表现{win_zh}（评分 {rating:.1f}）" if zh else f"{ship} steady {win_en} ({rating:.1f})"
         verdict = "mixed"
+        hl = ("中规中矩，跟着赢了" if won else "平平无奇的一把" if lost else "平平无奇的一把") if zh else (
+            "Along for the ride" if won else "Forgettable, honestly"
+        )
+        jab_zh, jab_en = "不功不过，下把多带点存在感。", "Fine, not memorable."
     else:
-        hl = f"{ship} 逆风受挫{win_zh}（评分 {rating:.1f}）" if zh else f"{ship} tough {win_en} ({rating:.1f})"
         verdict = "off_role"
+        hl = ("赢了，但别说是你带的" if won else "这把纯纯白给" if lost else "这把属实没开好") if zh else (
+            "Won, but not thanks to you" if won else "Free points for the enemy" if lost else "Rough one"
+        )
+        jab_zh, jab_en = "这把数据不太好看，下把再来。", "Rough numbers — shake it off."
 
     role_txt = profile.role_label(lang)
-    summary_txt = (
-        f"驾驶 {ship}（{role_txt}）本场评分 {rating:.1f}，"
-        + ("、".join(c["text"] for c in claims[:2]) + "。")
-        if zh
-        else f"In {ship} ({role_txt}), rated {rating:.1f}: " + "; ".join(c["text"] for c in claims[:2]) + "."
-    )
-
-    tip = (
-        "在团队劣势前注意保留撤退角度并围绕舰船核心定位控场。"
-        if zh
-        else "Preserve a disengagement angle and play around your ship's core tactical strengths."
-    )
-    if "devstruck" in tags:
-        tip = (
-            "遭遇短时高爆发击沉，切入或转向时务必警惕跨图大口径交叉火力。"
-            if zh
-            else "Sunk in a rapid burst — watch crossfire angles before committing to turns."
-        )
+    if zh:
+        result_zh = "这把赢了" if won else "这把输了" if lost else "这把打完了"
+        summary_txt = f"你开{ship}打{role_txt}，{result_zh}。{jab_zh}"
+    else:
+        result_en = "took the win" if won else "took the loss" if lost else "finished the match"
+        summary_txt = f"You took {ship} out as a {role_txt} and {result_en}. {jab_en}"
 
     return {
         "headline": hl,
         "summary": summary_txt,
         "claims": claims,
         "role_fit": {"verdict": verdict, "note": profile.playstyle(lang)},
-        "coaching_tip": tip,
         "tone": tone,
     }
