@@ -31,6 +31,7 @@ export function AdminPlayers({
   call,
   refreshNonce,
   selectedId,
+  selectedLabel,
   onSelect,
 }: {
   lang: Lang;
@@ -38,6 +39,8 @@ export function AdminPlayers({
   refreshNonce: number;
   /** Selected player (owned by AdminView so it survives tab switches). */
   selectedId: string | null;
+  /** Label of the selection, shown while its stats load. */
+  selectedLabel?: string | null;
   onSelect: (p: { account_id: string; label: string } | null) => void;
 }) {
   const zh = lang === "zh";
@@ -76,46 +79,70 @@ export function AdminPlayers({
 
   // ---------- detail ----------
   const [win, setWin] = useState<AdminWindow>("30d");
-  const [stats, setStats] = useState<AdminPlayerStats | null>(null);
+  // Stats are keyed by player so a previous player's numbers can never render under a new selection.
+  const [statsState, setStatsState] = useState<{ id: string; data: AdminPlayerStats } | null>(null);
+  const stats = statsState && statsState.id === selectedId ? statsState.data : null;
   const [statsFailed, setStatsFailed] = useState<{ res: Parameters<typeof errorText>[0] } | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
   const statsReq = useRef(0);
+  // Per-selection cache: switching windows back and forth reuses responses (one audited read per window).
+  const statsCache = useRef(new Map<string, AdminPlayerStats>());
 
   const [matches, setMatches] = useState<AdminPlayerMatch[]>([]);
-  const [cursor, setCursor] = useState<AdminPlayerMatchesResponse["next_cursor"]>(null);
+  const cursorRef = useRef<AdminPlayerMatchesResponse["next_cursor"]>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [matchesLoading, setMatchesLoading] = useState(false);
-  const [matchesFailed, setMatchesFailed] = useState<{ res: Parameters<typeof errorText>[0] } | null>(null);
+  const [matchesFailed, setMatchesFailed] = useState<{ res: Parameters<typeof errorText>[0]; more: boolean } | null>(null);
   const matchesReq = useRef(0);
   const [expanded, setExpanded] = useState<string | null>(null);
 
-  const loadStats = useCallback(async () => {
-    if (!selectedId) return;
-    const id = ++statsReq.current;
-    setStatsLoading(true);
-    setStatsFailed(null);
-    const res = await call<AdminPlayerStats>(
-      "GET",
-      `/api/v1/admin/players/${encodeURIComponent(selectedId)}/stats?window=${win}`
-    );
-    if (id !== statsReq.current) return;
-    setStatsLoading(false);
-    if (!res || !res.ok || !res.body) {
-      setStatsFailed({ res });
-      return;
-    }
-    setStats(res.body);
-  }, [call, selectedId, win]);
+  const loadStats = useCallback(
+    async (force = false) => {
+      const id = ++statsReq.current;
+      if (!selectedId) {
+        setStatsLoading(false);
+        return;
+      }
+      const cacheKey = `${selectedId}:${win}`;
+      const cached = force ? undefined : statsCache.current.get(cacheKey);
+      if (cached) {
+        setStatsFailed(null);
+        setStatsLoading(false);
+        setStatsState({ id: selectedId, data: cached });
+        return;
+      }
+      setStatsLoading(true);
+      setStatsFailed(null);
+      const res = await call<AdminPlayerStats>(
+        "GET",
+        `/api/v1/admin/players/${encodeURIComponent(selectedId)}/stats?window=${win}`
+      );
+      if (id !== statsReq.current) return;
+      setStatsLoading(false);
+      if (!res || !res.ok || !res.body) {
+        setStatsFailed({ res });
+        return;
+      }
+      statsCache.current.set(cacheKey, res.body);
+      setStatsState({ id: selectedId, data: res.body });
+    },
+    [call, selectedId, win]
+  );
 
   const loadMatches = useCallback(
     async (more: boolean) => {
-      if (!selectedId) return;
       const id = ++matchesReq.current;
+      if (!selectedId) {
+        setMatchesLoading(false);
+        return;
+      }
       setMatchesLoading(true);
       setMatchesFailed(null);
       const qs = new URLSearchParams({ limit: "50" });
-      if (more && cursor) {
-        qs.set("before_started", String(cursor.before_started));
-        qs.set("before_id", cursor.before_id);
+      const cur = cursorRef.current;
+      if (more && cur) {
+        qs.set("before_started", String(cur.before_started));
+        qs.set("before_id", cur.before_id);
       }
       const res = await call<AdminPlayerMatchesResponse>(
         "GET",
@@ -124,7 +151,7 @@ export function AdminPlayers({
       if (id !== matchesReq.current) return;
       setMatchesLoading(false);
       if (!res || !res.ok || !res.body) {
-        setMatchesFailed({ res });
+        setMatchesFailed({ res, more });
         return;
       }
       const page = Array.isArray(res.body.matches) ? res.body.matches : [];
@@ -133,35 +160,54 @@ export function AdminPlayers({
         const seen = new Set(base.map((m) => m.match_id));
         return [...base, ...page.filter((m) => !seen.has(m.match_id))];
       });
-      setCursor(res.body.next_cursor ?? null);
+      cursorRef.current = res.body.next_cursor ?? null;
+      setHasMore(Boolean(res.body.next_cursor));
     },
-    [call, selectedId, cursor]
+    [call, selectedId]
   );
 
-  // New selection: clear immediately so another player's numbers never show under this name.
+  // New selection: drop the previous player's rows and cached windows.
   useEffect(() => {
-    setStats(null);
+    statsCache.current.clear();
     setMatches([]);
-    setCursor(null);
+    cursorRef.current = null;
+    setHasMore(false);
     setExpanded(null);
   }, [selectedId]);
 
+  const lastRefresh = useRef(refreshNonce);
   useEffect(() => {
-    void loadStats();
+    const forced = lastRefresh.current !== refreshNonce;
+    lastRefresh.current = refreshNonce;
+    if (forced) statsCache.current.clear();
+    void loadStats(forced);
   }, [loadStats, refreshNonce]);
 
   useEffect(() => {
     void loadMatches(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- first page only on selection / refresh
-  }, [selectedId, refreshNonce]);
+  }, [loadMatches, refreshNonce]);
 
   const tooltip = chartTooltipStyle(tokens);
   const axisTick = { fill: tokens.chartAxis, fontSize: 10 };
   const colors = seriesColors(tokens);
-  const trendRows = useMemo(
-    () => (stats?.rating_trend ?? []).map((d) => ({ label: utcDayLabel(d.day), rating: d.avg_rating, battles: d.battles })),
-    [stats]
-  );
+  const trendRows = useMemo(() => {
+    const pts = stats?.rating_trend ?? [];
+    if (!pts.length) return [];
+    const byDay = new Map(pts.map((d) => [d.day, d]));
+    const out: Array<{ label: string; rating: number | null; battles: number }> = [];
+    for (let d = pts[0].day; d <= pts[pts.length - 1].day; d += 86400) {
+      const p = byDay.get(d);
+      out.push({ label: utcDayLabel(d), rating: p?.avg_rating ?? null, battles: p?.battles ?? 0 });
+    }
+    return out;
+  }, [stats]);
+  const trendSummary = useMemo(() => {
+    const vals = (stats?.rating_trend ?? []).map((d) => d.avg_rating).filter((v): v is number => v !== null);
+    if (!vals.length) return "";
+    return zh
+      ? `${vals.length} 天有对局，日均评分 ${Math.min(...vals).toFixed(1)}–${Math.max(...vals).toFixed(1)}`
+      : `${vals.length} days with battles; daily average ${Math.min(...vals).toFixed(1)}–${Math.max(...vals).toFixed(1)}`;
+  }, [stats, zh]);
   const classRows = useMemo(
     () =>
       Object.entries(stats?.by_class ?? {}).map(([k, v]) => ({
@@ -179,13 +225,14 @@ export function AdminPlayers({
   ];
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[280px_minmax(0,1fr)] gap-3" data-testid="admin-players">
+    <div className="grid grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)] lg:grid-cols-[280px_minmax(0,1fr)] gap-3" data-testid="admin-players">
       {/* ---------- search / list ---------- */}
       <div className="card p-3 space-y-2 min-w-0">
         <label className="relative block">
           <span className="sr-only">{zh ? "搜索玩家" : "Search players"}</span>
           <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
           <input
+            type="search"
             className="field w-full !pl-8"
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -193,19 +240,23 @@ export function AdminPlayers({
             data-testid="admin-player-search"
           />
         </label>
+        <div className="sr-only" aria-live="polite">
+          {results && !searching ? (zh ? `${results.length} 个结果` : `${results.length} results`) : ""}
+        </div>
         {searchFailed || (searching && !results) ? (
           <PanelState loading={searching} error={searchFailed ? errorText(searchFailed.res, zh) : null} empty={false} zh={zh} onRetry={() => void runSearch()} height={80} />
         ) : results && results.length === 0 ? (
           <div className="text-[12px] text-[var(--text-muted)] py-4 text-center">{zh ? "没有匹配的玩家" : "No matching players"}</div>
         ) : (
-          <ul className={`space-y-0.5 ${searching ? "opacity-60" : ""}`} role="listbox" aria-label={zh ? "玩家" : "Players"}>
+          <ul className={`space-y-0.5 ${searching ? "opacity-60" : ""}`} aria-label={zh ? "玩家" : "Players"} aria-busy={searching}>
             {(results ?? []).map((p) => {
               const label = p.display_name || p.email || p.discord_username || p.account_id;
               const on = p.account_id === selectedId;
               return (
-                <li key={p.account_id} role="option" aria-selected={on}>
+                <li key={p.account_id}>
                   <button
                     type="button"
+                    aria-current={on ? "true" : undefined}
                     onClick={() => onSelect({ account_id: p.account_id, label })}
                     className={`w-full text-left rounded-[6px] px-2 py-1.5 cursor-pointer ${on ? "bg-[var(--bg-subtle)]" : "hover:bg-[var(--bg-subtle)]"}`}
                   >
@@ -233,7 +284,7 @@ export function AdminPlayers({
             <div className="card p-3.5 space-y-2 min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <div className="min-w-0">
-                  <div className="text-[14px] font-semibold truncate">{stats?.account.display_name || stats?.account.email || selectedId}</div>
+                  <div className="text-[14px] font-semibold truncate">{stats?.account.display_name || stats?.account.email || selectedLabel || selectedId}</div>
                   {stats && (
                     <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap gap-x-3">
                       {stats.account.email && <span>{stats.account.email}</span>}
@@ -273,7 +324,7 @@ export function AdminPlayers({
 
             {statsFailed || (statsLoading && !stats) ? (
               <div className="card p-3.5">
-                <PanelState loading={statsLoading} error={statsFailed ? errorText(statsFailed.res, zh) : null} empty={false} zh={zh} onRetry={() => void loadStats()} height={120} />
+                <PanelState loading={statsLoading} error={statsFailed ? errorText(statsFailed.res, zh) : null} empty={false} zh={zh} onRetry={() => void loadStats(true)} height={120} />
               </div>
             ) : stats ? (
               <div className={`space-y-3 ${statsLoading ? "opacity-60" : ""}`}>
@@ -301,7 +352,10 @@ export function AdminPlayers({
 
                 <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
                   <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-player-trend">
-                    <figcaption id="admin-player-trend" className="text-[12px] font-semibold mb-2">{zh ? "每日平均评分" : "Average rating per day"}</figcaption>
+                    <figcaption id="admin-player-trend" className="text-[12px] font-semibold mb-2">
+                      {zh ? "每日平均评分" : "Average rating per day"}
+                      <span className="sr-only">. {trendSummary}</span>
+                    </figcaption>
                     {trendRows.length === 0 ? (
                       <PanelState loading={false} error={null} empty zh={zh} onRetry={() => void loadStats()} />
                     ) : (
@@ -377,7 +431,7 @@ export function AdminPlayers({
 
             <div className="card overflow-x-auto">
               <table className="w-full text-[12px]" data-testid="admin-player-matches">
-                <caption className="text-left text-[12px] font-semibold px-3.5 pt-3 pb-1">{zh ? "对局记录" : "Matches"}</caption>
+                <caption className="text-left text-[12px] font-semibold px-3.5 pt-3 pb-1">{zh ? "对局记录（全部时间）" : "Matches (all time)"}</caption>
                 <thead>
                   <tr className="text-[var(--text-muted)] text-left">
                     <th className="px-3.5 py-1.5 font-medium">{zh ? "时间" : "When"}</th>
@@ -399,6 +453,8 @@ export function AdminPlayers({
                             <button
                               type="button"
                               aria-expanded={open}
+                              aria-controls={`admin-match-detail-${m.match_id}`}
+                              aria-label={`${zh ? "详情" : "Details for"} ${(zh ? m.ship_name_zh : m.ship_name_en) || m.ship_name_en || ""} ${fmtTime(m.started_at, zh)}`}
                               onClick={() => setExpanded(open ? null : m.match_id)}
                               className="cursor-pointer text-[var(--accent-text)] hover:underline"
                             >
@@ -411,14 +467,17 @@ export function AdminPlayers({
                           </td>
                           <td className="px-2 py-1.5 truncate max-w-[140px]">{m.map || "—"}</td>
                           <td className="px-2 py-1.5">{outcomeText(m.outcome, zh)}</td>
-                          <td className="px-2 py-1.5 text-right num font-semibold" style={m.rating !== null && m.rating_color ? { color: m.rating_color } : undefined}>
+                          <td className="px-2 py-1.5 text-right num font-semibold text-[var(--text-primary)] whitespace-nowrap">
+                            {m.rating !== null && m.rating_color && (
+                              <span className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle" style={{ background: m.rating_color }} aria-hidden="true" />
+                            )}
                             {m.rating !== null ? m.rating.toFixed(1) : "—"}
                           </td>
                           <td className="px-2 py-1.5">{m.replay ? "✓" : "—"}</td>
                           <td className="px-3.5 py-1.5">{aiText(m.ai_status, zh)}</td>
                         </tr>
                         {open && (
-                          <tr>
+                          <tr id={`admin-match-detail-${m.match_id}`}>
                             <td colSpan={7} className="px-3.5 pb-2 text-[11.5px] text-[var(--text-secondary)]">
                               {zh ? "伤害" : "Damage"} {m.damage?.toLocaleString() ?? "—"} · {zh ? "击杀" : "Kills"} {m.frags ?? "—"} ·{" "}
                               {zh ? "贡献PR" : "Impact PR"} {m.impact_pr?.toLocaleString() ?? "—"} · {m.realm.toUpperCase()} · {m.status} ·{" "}
@@ -432,11 +491,13 @@ export function AdminPlayers({
                 </tbody>
               </table>
               {matchesFailed ? (
-                <PanelState loading={false} error={errorText(matchesFailed.res, zh)} empty={false} zh={zh} onRetry={() => void loadMatches(matches.length > 0)} height={80} />
-              ) : matches.length === 0 && !matchesLoading ? (
+                <PanelState loading={false} error={errorText(matchesFailed.res, zh)} empty={false} zh={zh} onRetry={() => void loadMatches(matchesFailed.more)} height={80} />
+              ) : matches.length === 0 && matchesLoading ? (
+                <div className="p-3"><PanelState loading empty={false} error={null} zh={zh} onRetry={() => {}} height={60} /></div>
+              ) : matches.length === 0 ? (
                 <div className="px-3.5 py-3 text-center text-[12px] text-[var(--text-muted)]">{zh ? "没有对局记录" : "No matches"}</div>
               ) : null}
-              {(cursor || matchesLoading) && !matchesFailed && (
+              {hasMore && matches.length > 0 && !matchesFailed && (
                 <div className="p-2 text-center">
                   <button type="button" className="btn" disabled={matchesLoading} onClick={() => void loadMatches(true)}>
                     {matchesLoading ? (zh ? "加载中…" : "Loading…") : zh ? "加载更多" : "Load more"}

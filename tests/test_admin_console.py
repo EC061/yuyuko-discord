@@ -362,3 +362,100 @@ def test_player_stats_and_matches_routes(tmp_path: Path) -> None:
         assert {v["detail"]["view"] for v in views} == {"stats", "matches"}
     finally:
         dbm.close()
+
+
+def test_search_is_literal_and_handles_email_only_bindings(tmp_path: Path) -> None:
+    from wows_bot.services.admin_stats import search_players
+
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        _admin, u = _seed_players(container)
+        acc = container.accounts
+        e = acc.create_email_account(email="mail_only@example.com", password_hash="h", display_name="Mailer",
+                                     is_approved=True, email_verified=True)
+        with acc.db.transaction() as tx:
+            tx.execute(
+                """INSERT INTO user_bindings (discord_user_id, realm, account_id, nickname, is_default, created_at,
+                   updated_at) VALUES (?, 'eu', 3003, 'Harbor', 1, 0, 0)""",
+                [f"app:{e.id}"],
+            )
+        assert search_players(acc, "%") == []
+        # "_" is literal: only accounts that really contain an underscore (captain_d, mail_only@)
+        assert sorted(p["account_id"] for p in search_players(acc, "_")) == sorted([u.id, e.id])
+        assert search_players(acc, "x_y") == []
+        assert [p["account_id"] for p in search_players(acc, "mail_only@")] == [e.id]
+        hit = search_players(acc, "harbor")
+        assert [p["account_id"] for p in hit] == [e.id] and hit[0]["bindings"][0]["nickname"] == "Harbor"
+    finally:
+        dbm.close()
+
+
+def test_regen_attribution_ai_status_and_devices(tmp_path: Path) -> None:
+    from wows_bot.services.admin_stats import _canonical_battle_key, player_stats
+
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        admin, u = _seed_players(container)
+        acc = container.accounts
+        # The admin also owns a copy of battle p1 (same correlation key) — regenerating the *player's*
+        # summary from the admin's copy must count for the player, never for the admin.
+        admin_copy = _pm(admin.id, "admin_copy", NOW - 100, rating=5.0, win=True, self_acc=9999)
+        admin_copy["correlation_key"] = "c_p1"
+        acc.save_live_match(admin_copy)
+        bk = _canonical_battle_key("na", "c_p1", {}, [])
+        bk_p2 = _canonical_battle_key("na", "c_p2", {}, [])
+        bk_p3 = _canonical_battle_key("na", "c_p3", {}, [])
+        acc.write_admin_audit(target_account_id=admin.id, admin_id=admin.id, action="ai_summary_regenerated",
+                              detail={"match_id": "admin_copy", "battle_key": bk, "subject_account_db_id": 1001})
+        with acc.db.transaction() as tx:
+            tx.execute("UPDATE account_audit_log SET created_at = ? WHERE action = 'ai_summary_regenerated'", [NOW])
+        with acc.db.transaction() as tx:
+            def ins(battle: str, status: str, kind: str | None, lease: int | None, summary: bool) -> None:
+                tx.execute(
+                    """INSERT INTO match_ai_summaries (deployment_scope, battle_key, subject_account_db_id, lang,
+                       input_revision, model_id, prompt_version, schema_version, status, generator_kind,
+                       lease_expires_at, summary_json, created_at, updated_at)
+                       VALUES ('prod', ?, 1001, ?, 'r', 'm', 'v', 1, ?, ?, ?, ?, ?, ?)""",
+                    [battle, f"{status}{lease}", status, kind, lease, "{}" if summary else None, NOW, NOW],
+                )
+            ins(bk, "pending", "llm", NOW + 100, True)  # regenerate in flight over a kept summary -> ready
+            ins(bk_p2, "pending", None, NOW - 10, False)  # expired lease -> stale, ignored
+            ins(bk_p2, "failed_cooldown", "deterministic_v2", NOW - 5, False)  # -> failed
+            ins(bk_p3, "pending", None, NOW + 100, False)  # live pending outranks...
+            ins(bk_p3, "failed_cooldown", "deterministic_v2", NOW + 50, False)  # ...an older failure
+        with acc.db.transaction() as tx:
+            for i, name in enumerate(["Desktop, upstairs", "Laptop"]):
+                tx.execute(
+                    """INSERT INTO app_sessions (id, account_id, family_id, refresh_token_hash, device_name,
+                       created_at, expires_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [f"d{i}", u.id, f"df{i}", f"dh{i}", name, NOW, NOW + DAY, NOW],
+                )
+        st = player_stats(acc, u.id, window="7d", ai_scope="prod", now=NOW + 1)
+        assert st["ai"] == {"ready": 1, "failed": 1, "pending": 1, "admin_regenerations": 1}
+        assert st["sessions"]["devices"] == ["Desktop, upstairs", "Laptop"]
+        admin_st = player_stats(acc, admin.id, window="7d", ai_scope="prod", now=NOW + 1)
+        assert admin_st["ai"]["admin_regenerations"] == 0
+    finally:
+        dbm.close()
+
+
+def test_shared_roster_rows_merge_public_facts_without_earnings(tmp_path: Path) -> None:
+    from wows_bot.services.admin_stats import player_matches, player_stats
+
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        _admin, u = _seed_players(container)
+        container.accounts.dbm.compact_history = True
+        doc = _pm(u.id, "shared1", NOW - 50, rating=9.0, win=True, replay=True)
+        doc["coverage"]["replay_arena_unique_id"] = 77
+        doc["players"][0]["actual_damage"] = 123_456
+        container.accounts.save_live_match(doc)
+        stored = container.accounts.db.query("SELECT shared_players_key FROM live_matches WHERE id = 'shared1'")
+        assert stored[0]["shared_players_key"] is not None  # compact path exercised
+        page = player_matches(container.accounts, u.id, ai_scope="prod", limit=1)
+        assert page["matches"][0]["match_id"] == "shared1" and page["matches"][0]["damage"] == 123_456
+        assert page["matches"][0]["rating"] == 9.0
+        st = player_stats(container.accounts, u.id, window="7d", ai_scope="prod", now=NOW + 1)
+        assert st["battles"] == 4 and "999999" not in json.dumps(st) and "999999" not in json.dumps(page)
+    finally:
+        dbm.close()

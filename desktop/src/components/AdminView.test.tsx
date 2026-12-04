@@ -95,4 +95,20 @@ describe("AdminView tabs", () => {
     await act(async () => {});
     expect(overviewCalls()).toBe(2);
   });
+
+  it("header Refresh on the Players tab reloads the player search", async () => {
+    route();
+    render(<AdminView lang="en" account={ACCOUNT} onRefreshAccount={async () => {}} onForbidden={() => {}} />);
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /Players/ }));
+    });
+    const searches = () => vi.mocked(apiRequest).mock.calls.filter(([, p]) => String(p).startsWith("/api/v1/admin/players?")).length;
+    const n = searches();
+    expect(n).toBeGreaterThan(0);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    });
+    expect(searches()).toBe(n + 1);
+  });
 });

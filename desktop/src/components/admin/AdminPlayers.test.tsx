@@ -121,4 +121,79 @@ describe("AdminPlayers", () => {
     expect(screen.getByText("没有匹配的玩家")).toBeTruthy();
     expect(screen.getByText("选择左侧玩家查看统计")).toBeTruthy();
   });
+
+  it("window switches reuse the per-selection cache; refresh reloads search, stats and matches", async () => {
+    const call = vi.fn(async (_m: string, path: string) => {
+      if (path.startsWith("/api/v1/admin/players?")) return { status: 200, ok: true, body: { players: [P1] } };
+      if (path.includes("/stats")) return { status: 200, ok: true, body: stats("Captain") };
+      return { status: 200, ok: true, body: { matches: [m("a", 1)], next_cursor: null } };
+    });
+    const { rerender } = render(
+      <AdminPlayers lang="en" call={call as never} refreshNonce={0} selectedId="u1" selectedLabel="Captain" onSelect={() => {}} />
+    );
+    await act(async () => {});
+    const statsCalls = () => call.mock.calls.filter(([, p]) => String(p).includes("/stats")).map(([, p]) => p);
+    expect(statsCalls()).toEqual(["/api/v1/admin/players/u1/stats?window=30d"]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "30d" }));
+    });
+    expect(statsCalls()).toEqual(["/api/v1/admin/players/u1/stats?window=30d", "/api/v1/admin/players/u1/stats?window=7d"]);
+    const before = call.mock.calls.length;
+    rerender(<AdminPlayers lang="en" call={call as never} refreshNonce={1} selectedId="u1" selectedLabel="Captain" onSelect={() => {}} />);
+    await act(async () => {});
+    const after = call.mock.calls.slice(before).map(([, p]) => String(p));
+    expect(after.some((p) => p.startsWith("/api/v1/admin/players?"))).toBe(true);
+    expect(after).toContain("/api/v1/admin/players/u1/stats?window=30d");
+    expect(after.some((p) => p.includes("/matches"))).toBe(true);
+  });
+
+  it("a stale matches page for the previous player is ignored", async () => {
+    let resolveU1: (v: unknown) => void = () => {};
+    const call = vi.fn(async (_m: string, path: string) => {
+      if (path.startsWith("/api/v1/admin/players?")) return { status: 200, ok: true, body: { players: [] } };
+      if (path.includes("/stats")) return { status: 200, ok: true, body: stats("x") };
+      if (path.includes("/u1/matches")) return new Promise((r) => (resolveU1 = r));
+      return { status: 200, ok: true, body: { matches: [{ ...m("u2m", 1), ship_name_en: "Yamato" }], next_cursor: null } };
+    });
+    const { rerender } = render(<AdminPlayers lang="en" call={call as never} refreshNonce={0} selectedId="u1" onSelect={() => {}} />);
+    await act(async () => {});
+    rerender(<AdminPlayers lang="en" call={call as never} refreshNonce={0} selectedId="u2" onSelect={() => {}} />);
+    await act(async () => {});
+    await act(async () => resolveU1({ status: 200, ok: true, body: { matches: [m("u1m", 1)], next_cursor: null } }));
+    const table = screen.getByTestId("admin-player-matches");
+    expect(within(table).getByText("Yamato")).toBeTruthy();
+    expect(within(table).queryByText("Azuma")).toBeNull();
+  });
+
+  it("errors show Retry for search, stats and a failed load-more retries the same page", async () => {
+    let failMore = true;
+    const call = vi.fn(async (_m: string, path: string) => {
+      if (path.startsWith("/api/v1/admin/players?")) return null;
+      if (path.includes("/stats")) return { status: 500, ok: false, body: { detail: "boom" } };
+      if (path.includes("before_id")) {
+        if (failMore) {
+          failMore = false;
+          return { status: 500, ok: false, body: { detail: "page boom" } };
+        }
+        return { status: 200, ok: true, body: { matches: [m("b", 1)], next_cursor: null } };
+      }
+      return { status: 200, ok: true, body: { matches: [m("a", 2)], next_cursor: { before_started: 2, before_id: "a" } } };
+    });
+    render(<AdminPlayers lang="en" call={call as never} refreshNonce={0} selectedId="u1" onSelect={() => {}} />);
+    await act(async () => {});
+    expect(screen.getAllByRole("alert").map((a) => a.textContent).join(" ")).toMatch(/Request failed.*boom|boom.*Request failed/);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    });
+    expect(screen.getByText("page boom")).toBeTruthy();
+    const retries = screen.getAllByRole("button", { name: /Retry/ });
+    await act(async () => {
+      fireEvent.click(retries[retries.length - 1]);
+    });
+    expect(call).toHaveBeenLastCalledWith("GET", "/api/v1/admin/players/u1/matches?limit=50&before_started=2&before_id=a");
+    expect(within(screen.getByTestId("admin-player-matches")).getAllByText("Azuma").length).toBe(2);
+  });
 });

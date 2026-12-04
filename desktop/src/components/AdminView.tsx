@@ -727,6 +727,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
               call={call}
               refreshNonce={playersNonce}
               selectedId={selectedPlayer?.account_id ?? null}
+              selectedLabel={selectedPlayer?.label ?? null}
               onSelect={setSelectedPlayer}
             />
           </div>

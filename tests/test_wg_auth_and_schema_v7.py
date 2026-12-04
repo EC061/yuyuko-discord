@@ -175,9 +175,9 @@ def test_schema_v6_to_v7_migration(tmp_path: Path) -> None:
 
     dbm = DatabaseManager(db_path).open()
     try:
-        assert SCHEMA_VERSION == 13
+        assert SCHEMA_VERSION == 14
         ver_rows = dbm.db.query("PRAGMA user_version")
-        assert int(ver_rows[0]["user_version"]) == 13
+        assert int(ver_rows[0]["user_version"]) == 14
         tables = {
             r["name"]
             for r in dbm.db.query("SELECT name FROM sqlite_master WHERE type='table'")

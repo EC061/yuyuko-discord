@@ -419,35 +419,46 @@ def _num(v: Any) -> float | None:
     return f if f == f and f not in (float("inf"), float("-inf")) else None
 
 
+def _like(q: str) -> str:
+    """LIKE pattern matching `q` literally (escape `\\`, `%`, `_`; used with ESCAPE '\\')."""
+    return "%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 def search_players(accounts_repo: Any, q: str, limit: int = 25) -> list[dict[str, Any]]:
     """App accounts matching q (name/email/discord/id, or a bound WG nickname/account id); recent first."""
     db = accounts_repo.db
     q = (q or "").strip()
+    limit = max(1, min(50, int(limit)))
     args: list[Any] = []
     where = ""
     if q:
-        like = f"%{q.lower()}%"
+        like = _like(q)
         where = """
-            WHERE lower(a.display_name) LIKE ? OR lower(COALESCE(a.email, '')) LIKE ?
-               OR lower(a.discord_username) LIKE ? OR a.id = ?
+            WHERE lower(a.display_name) LIKE ? ESCAPE '\\' OR lower(COALESCE(a.email, '')) LIKE ? ESCAPE '\\'
+               OR lower(a.discord_username) LIKE ? ESCAPE '\\' OR a.id = ?
                OR EXISTS (
                    SELECT 1 FROM user_bindings b
-                   WHERE b.discord_user_id = COALESCE(a.discord_user_id, 'app:' || a.id)
-                     AND (lower(b.nickname) LIKE ? OR CAST(b.account_id AS TEXT) = ?)
+                   WHERE b.discord_user_id = COALESCE(NULLIF(a.discord_user_id, ''), 'app:' || a.id)
+                     AND (lower(b.nickname) LIKE ? ESCAPE '\\' OR CAST(b.account_id AS TEXT) = ?)
                )
         """
         args = [like, like, like, q, like, q]
+    # Rank and limit first; count matches only for the selected owners.
     rows = db.query(
         f"""
-        SELECT a.id, a.display_name, a.email, a.discord_username, a.discord_user_id, a.is_active, a.is_approved,
-               (SELECT COUNT(*) FROM live_matches m WHERE m.owner_account_id = a.id) AS matches_count,
-               (SELECT MAX(started_at) FROM live_matches m WHERE m.owner_account_id = a.id) AS last_match_at
-        FROM app_accounts a
-        {where}
-        ORDER BY last_match_at IS NULL, last_match_at DESC, a.created_at DESC
-        LIMIT ?
+        WITH cand AS (
+            SELECT a.id, a.display_name, a.email, a.discord_username, a.discord_user_id, a.is_active, a.is_approved,
+                   a.created_at,
+                   (SELECT MAX(started_at) FROM live_matches m WHERE m.owner_account_id = a.id) AS last_match_at
+            FROM app_accounts a
+            {where}
+            ORDER BY last_match_at DESC, a.created_at DESC
+            LIMIT ?
+        )
+        SELECT cand.*, (SELECT COUNT(*) FROM live_matches m WHERE m.owner_account_id = cand.id) AS matches_count
+        FROM cand ORDER BY last_match_at DESC, created_at DESC
         """,
-        [*args, max(1, min(50, int(limit)))],
+        [*args, limit],
     )
     owners = {str(r["id"]): (r["discord_user_id"] or f"app:{r['id']}") for r in rows}
     bindings = accounts_repo.get_bindings_for_owners(list(owners.values()))
@@ -460,8 +471,8 @@ def search_players(accounts_repo: Any, q: str, limit: int = 25) -> list[dict[str
             "is_active": bool(r["is_active"]),
             "is_approved": bool(r["is_approved"]),
             "bindings": [
-                {"realm": b.get("realm"), "account_id": b.get("account_id"), "nickname": b.get("nickname")}
-                for b in bindings.get(owners[str(r["id"])], [])
+                {"realm": bd.get("realm"), "account_id": bd.get("account_id"), "nickname": bd.get("nickname")}
+                for bd in bindings.get(owners[str(r["id"])], [])
             ],
             "matches_count": int(r["matches_count"] or 0),
             "last_match_at": int(r["last_match_at"]) if r["last_match_at"] is not None else None,
@@ -484,9 +495,30 @@ def _owner_match_rows(db: Any, account_id: str, since: int, until: int, cap: int
     return list(rows[:cap]), len(rows) > cap
 
 
-def _ai_status_by_pair(db: Any, ai_scope: str, pairs: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
-    """Best current AI status per (battle_key, subject): ready_llm > failed > pending."""
-    rank = {"ready": 3, "failed": 2, "pending": 1}
+def classify_ai_row(row: Any, now: int) -> str | None:
+    """Status as the summary route would present it right now.
+
+    ready LLM (or a kept LLM summary behind a regenerate lease) → "ready"; live pending lease → "pending";
+    failed cooldown → "failed"; an expired pending lease without a summary is stale → None.
+    """
+    st, kind = str(row["status"]), row["generator_kind"]
+    has_summary = bool(row["has_summary"])
+    live = int(row["lease_expires_at"] or 0) > now
+    if kind == "llm" and has_summary and st in ("ready", "pending"):
+        return "ready"
+    if st == "pending":
+        return "pending" if live else None
+    if st == "failed_cooldown":
+        return "failed"
+    return None
+
+
+def _ai_status_by_pair(
+    db: Any, ai_scope: str, pairs: list[tuple[str, int]], now: int | None = None
+) -> dict[tuple[str, int], str]:
+    """Best current AI status per (battle_key, subject): ready > live pending > failed."""
+    now = int(now if now is not None else time.time())
+    rank = {"ready": 3, "pending": 2, "failed": 1}
     out: dict[tuple[str, int], str] = {}
     uniq = list(dict.fromkeys(pairs))
     for start in range(0, len(uniq), 200):
@@ -495,13 +527,14 @@ def _ai_status_by_pair(db: Any, ai_scope: str, pairs: list[tuple[str, int]]) -> 
         for r in db.query(
             f"""
             WITH k(bk, sub) AS (VALUES {values})
-            SELECT k.bk AS bk, k.sub AS sub, s.status, s.generator_kind
+            SELECT k.bk AS bk, k.sub AS sub, s.status, s.generator_kind, s.lease_expires_at,
+                   s.summary_json IS NOT NULL AS has_summary
             FROM k CROSS JOIN match_ai_summaries s
             WHERE s.deployment_scope = ? AND s.battle_key = k.bk AND s.subject_account_db_id = k.sub
             """,
             [*[x for p in chunk for x in p], ai_scope],
         ):
-            b = _ai_bucket(dict(r))
+            b = classify_ai_row(r, now)
             key = (str(r["bk"]), int(r["sub"]))
             if b and rank[b] > rank.get(out.get(key, ""), 0):
                 out[key] = b
@@ -536,9 +569,7 @@ def player_stats(
     by_class: dict[str, list[float]] = {}
     ships: dict[int, dict[str, Any]] = {}
     pairs: list[tuple[str, int]] = []
-    match_ids: set[str] = set()
     for r in rows:
-        match_ids.add(str(r["id"]))
         me = _self_row(r["players_json"], r["shared"], bool(r["has_shared"]))
         pair = _match_pair(r, me)
         if pair:
@@ -578,27 +609,40 @@ def player_stats(
         return round(sum(xs) / len(xs), 2) if xs else None
 
     ai = {"ready": 0, "failed": 0, "pending": 0}
-    for status in _ai_status_by_pair(db, ai_scope, pairs).values():
+    for status in _ai_status_by_pair(db, ai_scope, pairs, until).values():
         ai[status] += 1
+    # Admin regenerations of *this player's* battles (any admin, any owner's copy of the battle):
+    # matched on the canonical (battle_key, subject) recorded in the audit detail.
     regen = 0
-    if match_ids:
+    pair_set = set(pairs)
+    if pair_set:
         for a in db.query(
-            "SELECT detail_json FROM account_audit_log WHERE action = 'ai_summary_regenerated' AND created_at >= ?",
-            [since],
+            """SELECT detail_json FROM account_audit_log
+               WHERE action = 'ai_summary_regenerated' AND created_at >= ? AND created_at < ?""",
+            [since, until],
         ):
             try:
-                if str(json.loads(a["detail_json"] or "{}").get("match_id")) in match_ids:
+                d = json.loads(a["detail_json"] or "{}")
+                if (str(d.get("battle_key")), int(d.get("subject_account_db_id") or 0)) in pair_set:
                     regen += 1
-            except (ValueError, AttributeError):
+            except (ValueError, TypeError, AttributeError):
                 continue
     sess = db.query(
         """
-        SELECT COUNT(*) AS active, MAX(last_used_at) AS last_used,
-               GROUP_CONCAT(DISTINCT NULLIF(device_name, '')) AS devices
+        SELECT COUNT(*) AS active, MAX(last_used_at) AS last_used
         FROM app_sessions WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ?
         """,
         [account_id, until],
     )[0]
+    devices = [
+        str(r["device_name"])
+        for r in db.query(
+            """SELECT DISTINCT device_name FROM app_sessions
+               WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ? AND device_name != ''
+               ORDER BY device_name LIMIT 8""",
+            [account_id, until],
+        )
+    ]
     top = sorted(ships.values(), key=lambda s: (-s["count"], -(avg(s["ratings"]) or 0)))[:8]
     return {
         "account": {
@@ -635,7 +679,7 @@ def player_stats(
         "sessions": {
             "active": int(sess["active"] or 0),
             "last_used_at": int(sess["last_used"]) if sess["last_used"] is not None else None,
-            "devices": sorted({d for d in str(sess["devices"] or "").split(",") if d})[:8],
+            "devices": devices,
         },
     }
 
