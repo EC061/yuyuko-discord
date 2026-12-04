@@ -34,6 +34,7 @@ import {
   formatCompactNumber,
   formatTier,
   prColor,
+  damageRatioColor,
   shipDisplayName,
   shipStatState,
   sortTeamPlayers,
@@ -543,13 +544,18 @@ export const LiveRadarView: React.FC<Props> = ({
             `${zh ? "单船" : "Ship"} · ${p.ship_battles ?? "-"} · PR ${p.ship_pr ?? "-"} (${shipBaselineNote})`
           );
 
+          const expDmg = (p.predicted_breakdown as { expected_damage?: unknown } | null | undefined)?.expected_damage;
+          const dmgColor = st === "ready" ? damageRatioColor(p.ship_avg_damage, expDmg) : null;
           const dmgCell = (
             <div
-              className="text-center font-medium shrink-0 num whitespace-nowrap text-[var(--text-primary)]"
-              style={{ width: `${m.dmgW}px`, fontSize: `${m.statFs}px` }}
+              className={`text-center shrink-0 num whitespace-nowrap ${dmgColor ? "font-semibold" : "font-medium text-[var(--text-primary)]"}`}
+              style={{ width: `${m.dmgW}px`, fontSize: `${m.statFs}px`, ...(dmgColor ? { color: dmgColor } : {}) }}
               title={
                 st === "ready"
-                  ? `${zh ? "单船场均" : "Ship avg DMG"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}`
+                  ? `${zh ? "单船场均" : "Ship avg DMG"}: ${p.ship_avg_damage?.toLocaleString() ?? "-"}` +
+                    (typeof expDmg === "number" && expDmg > 0
+                      ? ` · ${zh ? "该船期望" : "ship expected"} ${Math.round(expDmg).toLocaleString()} (${Math.round(((p.ship_avg_damage ?? 0) / expDmg) * 100)}%)`
+                      : "")
                   : st === "unavailable"
                     ? unavailableTooltip
                     : st === "retrying"

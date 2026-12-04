@@ -272,6 +272,27 @@ export function shipStatState(
   return "ready";
 }
 
+/**
+ * Average-damage colour: the player's average damage on a ship relative to that ship's expected
+ * average damage (same baseline as PR), on the same red→purple scale as PR and win rate.
+ * Returns null when the expected value is unknown (render uncoloured).
+ */
+export function damageRatioColor(avgDamage: number | null | undefined, expectedDamage: unknown): string | null {
+  const exp = typeof expectedDamage === "number" && Number.isFinite(expectedDamage) && expectedDamage > 0 ? expectedDamage : null;
+  if (exp === null || avgDamage === null || avgDamage === undefined || !Number.isFinite(avgDamage) || avgDamage <= 0) {
+    return null;
+  }
+  const r = avgDamage / exp;
+  if (r >= 2.0) return "#8b0dc5";
+  if (r >= 1.6) return "#b832e6";
+  if (r >= 1.35) return "#00a699";
+  if (r >= 1.2) return "#2b7a0b";
+  if (r >= 1.08) return "#42a800";
+  if (r >= 0.95) return "#d48b00";
+  if (r >= 0.8) return "#ea580c";
+  return "#dc2626";
+}
+
 /** WoWS Numbers PR colour scale (mirrors the server's `PR_THRESHOLDS`). */
 export function prColor(pr: number | null | undefined): string {
   if (pr === null || pr === undefined || !Number.isFinite(pr) || pr <= 0) return "#64748b";
