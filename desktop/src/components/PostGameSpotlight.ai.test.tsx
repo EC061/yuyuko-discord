@@ -81,6 +81,12 @@ function mkResp(overrides: Partial<PostGameSummaryResponse> = {}): PostGameSumma
 describe("PostGameSpotlight AI Review", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Default mount cache check returns uncached/unavailable so click tests start in short view
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValue({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "unavailable", llm_enabled: true, generator_kind: "none", model_id: "", summary: null }),
+    });
   });
   afterEach(() => {
     cleanup();
@@ -112,11 +118,6 @@ describe("PostGameSpotlight AI Review", () => {
       ok: true,
       body: mkResp({ status: "pending", generator_kind: "none", summary: null }),
     });
-    vi.mocked(getPlayerPostGameSummary).mockResolvedValueOnce({
-      status: 200,
-      ok: true,
-      body: mkResp({ status: "ready", generator_kind: "llm" }),
-    });
 
     render(
       <SquadSpotlight
@@ -128,6 +129,16 @@ describe("PostGameSpotlight AI Review", () => {
         lang="en"
       />
     );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "ready", generator_kind: "llm" }),
+    });
+
     await act(async () => {
       fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
     });
@@ -174,11 +185,12 @@ describe("PostGameSpotlight AI Review", () => {
     expect(screen.getByTestId("spotlight-ai-view-SelfPlayer")).toBeTruthy();
 
     // Toggle back to AI view without triggering another API call; tip should be collapsed
+    const getCountBefore = vi.mocked(getPlayerPostGameSummary).mock.calls.length;
     fireEvent.click(screen.getByTestId("spotlight-ai-view-SelfPlayer"));
     expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
     expect(screen.queryByText("Keep an island escape angle.")).toBeNull();
     expect(vi.mocked(triggerPlayerPostGameSummary)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(getPlayerPostGameSummary)).toHaveBeenCalledTimes(0);
+    expect(vi.mocked(getPlayerPostGameSummary)).toHaveBeenCalledTimes(getCountBefore);
   });
 
   it("never displays non-LLM feedback when LLM is disabled/unavailable", async () => {
@@ -225,10 +237,7 @@ describe("PostGameSpotlight AI Review", () => {
       ok: true,
       body: mkResp({ status: "pending", generator_kind: "none", summary: null }),
     });
-    // Exhaust all 36 poll attempts + 1 pending Refresh GET, then resolve ready on the resumed poll
-    vi.mocked(getPlayerPostGameSummary)
-      .mockResolvedValue(pendingRes);
-
+    // Exhaust all 65 poll attempts + 1 pending Refresh GET, then resolve ready on the resumed poll
     render(
       <SquadSpotlight
         title="Spotlight"
@@ -240,12 +249,17 @@ describe("PostGameSpotlight AI Review", () => {
       />
     );
     await act(async () => {
+      await Promise.resolve();
+    });
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValue(pendingRes);
+
+    await act(async () => {
       fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
     });
 
-    // Advance past 36 poll attempts (37 * 3500ms) so timeout triggers
+    // Advance past 65 poll attempts so timeout triggers
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(37 * 3600);
+      await vi.advanceTimersByTimeAsync(66 * 3600);
     });
     expect(screen.getByText("Refresh")).toBeTruthy();
 
@@ -298,6 +312,109 @@ describe("PostGameSpotlight AI Review", () => {
     expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
     expect(screen.getByText("Fallback")).toBeTruthy();
     expect(screen.getByTestId("spotlight-ai-back-SelfPlayer")).toBeTruthy();
+    expect(screen.getByTestId("spotlight-ai-retry-SelfPlayer")).toBeTruthy();
+  });
+
+  it("auto-generates AI summary for self on fresh matches without clicking, but stays on-click for historic matches", async () => {
+    const selfP = mkPlayer({ nickname: "SelfPlayer", is_self: true, account_id: 1001 });
+    const mateP = mkPlayer({ nickname: "MatePlayer", is_self: false, account_id: 1002 });
+
+    // 1. Historic match (autoGenerateSelf=false): checks cache only, does NOT auto-POST
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP, mateP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m_old"
+        lang="en"
+        autoGenerateSelf={false}
+      />
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(vi.mocked(triggerPlayerPostGameSummary)).not.toHaveBeenCalled();
+
+    cleanup();
+    vi.clearAllMocks();
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValue({
+      status: 200,
+      ok: true,
+      body: mkResp({
+        match_id: "m_fresh",
+        status: "unavailable",
+        llm_enabled: true,
+        generator_kind: "none",
+        model_id: "",
+        summary: null,
+      }),
+    });
+    vi.mocked(triggerPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({ match_id: "m_fresh", status: "ready", generator_kind: "llm" }),
+    });
+
+    // 2. Fresh match (autoGenerateSelf=true): auto-POSTs ONLY for self, displays ready review
+    render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP, mateP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m_fresh"
+        lang="en"
+        autoGenerateSelf={true}
+      />
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(vi.mocked(triggerPlayerPostGameSummary)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerPlayerPostGameSummary)).toHaveBeenCalledWith("m_fresh", 1001, "en");
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
+  });
+
+  it("refreshes immediately when WebSocket summaryReadySignal arrives", async () => {
+    const selfP = mkPlayer();
+    const { rerender } = render(
+      <SquadSpotlight
+        title="Spotlight"
+        players={[selfP]}
+        tagMap={new Map()}
+        outcome="win"
+        matchId="m1"
+        lang="en"
+        summaryReadySignal={null}
+      />
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Minotaur carries with radar ambushes")).toBeNull();
+
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      body: mkResp({ status: "ready", generator_kind: "llm" }),
+    });
+    await act(async () => {
+      rerender(
+        <SquadSpotlight
+          title="Spotlight"
+          players={[selfP]}
+          tagMap={new Map()}
+          outcome="win"
+          matchId="m1"
+          lang="en"
+          summaryReadySignal={{ match_id: "m1", account_db_id: 1001, lang: "en", status: "ready", nonce: 1 }}
+        />
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Minotaur carries with radar ambushes")).toBeTruthy();
   });
 
   it("clicking or pressing Enter on review controls does not open player breakdown drawer", async () => {

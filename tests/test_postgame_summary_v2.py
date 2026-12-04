@@ -710,3 +710,130 @@ def test_summary_routes_enforce_llm_only_contract(tmp_path: Path) -> None:
             assert "mainline_bb" not in body_cd["summary"]["summary"]
     finally:
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_generate_self_summary_triggers_on_replay_and_broadcasts_ws(tmp_path: Path) -> None:
+    from wows_bot.api.app import ApiContainer
+    from wows_bot.api.routes_radar import _SUMMARY_BG_TASKS, _maybe_auto_generate_self_summary
+    from wows_bot.clients.wg_api import WGApiClient
+    from wows_bot.clients.yuyuko_rank import YuyukoRankClient
+    from wows_bot.config import Settings
+    from wows_bot.db.repository import Repository
+    from wows_bot.services.auth import AuthService
+    from wows_bot.services.events import EventBus
+    from wows_bot.services.mailer import MailerService
+    from wows_bot.services.queries import QueryService
+    from wows_bot.services.radar import RadarService
+
+    dbm = DatabaseManager(tmp_path / "auto.db").open()
+    try:
+        repo = Repository(dbm)
+        accounts = AccountsRepository(dbm)
+        settings = Settings(
+            db_path=tmp_path / "auto.db",
+            data_dir=tmp_path,
+            jwt_secret="x" * 40,
+            api_enabled=True,
+            discord_enabled=False,
+            workers_enabled=False,
+            llm_summary_enabled=True,
+            llm_auto_generate_self=True,
+        )
+        events = EventBus()
+        svc = LLMSummaryService(
+            enabled=True,
+            base_url="https://llm.test/v1",
+            api_key="k",
+            model="qwen3.8-flash-next",
+            deployment_scope="prod",
+        )
+        acc = accounts.create_email_account(
+            email="auto@example.com",
+            password_hash="hash",
+            display_name="AutoPlayer",
+            is_approved=True,
+            email_verified=True,
+        )
+        accounts.save_live_match(
+            {
+                "id": "m_auto_1",
+                "owner_account_id": acc.id,
+                "ingest_idempotency_key": "idem_m_auto_1",
+                "correlation_key": "corr_auto_1",
+                "realm": "na",
+                "map_name": "North",
+                "map_display_name": "North",
+                "match_group": "pvp",
+                "game_logic": "Domination",
+                "started_at": 1_700_000_000,
+                "ended_at": 1_700_000_600,
+                "deadline_at": 1_700_001_860,
+                "status": "completed",
+                "outcome": "win",
+                "rating_model_version": "v2",
+                "summary": {},
+                "players": [
+                    {
+                        "account_id": 1001,
+                        "nickname": "AutoPlayer",
+                        "team": "friendly",
+                        "is_self": True,
+                        "ship_id": 1,
+                        "ship_name_en": "Yamato",
+                        "ship_name_zh": "大和",
+                        "ship_tier": 10,
+                        "ship_type": "Battleship",
+                        "post_status": "exact",
+                        "actual_rating": 8.0,
+                        "actual_damage": 150_000,
+                        "actual_frags": 2,
+                    }
+                ],
+                "coverage": {},
+                "created_at": 1_700_000_000,
+                "updated_at": 1_700_000_600,
+            }
+        )
+        mailer = MailerService(settings, send_hook=None)
+        wg = WGApiClient("test_wg_key", rate_per_sec=500.0)
+        yuyuko = YuyukoRankClient("https://example.invalid", enabled=False)
+        container = ApiContainer(
+            settings=settings,
+            repo=repo,
+            accounts=accounts,
+            auth=AuthService(settings, accounts, mailer),
+            queries=QueryService(repo, wg, yuyuko),
+            radar=RadarService(repo, accounts, wg, events, constants_cache_dir=tmp_path / "c"),
+            events=events,
+            llm_summary=svc,
+        )
+
+        llm_reply = {
+            "headline": "大和自动复盘测试成功",
+            "summary": "驾驶大和打出15万伤害与2次击杀，稳健赢下对局。",
+            "claims": [{"text": "全场打出15万伤害、2击杀", "fact_refs": ["E1"]}],
+            "role_fit": {"verdict": "exemplary", "note": "主炮压制力拉满。"},
+            "coaching_tip": "继续保持中远距离交叉火力。",
+            "tone": "positive",
+        }
+        async with events.subscribe(acc.id) as q:
+            with respx.mock:
+                respx.post("https://llm.test/v1/chat/completions").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(llm_reply, ensure_ascii=False)}}]},
+                    )
+                )
+                await _maybe_auto_generate_self_summary(container, match_id="m_auto_1", account=acc, lang="zh")
+                if _SUMMARY_BG_TASKS:
+                    await asyncio.gather(*list(_SUMMARY_BG_TASKS))
+
+            ev = await asyncio.wait_for(q.get(), timeout=2.0)
+            assert ev["type"] == "radar.summary_ready"
+            assert ev["match_id"] == "m_auto_1"
+            assert ev["status"] == "ready"
+            assert ev["generator_kind"] == "llm"
+        await svc.aclose()
+    finally:
+        dbm.close()

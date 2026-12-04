@@ -308,6 +308,8 @@ async def upload_replay_results(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ReplayResultsError as exc:
         raise HTTPException(status_code=422, detail=f"replay_results_rejected:{exc}") from exc
+
+    await _maybe_auto_generate_self_summary(container, match_id=match_id, account=account, lang=lang)
     return {"match": match, "attachment": attachment}
 
 
@@ -403,6 +405,93 @@ def _get_llm_service(container: ApiContainer) -> LLMSummaryService:
         max_tokens=s.llm_max_tokens,
         deployment_scope=s.wg_auth_origin,
     )
+
+
+async def _maybe_auto_generate_self_summary(
+    container: ApiContainer,
+    *,
+    match_id: str,
+    account: AppAccount,
+    lang: str,
+) -> None:
+    """Automatically enqueue battle-scoped LLM summary for the uploader's own ship after replay attach."""
+    if not container.settings.llm_auto_generate_self:
+        return
+    llm_svc = _get_llm_service(container)
+    if not llm_svc.enabled or llm_svc.is_circuit_open():
+        return
+    try:
+        match_doc = await asyncio.to_thread(container.accounts.get_live_match_for_owner, match_id, account.id)
+        if match_doc is None:
+            return
+        self_player = next(
+            (
+                p
+                for p in (match_doc.get("players") or [])
+                if p.get("is_self") and p.get("post_status") == "exact" and p.get("account_id")
+            ),
+            None,
+        )
+        if self_player is None:
+            return
+        account_db_id = int(self_player["account_id"])
+        replay_row, rkey, arena_id = await asyncio.to_thread(_resolve_replay_for_match, container, match_doc)
+        timeline_row = (
+            await asyncio.to_thread(
+                container.accounts.get_replay_timeline,
+                roster_key=rkey,
+                arena_unique_id=arena_id,
+                uploader_account_db_id=account_db_id,
+            )
+            if replay_row is not None
+            else None
+        )
+        ships_meta = await asyncio.to_thread(container.repo.get_ships_map)
+        fact_sheet, profile, _, input_revision = build_match_fact_sheet(
+            match_doc=match_doc,
+            player_view=self_player,
+            replay_results=replay_row,
+            timeline_row=timeline_row,
+            ships_meta=ships_meta,
+            lang=lang,
+        )
+        if fact_sheet["data_tier"] == "wg_api_diluted":
+            return
+        battle_key = compute_battle_key(match_doc, replay_row)
+        now = int(time.time())
+        cached = await asyncio.to_thread(
+            container.accounts.get_ai_summary,
+            deployment_scope=llm_svc.deployment_scope,
+            battle_key=battle_key,
+            subject_account_db_id=account_db_id,
+            lang=lang,
+            input_revision=input_revision,
+            model_id=llm_svc.model,
+            prompt_version=PROMPT_VERSION,
+            schema_version=FACT_SHEET_SCHEMA_VERSION,
+        )
+        if cached:
+            st = cached.get("status")
+            exp = int(cached.get("lease_expires_at") or 0)
+            if st == "ready" and cached.get("generator_kind") == "llm" and cached.get("summary"):
+                return
+            if st in ("pending", "failed_cooldown") and exp > now:
+                return
+        _track_bg_task(
+            llm_svc.generate_and_cache(
+                accounts_repo=container.accounts,
+                battle_key=battle_key,
+                subject_account_db_id=account_db_id,
+                fact_sheet=fact_sheet,
+                profile=profile,
+                input_revision=input_revision,
+                events=container.events,
+                realm=str(match_doc.get("realm") or "na"),
+                correlation_key=str(match_doc.get("correlation_key") or ""),
+            )
+        )
+    except Exception as exc:
+        logger.warning("Auto-trigger AI summary skipped for match {}: {}", match_id, exc)
 
 
 @router.post("/matches/{match_id}/replay-timeline")
