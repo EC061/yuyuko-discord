@@ -66,3 +66,76 @@ async def admin_stats_overview(
     key = ("overview", origin, window, account_id or "", tuple(scope["owner_keys"]) if scope else ())
     data = await admin_cache(container).get_or_compute(key, compute)
     return {**data, "scope": scope, "health": _health(container)}
+
+
+@router.get("/players")
+async def admin_search_players(
+    response: Response,
+    q: str = Query(default="", max_length=128),
+    limit: int = Query(default=25, ge=1, le=50),
+    _: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Find app users by name / email / Discord / id or a bound WG nickname / account id (not audited)."""
+    _no_store(response)
+    players = await asyncio.to_thread(admin_stats.search_players, container.accounts, q, limit)
+    return {"players": players}
+
+
+def _audit_view(container: ApiContainer, admin: AppAccount, target: str, view: str, extra: dict[str, Any]) -> None:
+    container.accounts.write_admin_audit(
+        target_account_id=target, admin_id=admin.id, action="admin_view_player", detail={"view": view, **extra}
+    )
+
+
+@router.get("/players/{account_id}/stats")
+async def admin_player_stats(
+    account_id: str,
+    response: Response,
+    window: str = Query(default="30d", pattern="^(24h|7d|30d)$"),
+    admin: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Per-player statistics from the user's own match history (audited on every successful read)."""
+    _no_store(response)
+    origin = container.settings.wg_auth_origin
+
+    def compute() -> dict[str, Any]:
+        return admin_stats.player_stats(container.accounts, account_id, window=window, ai_scope=origin)
+
+    try:
+        data = await admin_cache(container).get_or_compute(("player_stats", origin, account_id, window), compute)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="account_not_found") from None
+    await asyncio.to_thread(_audit_view, container, admin, account_id, "stats", {"window": window})
+    return data
+
+
+@router.get("/players/{account_id}/matches")
+async def admin_player_matches(
+    account_id: str,
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    before_started: int | None = Query(default=None, ge=0),
+    before_id: str | None = Query(default=None, max_length=64),
+    admin: AppAccount = Depends(get_admin_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """The user's matches, newest first, `(started_at, id)` cursor; no private earnings (audited)."""
+    _no_store(response)
+    if (before_started is None) != (before_id is None):
+        raise HTTPException(status_code=422, detail="cursor_requires_both_fields")
+    try:
+        data = await asyncio.to_thread(
+            admin_stats.player_matches,
+            container.accounts,
+            account_id,
+            ai_scope=container.settings.wg_auth_origin,
+            limit=limit,
+            before_started=before_started,
+            before_id=before_id,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="account_not_found") from None
+    await asyncio.to_thread(_audit_view, container, admin, account_id, "matches", {"page": before_id is not None})
+    return data

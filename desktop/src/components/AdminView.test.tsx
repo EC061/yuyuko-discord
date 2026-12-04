@@ -55,6 +55,8 @@ describe("AdminView tabs", () => {
     expect(overviewTab.getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("tabpanel", { name: /Overview/ })).toBeTruthy();
     fireEvent.keyDown(overviewTab, { key: "ArrowRight" });
+    expect(screen.getByRole("tab", { name: /Players/ }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(overviewTab, { key: "ArrowRight" });
     const users = screen.getByRole("tab", { name: /Users & Auth/ });
     expect(users.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(users);

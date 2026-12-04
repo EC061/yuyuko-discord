@@ -10,6 +10,7 @@ import {
   ChevronRight,
   ClipboardList,
   LayoutDashboard,
+  UserSearch,
   Copy,
   Hourglass,
   KeyRound,
@@ -31,6 +32,7 @@ import {
 } from "lucide-react";
 import { apiRequest, type ApiEnvelope } from "../lib/bridge";
 import { AdminOverview } from "./admin/AdminOverview";
+import { AdminPlayers } from "./admin/AdminPlayers";
 import type {
   AdminAccountItem,
   AdminAccountsResponse,
@@ -50,8 +52,8 @@ interface Props {
   onLog?: (message: string) => void;
 }
 
-type SubTab = "overview" | "users" | "invites" | "audit";
-const SUB_TABS: SubTab[] = ["overview", "users", "invites", "audit"];
+type SubTab = "overview" | "players" | "users" | "invites" | "audit";
+const SUB_TABS: SubTab[] = ["overview", "players", "users", "invites", "audit"];
 type StatusFilter = "all" | "pending" | "approved" | "banned";
 type AuthFilter = "all" | "discord" | "email";
 type TtlPreset = "24" | "168" | "720" | "never";
@@ -156,6 +158,8 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
   const [sub, setSub] = useState<SubTab>("overview");
   const [visited, setVisited] = useState<Set<SubTab>>(() => new Set<SubTab>(["overview"]));
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const [playersNonce, setPlayersNonce] = useState(0);
+  const [selectedPlayer, setSelectedPlayer] = useState<{ account_id: string; label: string } | null>(null);
   const tabRefs = useRef<Partial<Record<SubTab, HTMLButtonElement | null>>>({});
   const selectTab = useCallback((id: SubTab, focus = false) => {
     setSub(id);
@@ -586,6 +590,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
   function refreshAll() {
     setNotice(null);
     if (sub === "overview") setRefreshNonce((n) => n + 1);
+    if (sub === "players") setPlayersNonce((n) => n + 1);
     void loadUsers();
     if (sub === "invites") void loadInvites();
     if (sub === "audit") void loadAudit();
@@ -678,6 +683,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
           {(
             [
               ["overview", zh ? "数据总览" : "Overview", <LayoutDashboard key="i" className="w-3.5 h-3.5" />],
+              ["players", zh ? "玩家统计" : "Players", <UserSearch key="i" className="w-3.5 h-3.5" />],
               ["users", zh ? "用户与认证" : "Users & Auth", <Users key="i" className="w-3.5 h-3.5" />],
               ["invites", zh ? "邀请码管理" : "Invite Codes", <Ticket key="i" className="w-3.5 h-3.5" />],
               ["audit", zh ? "审计日志" : "Audit Log", <ClipboardList key="i" className="w-3.5 h-3.5" />],
@@ -711,6 +717,18 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         {visited.has("overview") && (
           <div role="tabpanel" id="admin-panel-overview" aria-labelledby="admin-tab-overview" hidden={sub !== "overview"}>
             <AdminOverview lang={lang} call={call} refreshNonce={refreshNonce} />
+          </div>
+        )}
+
+        {visited.has("players") && (
+          <div role="tabpanel" id="admin-panel-players" aria-labelledby="admin-tab-players" hidden={sub !== "players"}>
+            <AdminPlayers
+              lang={lang}
+              call={call}
+              refreshNonce={playersNonce}
+              selectedId={selectedPlayer?.account_id ?? null}
+              onSelect={setSelectedPlayer}
+            />
           </div>
         )}
 

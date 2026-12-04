@@ -266,3 +266,99 @@ async def test_ttl_cache_cancellation_failure_and_expiry() -> None:
 
     await asyncio.sleep(0.25)
     assert await cache.get_or_compute("k", slow) == 2  # expired entry recomputed
+
+
+# ---------------------------------------------------------------- PR 2: players
+
+
+def _pm(owner: str, mid: str, started: int, *, rating: float | None, win: bool | None, ship: int = 1,
+        ship_type: str = "Cruiser", replay: bool = False, self_acc: int = 1001) -> dict[str, Any]:
+    doc = _match(owner, mid, started=started, replay=replay, self_acc=self_acc)
+    doc["players"] = [
+        {
+            "account_id": self_acc, "nickname": "Me", "team": "friendly", "is_self": True, "ship_id": ship,
+            "ship_name_en": f"Ship{ship}", "ship_name_zh": f"船{ship}", "ship_tier": 10, "ship_type": ship_type,
+            "post_status": "exact" if rating is not None else "pending",
+            "post_source": "replay" if replay else "wg_api",
+            "actual_rating": rating, "actual_color": "#00a699", "actual_win": win, "actual_impact_pr": 1500,
+            "actual_damage": 100_000, "actual_frags": 1, "earned_credits": 999_999, "earned_xp": 5_000,
+        },
+        {"account_id": 2, "nickname": "Mate", "team": "friendly", "is_self": False, "ship_id": 2,
+         "post_status": "exact", "actual_damage": 5, "actual_rating": 1.0, "actual_win": win},
+    ]
+    return doc
+
+
+def _seed_players(container: Any) -> tuple[Any, Any]:
+    acc = container.accounts
+    admin = acc.upsert_discord_account(discord_user_id="777000111", discord_username="admin", display_name="Admin",
+                                       avatar_url="", is_approved=True, is_admin=True)
+    u = acc.upsert_discord_account(discord_user_id="424242", discord_username="captain_d", display_name="Captain",
+                                   avatar_url="", is_approved=True, is_admin=False)
+    with acc.db.transaction() as tx:
+        tx.execute(
+            """INSERT INTO user_bindings (discord_user_id, realm, account_id, nickname, is_default, created_at,
+               updated_at) VALUES ('424242', 'na', 1001, 'SeaWolf', 1, 0, 0)"""
+        )
+    acc.save_live_match(_pm(u.id, "p1", NOW - 100, rating=8.0, win=True, ship=1, replay=True))
+    acc.save_live_match(_pm(u.id, "p2", NOW - 200, rating=6.0, win=False, ship=1))
+    acc.save_live_match(_pm(u.id, "p3", NOW - 200, rating=4.0, win=None, ship=2, ship_type="Destroyer"))  # tie
+    acc.save_live_match(_pm(u.id, "p4", NOW - 300, rating=None, win=None))  # unresolved: not a battle
+    return admin, u
+
+
+def test_player_search_by_email_nickname_and_wg_id(tmp_path: Path) -> None:
+    from wows_bot.services.admin_stats import search_players
+
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        _admin, u = _seed_players(container)
+        for q in ("captain", "seawolf", "1001", u.id):
+            ids = [p["account_id"] for p in search_players(container.accounts, q)]
+            assert ids == [u.id], q
+        top = search_players(container.accounts, "")
+        assert top[0]["account_id"] == u.id and top[0]["matches_count"] == 4
+        assert top[0]["bindings"][0]["nickname"] == "SeaWolf"
+    finally:
+        dbm.close()
+
+
+def test_player_stats_and_matches_routes(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        admin, u = _seed_players(container)
+        h = {"Authorization": f"Bearer {container.auth.issue_access_token(admin)}"}
+        uh = {"Authorization": f"Bearer {container.auth.issue_access_token(u)}"}
+        assert client.get(f"/api/v1/admin/players/{u.id}/stats", headers=uh).status_code == 403
+        assert client.get("/api/v1/admin/players", headers=uh).status_code == 403
+        assert client.get("/api/v1/admin/players/nope/stats", headers=h).status_code == 404
+
+        r = client.get(f"/api/v1/admin/players/{u.id}/stats?window=7d", headers=h)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        st = r.json()
+        assert st["battles"] == 3 and st["known_outcomes"] == 2 and st["wins"] == 1 and st["win_rate"] == 0.5
+        assert st["avg_rating"] == 6.0 and st["replay_coverage"] == round(1 / 3, 4)
+        assert st["by_class"]["Destroyer"] == {"count": 1, "avg_rating": 4.0}
+        assert st["top_ships"][0]["ship_id"] == 1 and st["top_ships"][0]["count"] == 2
+        assert "earned_credits" not in json.dumps(st) and "999999" not in json.dumps(st)
+
+        page1 = client.get(f"/api/v1/admin/players/{u.id}/matches?limit=2", headers=h).json()
+        assert [m["match_id"] for m in page1["matches"]] == ["p1", "p3"]  # ties ordered by id desc
+        cur = page1["next_cursor"]
+        page2 = client.get(
+            f"/api/v1/admin/players/{u.id}/matches?limit=2&before_started={cur['before_started']}"
+            f"&before_id={cur['before_id']}",
+            headers=h,
+        ).json()
+        assert [m["match_id"] for m in page2["matches"]] == ["p2", "p4"] and page2["next_cursor"] is None
+        assert "earned" not in json.dumps(page1)
+        assert client.get(f"/api/v1/admin/players/{u.id}/matches?before_started=1", headers=h).status_code == 422
+
+        # Audited against the target account, actor in detail.by — stats is audited even on a cache hit
+        client.get(f"/api/v1/admin/players/{u.id}/stats?window=7d", headers=h)
+        logs = container.accounts.list_audit_logs(account_id=u.id)
+        views = [log for log in logs if log["action"] == "admin_view_player"]
+        assert len(views) == 4 and all(v["detail"]["by"] == admin.id for v in views)
+        assert {v["detail"]["view"] for v in views} == {"stats", "matches"}
+    finally:
+        dbm.close()
