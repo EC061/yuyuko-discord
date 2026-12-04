@@ -726,7 +726,10 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
         </div>
 
         {/* KPI cards (account totals — always global, never scoped by tab filters) */}
-        <div className="text-[11px] text-[var(--text-muted)] -mb-2">{zh ? "账户概况（全局）" : "Accounts (global)"}</div>
+        <section className="space-y-1.5" aria-labelledby="admin-accounts-global">
+        <h2 id="admin-accounts-global" className="m-0 text-[11px] font-normal text-[var(--text-muted)]">
+          {zh ? "账户概况（全局）" : "Accounts (global)"}
+        </h2>
         <div className="grid grid-cols-3 xl:grid-cols-6 gap-3">
           {kpis.map((k) => (
             <div key={k.label} className="card p-3.5 flex flex-col gap-1.5 min-w-0">
@@ -746,6 +749,7 @@ export const AdminView: React.FC<Props> = ({ lang, account, onRefreshAccount, on
             </div>
           ))}
         </div>
+        </section>
 
         {notice && (
           <div className={`alert ${notice.kind === "success" ? "alert-success" : "alert-danger"} animate-in`} role="status">
