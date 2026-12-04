@@ -559,6 +559,8 @@ export interface PostGameSummaryResponse {
   hp_curve?: Array<{ t_ms: number; hp: number }>;
   /** Admin force regenerate accepted (a new generation lease was claimed). */
   regenerating?: boolean;
+  /** Served from a review saved under an earlier revision / prompt / model (saved reviews are permanent). */
+  stored?: boolean;
 }
 
 // ---------------- Admin console analytics ----------------

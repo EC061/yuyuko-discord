@@ -2278,6 +2278,49 @@ class AccountsRepository:
             "updated_at": int(r["updated_at"]),
         }
 
+    def get_latest_llm_summary(
+        self,
+        *,
+        deployment_scope: str,
+        battle_keys: list[str],
+        subject_account_db_id: int,
+        lang: str,
+    ) -> dict[str, Any] | None:
+        """Most recently saved LLM summary for a battle & player in any revision / prompt / model.
+
+        Saved reviews stay visible forever; only an admin regenerate replaces them (as the newest row).
+        """
+        keys = [k for k in dict.fromkeys(battle_keys) if k]
+        if not keys:
+            return None
+        rows = self.db.query(
+            f"""
+            SELECT battle_key, input_revision, model_id, prompt_version, summary_json, updated_at
+            FROM match_ai_summaries
+            WHERE deployment_scope = ? AND battle_key IN ({",".join("?" for _ in keys)})
+              AND subject_account_db_id = ? AND lang = ?
+              AND generator_kind = 'llm' AND summary_json IS NOT NULL AND status IN ('ready', 'pending')
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            [deployment_scope, *keys, int(subject_account_db_id), lang],
+        )
+        if not rows:
+            return None
+        r = rows[0]
+        try:
+            summary = json.loads(r["summary_json"])
+        except (TypeError, ValueError):
+            return None
+        return {
+            "battle_key": str(r["battle_key"]),
+            "input_revision": str(r["input_revision"]),
+            "model_id": str(r["model_id"]),
+            "prompt_version": str(r["prompt_version"]),
+            "summary": summary,
+            "updated_at": int(r["updated_at"]),
+        }
+
     def claim_ai_summary_job(
         self,
         *,
