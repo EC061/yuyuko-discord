@@ -2,7 +2,7 @@
 import React from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { LiveMatch, WowsPathStatus } from "../types";
+import type { LiveMatch, RadarPlayer, WowsPathStatus } from "../types";
 import { LiveRadarView } from "./LiveRadarView";
 
 afterEach(() => {
@@ -129,5 +129,32 @@ describe("LiveRadarView summary strip", () => {
     expect(stripAfter.textContent).not.toContain("可见");
     expect(stripAfter.textContent).toContain("2 隐藏");
     expect(stripAfter.textContent).not.toContain("0 隐藏");
+  });
+});
+
+describe("LiveRadarView 下等马", () => {
+  const player = (nickname: string, tags: string[], team: "friendly" | "enemy" = "friendly") =>
+    ({
+      team, relation: team === "friendly" ? 1 : 2, is_self: false, is_bot: false, is_guildmate: false,
+      account_id: nickname.length, nickname, clan_tag: "", ship_id: 1, ship_name_zh: "汉诺威",
+      ship_name_en: "Hannover", ship_tier: 11, ship_type: "Battleship", ship_icon: "", hidden_profile: true,
+      last_battle_time: 0, last_battle_days: 0, highlight_tags: tags,
+    }) as unknown as RadarPlayer;
+
+  it("shows the weak link with a red name and a prominent badge", () => {
+    const match = { ...makeMatch(0, 0), players: [player("bro_258", ["weak_link"]), player("Topfin", [])] };
+    render(
+      <LiveRadarView lang="zh" match={match} pathStatus={validPath} pathNotice={null} watcherActive={true}
+        pathBusy={false} onPickWowsFolder={vi.fn()} onSelectWowsPath={vi.fn()} onDismissPathNotice={vi.fn()}
+        realm="na" logs={[]} busy={false} onChangeRealm={vi.fn()} onRefresh={vi.fn()} onOpenReplay={vi.fn()} />
+    );
+    const names = screen.getAllByTestId("weak-link-name");
+    expect(names.every((n) => n.textContent === "bro_258")).toBe(true);
+    expect(names[0].className).toContain("text-[var(--danger)]");
+    const chip = screen.getAllByTestId("chip-weak-link")[0];
+    expect(chip.className).toContain("chip-danger");
+    expect(chip.textContent).toContain("下等马");
+    expect(chip.querySelector("svg")).not.toBeNull();
+    expect(screen.getAllByText("Topfin")[0].className).not.toContain("danger");
   });
 });
