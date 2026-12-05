@@ -195,6 +195,34 @@ describe("Spotlight stat hover breakdowns", () => {
     expect(t.getByText("+42,000")).toBeTruthy();
   });
 
+  it("colours stats against the ship averages; damage keeps its popover and shows the average inside it", () => {
+    renderCard(
+      mkPlayer({
+        actual_frags: 2,
+        actual_breakdown: {
+          expected_damage: 70000,
+          expected_frags: 1,
+          expected_spotting: 25000,
+          expected_potential: 1600000,
+          time_factor: 1,
+          factors: [{ key: "X", ratio: 1.3, weight: 0.3 }],
+        },
+      })
+    );
+    // 139k vs 70k avg (1.99×) → purple band; the coloured span sits inside the hover trigger.
+    const dmg = screen.getByTestId("stat-damage-SelfPlayer");
+    const colored = dmg.querySelector("span[style]") as HTMLElement;
+    expect(colored.style.color).toBe("rgb(184, 50, 230)");
+    expect(colored.getAttribute("title")).toBeNull(); // no native tooltip stacked on the popover
+    fireEvent.focus(dmg);
+    expect(within(screen.getByRole("tooltip")).getByText(/Avg 70k · 1\.99×/)).toBeTruthy();
+    fireEvent.blur(dmg);
+    // Spotting has no popover: a native title carries the average and ratio.
+    expect(screen.getByTitle(/Avg 25k · 1\.10×/).style.color).toBe("rgb(66, 168, 0)");
+    // Kills: log-scaled colour, tooltip shows the average only.
+    expect(screen.getByTitle("Avg 1.00").style.color).toBe("rgb(0, 166, 153)");
+  });
+
   it("hover opens after a short delay; stats never open the rating drawer but the rating does", () => {
     vi.useFakeTimers();
     const onOpen = renderCard(mkPlayer());

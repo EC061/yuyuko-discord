@@ -157,6 +157,13 @@ export interface ActualBreakdownV2 {
   expected_source?: ExpectedBaselineSource | string | null;
   expected_damage?: number;
   expected_frags?: number;
+  /** Ship utility baselines, unscaled: multiply by `time_factor` like the rating's S / T ratios do. */
+  expected_spotting?: number;
+  expected_potential?: number;
+  time_factor?: number;
+  /** Replay only: raw XP vs lobby median × class factor (`k_class`). */
+  x_lobby?: number;
+  k_class?: number;
   classic_pr?: number;
   impact_pr?: number | null;
   composite_ratio?: number;
