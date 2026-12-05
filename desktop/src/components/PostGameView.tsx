@@ -1157,7 +1157,7 @@ export const PostGameView: React.FC<Props> = ({
           {historyOpen && (
             <div
               id="postgame-history-drawer"
-              className="max-h-[60vh] overflow-y-auto p-1.5 space-y-0.5 border-t border-[var(--border-color)] min-w-0"
+              className="max-h-[60vh] overflow-y-auto [scrollbar-gutter:stable] p-1.5 space-y-0.5 border-t border-[var(--border-color)] min-w-0"
             >
               {renderHistoryList(() => setHistoryOpen(false), "history-drawer")}
             </div>
@@ -1170,7 +1170,7 @@ export const PostGameView: React.FC<Props> = ({
             <span className="section-label">{zh ? "对局记录" : "History"}</span>
             <span className="meta num">{totalCount}</span>
           </div>
-          <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5 min-w-0">{renderHistoryList()}</div>
+          <div className="flex-1 overflow-y-auto [scrollbar-gutter:stable] p-1.5 space-y-0.5 min-w-0">{renderHistoryList()}</div>
         </div>
 
         {/* Main Post-Game Dashboard */}
