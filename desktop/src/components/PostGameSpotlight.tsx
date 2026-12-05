@@ -412,6 +412,7 @@ function SpotlightCard({
     const targetMatch = matchId;
     const targetAccount = p.account_id;
     const targetLang = lang;
+    let settled = false;
     (async () => {
       try {
         const res = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
@@ -424,6 +425,7 @@ function SpotlightCard({
           return;
         }
         if (hasDisplayableReview(res.body)) {
+          settled = true;
           setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
           setReviewView("ai");
           setAiLoading(false);
@@ -432,6 +434,7 @@ function SpotlightCard({
           setAiError(null);
           setRegenState((st) => (st === "running" ? null : st));
         } else if (isLlmUnavailableResponse(res.body)) {
+          settled = true;
           setAiByLang((prev) => {
             const next = { ...prev };
             delete next[targetLang];
@@ -443,6 +446,11 @@ function SpotlightCard({
         }
       } catch {
         // ignore transient fetch errors
+      } finally {
+        // This handler bumped reqGenRef, which stops the pending poll loop: if the push did not
+        // settle the card (fetch error, still pending on this replica, ...), restart polling so it
+        // is not left on the skeleton until the safety-net timeout.
+        if (!settled && !cancelled && reqGenRef.current === gen) setPollNonce((n) => n + 1);
       }
     })();
     return () => {
