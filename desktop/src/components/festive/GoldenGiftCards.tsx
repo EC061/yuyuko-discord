@@ -346,6 +346,11 @@ export function PlanGoldenOutlookCard({
         </div>
         <span className="text-[11px] text-[var(--text-muted)] tnum">
           {zh ? `${fmt(simResult.trials)} 次蒙特卡洛` : `${fmt(simResult.trials)} MC runs`}
+          {simResult.reinvest_doubloons && (s.reinvested_boxes?.mean ?? 0) > 0
+            ? zh
+              ? ` · 含 +${fmt(s.reinvested_boxes.mean, 1)} 滚存超级箱`
+              : ` · incl. +${fmt(s.reinvested_boxes.mean, 1)} reinvested Mega`
+            : ""}
         </span>
       </div>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 tnum">
@@ -403,71 +408,203 @@ export interface EndResultWallet {
   creditsInPlan: boolean;
 }
 
+export interface EndResultPools {
+  santaOwnedBefore: number;
+  santaTotal: number;
+  santaScrubbed: number;
+  goldenOwnedBefore: number;
+  goldenTotal: number;
+  bfOwnedBefore: boolean;
+  hasBfShip: boolean;
+}
+
 /** Budget plan: balances and collection after executing the plan, with the crates' expected drops added. */
 export function PlanEndResultCard({
   lang,
   plan,
   simResult,
-  festiveOwnedBefore,
-  festiveTotal,
+  pools,
   wallet,
+  reinvestDoubloons,
+  onToggleReinvestDoubloons,
 }: {
   lang: Lang;
   plan: any;
   /** Monte Carlo for the plan's crates; null when the plan opens no crates. */
   simResult: SimulationResult | null;
-  festiveOwnedBefore: number;
-  festiveTotal: number;
+  pools: EndResultPools;
   wallet: EndResultWallet;
+  reinvestDoubloons?: boolean;
+  onToggleReinvestDoubloons?: (next: boolean) => void;
 }) {
   const zh = lang === "zh";
   const end = plan.ledger.ending_balances;
-  const scrubbed = ((plan.scrubbed_ship_ids as number[] | undefined) || []).length;
   const s = simResult?.summary;
-  const ships = s?.total_all_ships ?? s?.total_ships ?? { mean: 0, p10: 0, p50: 0, p90: 0 };
-  const base = festiveOwnedBefore + scrubbed;
+  const trials = simResult?.trials ?? 5000;
+
+  // Christmas (Santa) pool completion
+  const santaBase = pools.santaOwnedBefore + pools.santaScrubbed;
+  const santaGain = s?.total_ships?.mean ?? 0;
+  const santaEndMean = Math.min(pools.santaTotal, santaBase + santaGain);
+  const santaP10 = Math.min(pools.santaTotal, santaBase + (s?.total_ships?.p10 ?? 0));
+  const santaP90 = Math.min(pools.santaTotal, santaBase + (s?.total_ships?.p90 ?? 0));
+  const santaClearedProb = simResult
+    ? (simResult.pool_completion?.santa_cleared_prob ?? (santaEndMean >= pools.santaTotal ? 1 : 0))
+    : pools.santaTotal > 0 && santaBase >= pools.santaTotal
+      ? 1
+      : 0;
+  const santaAllClear = pools.santaTotal > 0 && santaClearedProb >= 0.999;
+  const dupSantaMean = s?.duplicate_santa_ships?.mean ?? 0;
+
+  // Golden Gift pool + New Jersey BF
+  const goldenGain = s?.golden_ships?.mean ?? 0;
+  const goldenEndMean = Math.min(pools.goldenTotal, pools.goldenOwnedBefore + goldenGain);
+  const goldenClearedProb = simResult
+    ? (simResult.pool_completion?.golden_cleared_prob ?? (goldenEndMean >= pools.goldenTotal ? 1 : 0))
+    : pools.goldenTotal > 0 && pools.goldenOwnedBefore >= pools.goldenTotal
+      ? 1
+      : 0;
+  const bfOwnedProb = simResult
+    ? (simResult.pool_completion?.bf_owned_prob ?? (pools.bfOwnedBefore ? 1 : (s?.battle_forged_ships?.mean ?? 0)))
+    : pools.bfOwnedBefore
+      ? 1
+      : 0;
+
+  // Doubloons left (net after reinvesting dropped + leftover doubloons when enabled)
+  const isReinvested = Boolean(simResult?.reinvest_doubloons);
+  const initDubsUsed = simResult?.initial_doubloons ?? 0;
+  const endingDubs = isReinvested
+    ? (s?.doubloons?.mean ?? 0) + Math.max(0, (end.doubloons || 0) - initDubsUsed)
+    : (end.doubloons || 0) + (s?.doubloons?.mean ?? 0);
+  const reinvBoxes = s?.reinvested_boxes?.mean ?? 0;
+  const dubsSpent = s?.doubloons_spent?.mean ?? 0;
+  const dubsDropped = s?.doubloons_gross?.mean ?? s?.doubloons?.mean ?? 0;
+
   const gain = (k: "coal" | "steel" | "research_points" | "credits" | "premium_days") => s?.[k]?.mean ?? 0;
-  const dubsGain = s?.doubloons_gross?.mean ?? s?.doubloons?.mean ?? 0;
+  const dupSteel = s?.steel_from_duplicates?.mean ?? 0;
   // When the request left a resource out it was sent as 0, so the plan's ending value is the change.
-  const steelStart = wallet.steelInPlan ? end.steel : Math.max(0, wallet.steel + (end.steel || 0));
-  const creditsStart = wallet.creditsInPlan ? end.credits : Math.max(0, wallet.credits + (end.credits || 0));
+  const steelStart = wallet.steelInPlan ? (end.steel || 0) : Math.max(0, wallet.steel + (end.steel || 0));
+  const creditsStart = wallet.creditsInPlan ? (end.credits || 0) : Math.max(0, wallet.credits + (end.credits || 0));
+
+  const santaProgressBits = zh
+    ? `现 ${pools.santaOwnedBefore}${pools.santaScrubbed > 0 ? ` + 直购 ${pools.santaScrubbed}` : ""} + 开箱 ${fmt(santaGain, 1)}`
+    : `${pools.santaOwnedBefore} now${pools.santaScrubbed > 0 ? ` + ${pools.santaScrubbed} bought` : ""} + ${fmt(santaGain, 1)} crates`;
+  const santaSub = santaAllClear
+    ? dupSantaMean >= 0.05
+      ? zh
+        ? `100% 集齐 · ${santaProgressBits} · 溢出 ${fmt(dupSantaMean, 1)} 重复船转钢`
+        : `100% cleared · ${santaProgressBits} · ${fmt(dupSantaMean, 1)} dupes → Steel`
+      : zh
+        ? `100% 集齐 · ${santaProgressBits}`
+        : `100% cleared · ${santaProgressBits}`
+    : santaClearedProb > 0
+      ? zh
+        ? `集齐概率 ${formatChance(santaClearedProb, trials, zh)} · ${santaProgressBits}（P10–P90 ${santaP10}–${santaP90}）`
+        : `${formatChance(santaClearedProb, trials, zh)} to clear · ${santaProgressBits} (P10–P90 ${santaP10}–${santaP90})`
+      : zh
+        ? `还差约 ${fmt(Math.max(0, pools.santaTotal - santaEndMean), 1)} 艘 · ${santaProgressBits}（P10–P90 ${santaP10}–${santaP90}）`
+        : `~${fmt(Math.max(0, pools.santaTotal - santaEndMean), 1)} short · ${santaProgressBits} (P10–P90 ${santaP10}–${santaP90})`;
+
+  const goldenSub = (() => {
+    const clearPart =
+      goldenClearedProb >= 0.999
+        ? zh
+          ? "金箱池 100% 集齐"
+          : "Golden pool cleared"
+        : zh
+          ? `金箱全清 ${formatChance(goldenClearedProb, trials, zh)}`
+          : `Clear ${formatChance(goldenClearedProb, trials, zh)}`;
+    if (!pools.hasBfShip) return clearPart;
+    const bfPart = pools.bfOwnedBefore
+      ? zh
+        ? "新泽西 BF 已拥有 ✓"
+        : "New Jersey BF owned ✓"
+      : zh
+        ? `新泽西 BF ${formatChance(bfOwnedProb, trials, zh)}`
+        : `New Jersey BF ${formatChance(bfOwnedProb, trials, zh)}`;
+    return `${clearPart} · ${bfPart}`;
+  })();
+
   return (
     <div className="card p-4 space-y-2.5 text-xs" data-testid="plan-end-result">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-bold text-sm">{zh ? "预期最终结果" : "Expected End Result"}</span>
-        <span className="text-[11px] text-[var(--text-muted)]">
-          {zh ? "执行全部步骤后 · 开箱收益取蒙特卡洛均值" : "After every step · crate drops are Monte Carlo means"}
-        </span>
+        <div className="space-y-0.5">
+          <div className="font-bold text-sm">{zh ? "预期最终结果" : "Expected End Result"}</div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            {isReinvested && reinvBoxes > 0
+              ? zh
+                ? `执行全部步骤并将返还达布隆滚存买超级箱（+${fmt(reinvBoxes, 1)} 箱）后的账号状态 · 蒙特卡洛均值`
+                : `Account state after all steps & reinvesting dropped Doubloons (+${fmt(reinvBoxes, 1)} Mega) · MC means`
+              : zh
+                ? "执行全部步骤后 · 开箱收益取蒙特卡洛均值"
+                : "After every step · crate drops are Monte Carlo means"}
+          </div>
+        </div>
+        {onToggleReinvestDoubloons && simResult !== null && (
+          <label className="flex items-center gap-1.5 text-[11.5px] cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 select-none">
+            <input
+              type="checkbox"
+              checked={Boolean(reinvestDoubloons)}
+              onChange={(e) => onToggleReinvestDoubloons(e.target.checked)}
+            />
+            <span>{zh ? "花光开箱达布隆滚存买超级箱" : "Reinvest dropped Doubloons into Mega"}</span>
+          </label>
+        )}
       </div>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 tnum">
         <Stat
-          label={zh ? "圣诞+金箱船池拥有" : "Festive pool owned"}
-          value={`${fmt(base + ships.mean, 1)} / ${festiveTotal}`}
-          sub={
-            zh
-              ? `现 ${festiveOwnedBefore} + 直购 ${scrubbed} + 开箱 ${fmt(ships.mean, 1)}（P10–P90 ${base + ships.p10}–${base + ships.p90}）`
-              : `${festiveOwnedBefore} now + ${scrubbed} bought + ${fmt(ships.mean, 1)} crates (P10–P90 ${base + ships.p10}–${base + ships.p90})`
+          label={zh ? "圣诞船池拥有" : "Christmas (Santa) Pool"}
+          value={
+            <span className="inline-flex items-center gap-1.5">
+              <span>{`${santaAllClear ? pools.santaTotal : fmt(santaEndMean, 1)} / ${pools.santaTotal}`}</span>
+              {santaAllClear && (
+                <span className="text-[10.5px] font-semibold text-[var(--friendly)]">
+                  {zh ? "✓ 全清" : "✓ Cleared"}
+                </span>
+              )}
+            </span>
           }
+          sub={santaSub}
+        />
+        <Stat
+          label={zh ? "金箱船池 & 新泽西 BF" : "Golden Pool & New Jersey BF"}
+          value={`${goldenClearedProb >= 0.999 ? pools.goldenTotal : fmt(goldenEndMean, 1)} / ${pools.goldenTotal}`}
+          sub={goldenSub}
         />
         <Stat
           label={zh ? "剩余达布隆" : "Doubloons left"}
-          value={fmt(end.doubloons + dubsGain)}
-          sub={zh ? `方案后 ${fmt(end.doubloons)} + 开箱 ${fmt(dubsGain)}` : `${fmt(end.doubloons)} after plan + ${fmt(dubsGain)} drops`}
-        />
-        <Stat
-          label={zh ? "剩余煤炭" : "Coal left"}
-          value={fmt(end.coal + gain("coal"))}
-          sub={zh ? `方案后 ${fmt(end.coal)} + 开箱 ${fmt(gain("coal"))}` : `${fmt(end.coal)} after plan + ${fmt(gain("coal"))} drops`}
-        />
-        <Stat
-          label={zh ? "剩余现金" : "Cash left"}
-          value={end.cash_formatted}
-          sub={zh ? `扫雪礼券余 ${fmt(end.festive_tokens || 0)}` : `${fmt(end.festive_tokens || 0)} festive tokens left`}
+          value={fmt(endingDubs)}
+          sub={
+            isReinvested
+              ? reinvBoxes > 0
+                ? zh
+                  ? `滚存 +${fmt(reinvBoxes, 1)} 超级箱（花掉 ${fmt(dubsSpent)} / 掉落 ${fmt(dubsDropped)}）`
+                  : `Reinvested +${fmt(reinvBoxes, 1)} Mega (−${fmt(dubsSpent)} of ${fmt(dubsDropped)} dropped)`
+                : zh
+                  ? `方案后 ${fmt(end.doubloons || 0)} + 开箱 ${fmt(dubsDropped)}（不足 1 超级箱）`
+                  : `${fmt(end.doubloons || 0)} after plan + ${fmt(dubsDropped)} dropped (<1 Mega)`
+              : zh
+                ? `方案后 ${fmt(end.doubloons || 0)} + 开箱 ${fmt(s?.doubloons?.mean ?? 0)}`
+                : `${fmt(end.doubloons || 0)} after plan + ${fmt(s?.doubloons?.mean ?? 0)} drops`
+          }
         />
         <Stat
           label={zh ? "钢铁" : "Steel"}
           value={fmt(steelStart + gain("steel"))}
-          sub={zh ? `+${fmt(gain("steel"))} 开箱（含重复补偿）` : `+${fmt(gain("steel"))} from crates (incl. duplicates)`}
+          sub={
+            dupSteel > 0
+              ? zh
+                ? `+${fmt(gain("steel"))} 开箱（重复船补偿 +${fmt(dupSteel)}）`
+                : `+${fmt(gain("steel"))} crates (+${fmt(dupSteel)} duplicate comp)`
+              : zh
+                ? `+${fmt(gain("steel"))} 开箱（含重复补偿）`
+                : `+${fmt(gain("steel"))} from crates (incl. duplicates)`
+          }
+        />
+        <Stat
+          label={zh ? "剩余煤炭" : "Coal left"}
+          value={fmt((end.coal || 0) + gain("coal"))}
+          sub={zh ? `方案后 ${fmt(end.coal || 0)} + 开箱 ${fmt(gain("coal"))}` : `${fmt(end.coal || 0)} after plan + ${fmt(gain("coal"))} drops`}
         />
         <Stat
           label={zh ? "银币" : "Credits"}
@@ -475,7 +612,15 @@ export function PlanEndResultCard({
           sub={zh ? `+${fmt(gain("credits"))} 开箱` : `+${fmt(gain("credits"))} from crates`}
         />
         <Stat label={zh ? "研究点（新增）" : "Research points (gain)"} value={`+${fmt(gain("research_points"))}`} />
-        <Stat label={zh ? "高级账号天数（新增）" : "Premium days (gain)"} value={`+${fmt(gain("premium_days"))}`} />
+        <Stat
+          label={zh ? "高级账号天数（新增）" : "Premium days (gain)"}
+          value={`+${fmt(gain("premium_days"))}`}
+          sub={
+            zh
+              ? `剩余现金 ${end.cash_formatted} · 扫雪礼券余 ${fmt(end.festive_tokens || 0)}`
+              : `Cash left ${end.cash_formatted} · ${fmt(end.festive_tokens || 0)} tokens left`
+          }
+        />
       </div>
       {!simResult && (
         <div className="text-[10.5px] text-[var(--text-muted)]">

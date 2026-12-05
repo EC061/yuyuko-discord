@@ -291,6 +291,7 @@ class FestiveService:
         pity_counters: dict[str, int],
         reinvest_doubloons: bool,
         reinvest_container: str,
+        initial_doubloons: int = 0,
         trials: int,
         seed: int,
     ) -> dict[str, Any]:
@@ -306,6 +307,7 @@ class FestiveService:
                     pity_counters=pity_counters,
                     reinvest_doubloons=reinvest_doubloons,
                     reinvest_container=reinvest_container,
+                    initial_doubloons=initial_doubloons,
                     trials=trials,
                     seed=seed,
                 ),

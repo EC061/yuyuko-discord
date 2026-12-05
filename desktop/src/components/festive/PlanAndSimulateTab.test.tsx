@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React, { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PlanAndSimulateTab, type PlanSimMode } from "./PlanAndSimulateTab";
 import type { FestiveSnapshotResponse, PersistedFestiveState } from "../../types/festive";
@@ -319,9 +319,21 @@ describe("PlanAndSimulateTab unified redesign", () => {
     expect(outlook.textContent).toContain("已拥有"); // New Jersey BF owned → no chance shown
     const end = screen.getByTestId("plan-end-result");
     expect(end.textContent).toContain("预期最终结果");
+    expect(end.textContent).toContain("圣诞船池拥有");
     expect(end.textContent).toContain("剩余达布隆");
+    // Plan mode defaults to reinvesting dropped + leftover doubloons into Mega Gifts.
+    const reinvestToggle = within(end).getByRole("checkbox") as HTMLInputElement;
+    expect(reinvestToggle.checked).toBe(true);
+    expect(end.textContent).toContain("滚存 +");
     // Steel is left out of the request unless steel→coal is allowed, so the wallet steel is used.
     expect(end.textContent).toContain("钢铁");
+
+    // Unchecking reinvestment switches back to keeping dropped doubloons.
+    fireEvent.click(reinvestToggle);
+    await waitFor(() =>
+      expect((within(screen.getByTestId("plan-end-result")).getByRole("checkbox") as HTMLInputElement).checked).toBe(false)
+    );
+    expect(screen.getByTestId("plan-end-result").textContent).toContain("方案后 7,154 + 开箱");
 
     // A stale plan hides both cards.
     fireEvent.change(screen.getByLabelText("现金预算上限"), { target: { value: "250" } });

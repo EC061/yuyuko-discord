@@ -130,6 +130,32 @@ def test_proportional_rollover_currency_and_deterministic_simulation() -> None:
     assert sim_a["summary"]["total_ships"]["mean"] == 6.744
     assert sim_a["summary"]["golden_gifts"]["mean"] == 3.718
 
+    # Reinvestment with initial_doubloons, pool_completion, and duplicate-ship steel parity with TS
+    all_santa_only = sorted(
+        int(s["ship_id"]) for pk in ("common", "uncommon", "rare") for s in catalog["santa_pools"][pk]
+    )
+    sim_reinv = simulate_containers(
+        catalog,
+        owned_ship_ids=set(all_santa_only[:120]),
+        box_counts={"santas_mega_gift": 120},
+        reinvest_doubloons=True,
+        initial_doubloons=1100,
+        trials=300,
+        seed=77,
+    )
+    assert sim_reinv["initial_doubloons"] == 1100
+    assert sim_reinv["summary"]["total_ships"]["mean"] == 21.593
+    assert sim_reinv["summary"]["duplicate_santa_ships"]["mean"] == 1.433
+    assert sim_reinv["summary"]["steel_from_duplicates"]["mean"] == 1791.667
+    assert sim_reinv["summary"]["doubloons"]["mean"] == 752.083
+    assert sim_reinv["summary"]["reinvested_boxes"]["mean"] == 15.243
+    assert sim_reinv["pool_completion"]["santa_cleared_prob"] == 0.52333
+    # Conservation identity: initial + gross - spent == net remaining
+    assert abs(
+        1100 + sim_reinv["summary"]["doubloons_gross"]["mean"] - sim_reinv["summary"]["doubloons_spent"]["mean"]
+        - sim_reinv["summary"]["doubloons"]["mean"]
+    ) < 0.01
+
     # Exhausting all Golden Gift ships awards Battle Forged containers (50% New Jersey BF, pity 3, 2500 Steel dup comp)
     golden_cfg = catalog["nested_containers"]["golden_gift"]
     all_golden_ids = set()
