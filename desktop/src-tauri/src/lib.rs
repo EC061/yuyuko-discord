@@ -7,9 +7,11 @@ mod wows;
 use auth_vault::{ApiResponseEnvelope, AuthVault};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
-use tauri_plugin_window_state::StateFlags;
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use wows::{
     auto_detect_wows_dir, inspect_wows_dir, read_arena_file_with_retry, read_replay_header_file,
     reject_unc_or_device_path, validate_replay_path, ParsedArenaInfo, ReplayWatcherState, WowsPathStatus,
@@ -133,6 +135,37 @@ fn window_state_flags() -> StateFlags {
     StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
 }
 
+/// The window-state plugin only writes geometry to disk on a clean `RunEvent::Exit`. The process often
+/// ends without one: the NSIS installer force-closes a running app on a manual (re)install, Windows
+/// shutdown/logoff, a crash or Task Manager. Flush shortly after the user stops moving/resizing instead,
+/// so every relaunch reopens where the window last was.
+const GEOMETRY_FLUSH_DELAY: Duration = Duration::from_millis(750);
+
+fn schedule_geometry_flush(app: &AppHandle, generation: &Arc<AtomicU64>) {
+    let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = generation.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(GEOMETRY_FLUSH_DELAY).await;
+        if generation.load(Ordering::SeqCst) != mine {
+            return; // superseded by a later move/resize
+        }
+        // Save on the main thread: the plugin holds its cache lock while querying the window, and its
+        // move/resize handlers take the same lock on the main thread, so saving from here could deadlock.
+        let main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(window) = main.get_webview_window("main") else { return };
+            // Never persist the hidden pre-reveal window or a minimized one (its position is off-screen).
+            if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+                return;
+            }
+            if let Err(e) = main.save_window_state(window_state_flags()) {
+                eprintln!("Failed to persist window geometry: {e}");
+            }
+        });
+    });
+}
+
 /// Safety net for the hidden-at-startup main window: if the frontend fails before it can reveal itself
 /// (e.g. a crash during module load), show the window anyway so the app never appears to "not open".
 const REVEAL_FALLBACK: Duration = Duration::from_secs(5);
@@ -209,6 +242,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
+                let generation = Arc::new(AtomicU64::new(0));
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+                        schedule_geometry_flush(&handle, &generation);
+                    }
+                });
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(REVEAL_FALLBACK).await;
                     if !window.is_visible().unwrap_or(true) {
