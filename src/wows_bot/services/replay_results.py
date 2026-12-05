@@ -943,6 +943,11 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 # Domination base capture / defense points (the legacy fields above stay 0 there).
                 "cp_capture_points": opt_float("cp_capture_points", float(MAX_CAPTURE_POINTS)),
                 "cp_dropped_points": opt_float("cp_dropped_points", float(MAX_CAPTURE_POINTS)),
+                # A present-but-null cp column normalises to 0.0 (kept for fingerprint stability); flag it
+                # so it never counts as a proven zero for the neutral objectives rule.
+                "cp_objectives_null": any(
+                    f in indices and row[indices[f]] is None for f in ("cp_capture_points", "cp_dropped_points")
+                ),
                 "first_ships_spotted_by_ship": opt_int("first_ships_spotted_by_ship", MAX_PLAYERS),
                 "first_ships_spotted_by_plane": opt_int("first_ships_spotted_by_plane", MAX_PLAYERS),
                 "tpds_spotted": opt_int("tpds_spotted", MAX_TPDS_SPOTTED),

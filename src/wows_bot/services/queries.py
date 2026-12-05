@@ -498,7 +498,9 @@ class QueryService:
         else:
             clamped_days = max(1, min(RECENT_MAX_DAYS, days))
             target_date = (today_utc - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
-        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, target_date)
+        # Retention floor: even before pruning catches up, never compare against a >60-day-old baseline.
+        floor_date = (today_utc - timedelta(days=RECENT_MAX_DAYS)).strftime("%Y-%m-%d")
+        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, target_date, min_date=floor_date)
         if baseline is None:
             return None
 

@@ -27,7 +27,10 @@ MAX_SERIES_BUCKETS = 160
 # Owner-scoped AI attribution: summaries are generated shortly after a battle, but may be regenerated
 # later; battles that started up to this long before the window are considered.
 AI_ATTRIBUTION_LOOKBACK = 7 * DAY
-OWNER_MATCH_SCAN_CAP = 2000
+# Aggregates (KPIs, rating trend, AI attribution) walk the full requested history in keyset pages;
+# this ceiling only guards against pathological accounts and is reported as `truncated`.
+AGGREGATE_SCAN_CAP = 200_000
+AGGREGATE_PAGE = 500
 
 
 # ------------------------------------------------------------------ cache
@@ -155,23 +158,55 @@ def _canonical_battle_key(realm: str, corr: str, coverage: dict[str, Any], playe
     return f"corr:{realm}:{corr}"
 
 
+class _OwnerScan:
+    """Iterate an owner's matches in `[since, until)`, newest first, in bounded keyset pages."""
+
+    def __init__(self, db: Any, columns: str, account_id: str, since: int, until: int,
+                 cap: int | None = None) -> None:
+        self.db, self.columns, self.account_id = db, columns, account_id
+        self.since, self.until = since, until
+        self.cap = AGGREGATE_SCAN_CAP if cap is None else cap
+        self.truncated = False
+
+    def __iter__(self) -> Any:
+        seen = 0
+        cursor: tuple[int, str] | None = None
+        while True:
+            cur_sql, cur_args = "", []
+            if cursor is not None:
+                cur_sql = " AND (started_at, id) < (?, ?)"
+                cur_args = [cursor[0], cursor[1]]
+            rows = self.db.query(
+                f"""SELECT {self.columns} FROM live_matches
+                    WHERE owner_account_id = ? AND started_at >= ? AND started_at < ?{cur_sql}
+                    ORDER BY started_at DESC, id DESC LIMIT ?""",
+                [self.account_id, self.since, self.until, *cur_args, AGGREGATE_PAGE],
+            )
+            for r in rows:
+                if seen >= self.cap:
+                    self.truncated = True
+                    return
+                seen += 1
+                yield r
+            if len(rows) < AGGREGATE_PAGE:
+                return
+            cursor = (int(rows[-1]["started_at"]), str(rows[-1]["id"]))
+
+
 def owner_ai_keys(db: Any, account_id: str, since: int, until: int) -> tuple[list[tuple[str, int]], bool]:
     """Deduplicated (battle_key, self account) pairs for the owner's matches started in [since, until).
 
-    Returns `(pairs, truncated)`; at most OWNER_MATCH_SCAN_CAP matches are scanned (newest first).
+    Returns `(pairs, truncated)`; scans the whole range in pages (up to AGGREGATE_SCAN_CAP matches).
     """
-    rows = db.query(
-        """
-        SELECT id, realm, correlation_key, coverage_json, players_json, shared_players_key IS NOT NULL AS has_shared
-        FROM live_matches WHERE owner_account_id = ? AND started_at >= ? AND started_at < ?
-        ORDER BY started_at DESC, id DESC LIMIT ?
-        """,
-        [account_id, since, until, OWNER_MATCH_SCAN_CAP + 1],
+    scan = _OwnerScan(
+        db,
+        "id, realm, started_at, correlation_key, coverage_json, players_json, "
+        "shared_players_key IS NOT NULL AS has_shared",
+        account_id, since, until,
     )
-    truncated = len(rows) > OWNER_MATCH_SCAN_CAP
     seen: set[tuple[str, int]] = set()
     out: list[tuple[str, int]] = []
-    for r in rows[:OWNER_MATCH_SCAN_CAP]:
+    for r in scan:
         players = _local_players(r["players_json"], bool(r["has_shared"]))
         me = next((p for p in players if p.get("is_self")), None)
         if not me or not me.get("account_id"):
@@ -182,7 +217,7 @@ def owner_ai_keys(db: Any, account_id: str, since: int, until: int) -> tuple[lis
         if pair not in seen:
             seen.add(pair)
             out.append(pair)
-    return out, truncated
+    return out, scan.truncated
 
 
 def _ai_rows(
@@ -534,20 +569,6 @@ def search_players(accounts_repo: Any, q: str, limit: int = 25) -> list[dict[str
     ]
 
 
-def _owner_match_rows(db: Any, account_id: str, since: int, until: int, cap: int) -> tuple[list[Any], bool]:
-    rows = db.query(
-        """
-        SELECT id, realm, correlation_key, map_display_name, map_name, status, outcome, started_at, coverage_json,
-               players_json, shared_players_key IS NOT NULL AS has_shared,
-               (SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared
-        FROM live_matches WHERE owner_account_id = ? AND started_at >= ? AND started_at < ?
-        ORDER BY started_at DESC, id DESC LIMIT ?
-        """,
-        [account_id, since, until, cap + 1],
-    )
-    return list(rows[:cap]), len(rows) > cap
-
-
 def classify_ai_row(row: Any, now: int) -> str | None:
     """Status as the summary route would present it right now.
 
@@ -612,12 +633,22 @@ def player_stats(
         raise KeyError(account_id)
     until = int(now if now is not None else time.time())
     since = 0 if window == ALL_WINDOW else until - WINDOWS[window]
-    rows, truncated = _owner_match_rows(db, account_id, since, until, OWNER_MATCH_SCAN_CAP)
     if window == ALL_WINDOW:
-        oldest = min((int(r["started_at"]) for r in rows), default=until - DAY)
+        first = db.query(
+            "SELECT MIN(started_at) AS t FROM live_matches WHERE owner_account_id = ? AND started_at < ?",
+            [account_id, until],
+        )[0]["t"]
+        oldest = int(first) if first is not None else until - DAY
         width = bucket_seconds(until - min(oldest, until - DAY))
     else:
         width = bucket_seconds(until - since)
+    rows = _OwnerScan(
+        db,
+        "id, realm, correlation_key, started_at, coverage_json, players_json, "
+        "shared_players_key IS NOT NULL AS has_shared, "
+        "(SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared",
+        account_id, since, until,
+    )
 
     battles = wins = known = replay = 0
     ratings: list[float] = []
@@ -718,7 +749,7 @@ def player_stats(
         "since": since,
         "until": until,
         "bucket_sec": width,
-        "truncated": truncated,
+        "truncated": rows.truncated,
         "battles": battles,
         "wins": wins,
         "known_outcomes": known,

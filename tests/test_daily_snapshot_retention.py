@@ -72,3 +72,18 @@ def test_prune_drops_old_days_and_rematerialises_delta_chain(tmp_path: Path) -> 
         assert repo.get_daily_snapshot_on_or_before("na", 1, "2026-03-21")["ships"] == _ints(_ships(21))
     finally:
         dbm.close()
+
+
+def test_on_or_before_lookup_respects_min_date(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "floor.db", compact_history=True).open()
+    repo = Repository(dbm)
+    try:
+        for i, day in enumerate(["2026-01-01", "2026-03-15", "2026-03-20"]):
+            repo.save_ship_snapshots("na", 1, _ships(i), last_battle_time=1, daily_snapshot_date=day)
+        get = repo.get_daily_snapshot_on_or_before
+        assert get("na", 1, "2026-03-11")["snapshot_date"] == "2026-01-01"  # unbounded (legacy)
+        assert get("na", 1, "2026-03-11", min_date="2026-03-11")["snapshot_date"] == "2026-03-15"
+        assert get("na", 1, "2026-03-18", min_date="2026-03-11")["snapshot_date"] == "2026-03-15"
+        assert get("na", 1, "2026-03-18", min_date="2026-04-01") is None
+    finally:
+        dbm.close()

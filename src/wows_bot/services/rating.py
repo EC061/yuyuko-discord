@@ -660,7 +660,11 @@ def lobby_objective_zero(replay_players: list[dict[str, Any]]) -> bool | None:
         fields = ("cp_capture_points", "capture_points", "cp_dropped_points", "dropped_capture_points")
         if any(_positive(row.get(f)) for f in fields):
             return False
-        if row.get("cp_capture_points") is None or row.get("cp_dropped_points") is None:
+        if (
+            row.get("cp_capture_points") is None
+            or row.get("cp_dropped_points") is None
+            or row.get("cp_objectives_null")
+        ):
             known = False
     return True if known else None
 

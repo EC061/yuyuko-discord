@@ -40,6 +40,17 @@ def test_match_list_range_cursor_and_counts(tmp_path: Path) -> None:
         assert [m["id"] for m in page2] == ["t1", "edge"]
         assert client.get("/api/v1/radar/matches?before_started=1", headers=h).status_code == 422
 
+        # Unfiltered first page + cursor continuation walks every row exactly once despite ties.
+        walked: list[str] = []
+        url = "/api/v1/radar/matches?limit=2"
+        while True:
+            page = client.get(url, headers=h).json()["matches"]
+            walked += [m["id"] for m in page]
+            if len(page) < 2:
+                break
+            url = f"/api/v1/radar/matches?limit=2&before_started={page[-1]['started_at']}&before_id={page[-1]['id']}"
+        assert walked == ["today", "t3", "t2", "t1", "edge", "old"]
+
         bounds = [NOW - 365 * DAY, NOW - 30 * DAY, NOW - 7 * DAY, NOW - DAY]
         r = client.get(f"/api/v1/radar/matches/counts?bounds={','.join(map(str, bounds))}", headers=h)
         assert r.status_code == 200

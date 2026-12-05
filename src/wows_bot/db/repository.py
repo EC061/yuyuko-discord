@@ -701,16 +701,25 @@ class Repository:
 
     @staticmethod
     def _read_daily_snapshot(
-        conn: Any, realm: str, account_id: int, target_date: str, *, month_start: str | None = None,
+        conn: Any,
+        realm: str,
+        account_id: int,
+        target_date: str,
+        *,
+        month_start: str | None = None,
+        min_date: str | None = None,
     ) -> dict[str, Any] | None:
         if month_start is None:
+            # Newest snapshot on/before the target, else the earliest one; never older than `min_date`.
             target = """
                 COALESCE(
-                    (SELECT MAX(snapshot_date) FROM daily_snapshots WHERE realm = ?1 AND account_id = ?2 AND snapshot_date <= ?3),
-                    (SELECT MIN(snapshot_date) FROM daily_snapshots WHERE realm = ?1 AND account_id = ?2)
+                    (SELECT MAX(snapshot_date) FROM daily_snapshots
+                     WHERE realm = ?1 AND account_id = ?2 AND snapshot_date <= ?3 AND snapshot_date >= ?4),
+                    (SELECT MIN(snapshot_date) FROM daily_snapshots
+                     WHERE realm = ?1 AND account_id = ?2 AND snapshot_date >= ?4)
                 )
             """
-            params = [realm, account_id, target_date]
+            params = [realm, account_id, target_date, min_date or ""]
         else:
             target = """
                 (SELECT MAX(snapshot_date) FROM daily_snapshots
@@ -750,9 +759,9 @@ class Repository:
         }
 
     def get_daily_snapshot_on_or_before(
-        self, realm: Realm, account_id: int, target_date: str
+        self, realm: Realm, account_id: int, target_date: str, *, min_date: str | None = None
     ) -> dict[str, Any] | None:
-        result = self._read_daily_snapshot(self.db, realm, account_id, target_date)
+        result = self._read_daily_snapshot(self.db, realm, account_id, target_date, min_date=min_date)
         if result is not None:
             result["ships"] = {int(k): v for k, v in result["ships"].items()}
         return result

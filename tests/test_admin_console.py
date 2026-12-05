@@ -746,3 +746,24 @@ def test_whatif_validation_overflow_and_quota(tmp_path: Path) -> None:
         assert client.post("/api/v1/admin/rating/whatif", headers=h, json=good).status_code == 200
     finally:
         dbm.close()
+
+
+def test_aggregates_walk_full_history_in_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from wows_bot.services import admin_stats
+    from wows_bot.services.admin_stats import player_stats
+
+    monkeypatch.setattr(admin_stats, "AGGREGATE_PAGE", 2)
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        acc = container.accounts
+        u = acc.create_email_account(email="pg@example.com", password_hash="h", display_name="P", is_approved=True,
+                                     email_verified=True)
+        for i in range(5):  # includes a tie on started_at across a page boundary
+            acc.save_live_match(_pm(u.id, f"m{i}", NOW - 100 - (i // 2) * 10, rating=5.0 + i, win=True, ship=1))
+        st = player_stats(acc, u.id, window="all", ai_scope="prod", now=NOW)
+        assert st["battles"] == 5 and st["truncated"] is False
+        monkeypatch.setattr(admin_stats, "AGGREGATE_SCAN_CAP", 3)
+        capped = player_stats(acc, u.id, window="all", ai_scope="prod", now=NOW)
+        assert capped["battles"] == 3 and capped["truncated"] is True
+    finally:
+        dbm.close()

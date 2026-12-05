@@ -1935,18 +1935,7 @@ class AccountsRepository:
         """Owner's matches, newest first. `since`/`until` bound `started_at` half-open `[since, until)`;
         `(before_started, before_id)` is a keyset cursor (ordered by `started_at DESC, id DESC`)."""
         lim = max(1, min(100, limit))
-        ranged = since is not None or until is not None or before_started is not None
-        if not ranged:
-            rows = self.db.query(
-                f"""
-                SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
-                WHERE owner_account_id = ?
-                ORDER BY started_at DESC, created_at DESC
-                LIMIT ?
-                """,
-                [owner_account_id, lim],
-            )
-            return [self._decode_live_match(r) for r in rows]
+        # One total order for every page (first or continued), so ties on started_at never skip rows.
         where = ["owner_account_id = ?"]
         args: list[Any] = [owner_account_id]
         if since is not None:
@@ -1956,8 +1945,8 @@ class AccountsRepository:
             where.append("started_at < ?")
             args.append(int(until))
         if before_started is not None:
-            where.append("(started_at < ? OR (started_at = ? AND id < ?))")
-            args.extend([int(before_started), int(before_started), str(before_id or "")])
+            where.append("(started_at, id) < (?, ?)")
+            args.extend([int(before_started), str(before_id or "")])
         rows = self.db.query(
             f"""
             SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
