@@ -1424,8 +1424,10 @@ def optimize_acquisition(
     )
     bf_sid = int((golden_cfg.get("exhaustion_branch") or {}).get("ship_id") or 3539941073)
     rem_bf_ships = 0 if bf_sid in working_owned else 1
-    # New Jersey BF (Battle Forged branch) is still a crate target once both pools are complete.
-    any_ships_remaining = total_rem_after_scrub > 0 or rem_golden_ships > 0 or rem_bf_ships > 0
+    any_ships_remaining = total_rem_after_scrub > 0 or rem_golden_ships > 0
+    # Only New Jersey BF left: the route scorer can't value Battle Forged odds (Santa / Golden / BF pity),
+    # so the plan never buys crates for it alone; the desktop shows the New Jersey BF calculator instead.
+    bf_only_remaining = not any_ships_remaining and rem_bf_ships > 0
 
     def _cash_bundles_sorted(container_id: str) -> list[dict[str, Any]]:
         out = []
@@ -1987,6 +1989,7 @@ def optimize_acquisition(
             "expected_regular_ships": plan_exp_regular,
             "expected_golden_ships": plan_exp_golden,
             "expected_total_ships": plan_exp_total,
+            "bf_only_remaining": bf_only_remaining,
             "purchase_breakdown": winner_breakdown,
             "route_comparisons": route_comparisons,
         }

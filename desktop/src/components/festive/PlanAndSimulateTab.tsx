@@ -2026,6 +2026,14 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                 )}
               </div>
 
+              {planStep5?.bf_only_remaining && (
+                <div className="card p-3 text-xs text-[var(--text-secondary)]" data-testid="plan-bf-only-note">
+                  {zh
+                    ? "圣诞船池与金箱池均已集齐，只剩新泽西 BF（战火锻造补给箱）。方案不会为它自动购买补给箱，请到「船池」查看新泽西 BF 计算器估算所需金箱。"
+                    : "Santa and Golden pools are complete; only New Jersey BF (Battle Forged) is left. The plan doesn't buy crates for it alone. See the New Jersey BF calculator in the Ship Pool tab."}
+                </div>
+              )}
+
               {/* Golden Gift outlook + expected end result (hidden while the plan is stale or re-simulating) */}
               {!isPlanStale && !simBusy && planView.totalBoxes > 0 && simResult && (
                 <PlanGoldenOutlookCard

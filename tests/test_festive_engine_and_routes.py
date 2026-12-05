@@ -150,7 +150,8 @@ def test_proportional_rollover_currency_and_deterministic_simulation() -> None:
     all_santa_ids = {
         int(s["ship_id"]) for pk in ("common", "uncommon", "rare") for s in catalog["santa_pools"][pk]
     } | all_golden_ids
-    # Only New Jersey BF left: it is still a crate target, so a funded plan buys crates for it.
+    # Only New Jersey BF left: the plan buys nothing for it alone (scorer can't value Battle Forged
+    # odds) and flags it, so the desktop points to the New Jersey BF calculator.
     opt_bf_only = optimize_acquisition(
         catalog,
         owned_ship_ids=all_santa_ids,
@@ -158,9 +159,9 @@ def test_proportional_rollover_currency_and_deterministic_simulation() -> None:
         currency="USD",
         payment_path="real_money",
     )
-    bf_boxes = opt_bf_only["steps"][4]["recommended_boxes"]
-    assert bf_boxes["santas_mega_gift"] + bf_boxes["santas_ultra_gift"] > 0
-    assert 0 < opt_bf_only["steps"][4]["expected_golden_ships"] <= 1
+    assert opt_bf_only["ledger"]["upfront_cash_minor"] == 0
+    assert opt_bf_only["steps"][4]["bf_only_remaining"] is True
+    assert opt_bf_only["steps"][4]["recommended_boxes"]["santas_mega_gift"] == 0
 
     opt_done = optimize_acquisition(
         catalog,
@@ -170,6 +171,7 @@ def test_proportional_rollover_currency_and_deterministic_simulation() -> None:
         payment_path="real_money",
     )
     assert opt_done["ledger"]["upfront_cash_minor"] == 0
+    assert opt_done["steps"][4]["bf_only_remaining"] is False
     assert opt_done["steps"][4]["recommended_boxes"]["santas_mega_gift"] == 0
     assert opt_done["steps"][4]["recommended_boxes"]["santas_ultra_gift"] == 0
 
