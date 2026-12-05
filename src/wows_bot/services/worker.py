@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 
 from loguru import logger
@@ -12,6 +15,7 @@ from wows_bot.config import Settings
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import Repository
 from wows_bot.services.events import EventBus
+from wows_bot.services.llm_summary import LLMSummaryService
 from wows_bot.services.poller import PollerService, ShipsStatsLagError
 from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
@@ -22,7 +26,7 @@ LivenessFn = Callable[[], bool]
 
 
 class WorkerRunner:
-    """Consumes Honker's wows_poll, wows_match, wows_render, and wows_postgame queues."""
+    """Consumes Honker's wows_poll, wows_match, wows_render, wows_postgame and wows_ai_summary queues."""
 
     def __init__(
         self,
@@ -35,6 +39,7 @@ class WorkerRunner:
         accounts_repo: AccountsRepository | None = None,
         radar: RadarService | None = None,
         events: EventBus | None = None,
+        llm_summary: LLMSummaryService | None = None,
     ) -> None:
         self.settings = settings
         self.repo = repo
@@ -45,8 +50,12 @@ class WorkerRunner:
         self.accounts_repo = accounts_repo
         self.radar = radar
         self.events = events
+        self.llm_summary = llm_summary
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
+        self._ai_jobs: set[asyncio.Task] = set()
+        # Unique per process so honker never treats another replica's/restart's delivery as ours.
+        self._ai_worker_id = f"ai-summary-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
 
     def is_healthy(self) -> bool:
         return bool(self._tasks) and all(not t.done() for t in self._tasks)
@@ -68,6 +77,18 @@ class WorkerRunner:
                     name="worker-postgame",
                 )
             )
+        if (
+            self.llm_summary is not None
+            and self.llm_summary.enabled
+            and self.accounts_repo is not None
+            and self.repo.dbm.ai_summary_queue is not None
+        ):
+            self._tasks.append(
+                asyncio.create_task(
+                    self._supervise("worker-ai-summary", self._consume_ai_summary_queue),
+                    name="worker-ai-summary",
+                )
+            )
         logger.info("Started {} supervised background Honker worker tasks", len(self._tasks))
 
     async def stop(self) -> None:
@@ -77,6 +98,12 @@ class WorkerRunner:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+        # Cancelled AI jobs are left un-acked: honker redelivers them and the next delivery takes over.
+        for t in list(self._ai_jobs):
+            t.cancel()
+        if self._ai_jobs:
+            await asyncio.gather(*self._ai_jobs, return_exceptions=True)
+        self._ai_jobs.clear()
 
     async def _supervise(self, name: str, fn: Callable[[], Awaitable[None]]) -> None:
         while not self._stop.is_set():
@@ -308,6 +335,81 @@ class WorkerRunner:
             except Exception as exc:
                 logger.warning("postgame job #{} failed ({}): {}", job.id, type(exc).__name__, exc)
                 job.retry(20, type(exc).__name__)
+
+    async def _consume_ai_summary_queue(self) -> None:
+        q = self.repo.dbm.ai_summary_queue
+        assert q is not None and self.llm_summary is not None
+        slots = asyncio.Semaphore(max(1, int(self.settings.llm_max_concurrency)))
+        while not self._stop.is_set():
+            await slots.acquire()  # only claim a job when there is capacity to run it
+            # A unique honker owner per claim: with one shared id, a stale delivery's ack/heartbeat
+            # would also act on a redelivery of the same job claimed by this process.
+            owner = f"{self._ai_worker_id}-{uuid.uuid4().hex[:8]}"
+            try:
+                job = await asyncio.to_thread(q.claim_one, owner)
+            except BaseException:
+                slots.release()
+                raise
+            if job is None:
+                slots.release()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+                continue
+            task = asyncio.create_task(self._run_ai_summary_job(job, slots), name=f"ai-summary-job-{job.id}")
+            self._ai_jobs.add(task)
+            task.add_done_callback(self._ai_jobs.discard)
+
+    async def _run_ai_summary_job(self, job: object, slots: asyncio.Semaphore) -> None:
+        assert self.llm_summary is not None
+        lost = asyncio.Event()
+
+        async def _heartbeat() -> None:
+            # Keep honker visibility short (so a crash redelivers quickly, while the DB execution lease is
+            # still live) but extended for as long as this delivery runs; stop if ownership is lost.
+            while True:
+                try:
+                    ok = await asyncio.to_thread(job.heartbeat, 60)  # type: ignore[attr-defined]
+                except Exception as exc:
+                    logger.warning("ai summary job heartbeat failed: {}", exc)
+                    ok = True
+                if not ok:
+                    lost.set()
+                    return
+                await asyncio.sleep(20)
+
+        hb = asyncio.create_task(_heartbeat())
+        run = asyncio.create_task(
+            self.llm_summary.run_queued_job(
+                job.payload or {},  # type: ignore[attr-defined]
+                accounts_repo=self.accounts_repo,
+                events=self.events,
+                attempt=int(job.attempts or 1),  # type: ignore[attr-defined]
+                max_attempts=int(job.max_attempts or 1),  # type: ignore[attr-defined]
+            )
+        )
+        lost_wait = asyncio.create_task(lost.wait())
+        try:
+            done, _ = await asyncio.wait({run, lost_wait}, return_when=asyncio.FIRST_COMPLETED)
+            if run not in done:
+                run.cancel()
+                logger.warning("ai summary job #{} lost its honker claim; abandoning this delivery", job.id)  # type: ignore[attr-defined]
+                return
+            try:
+                action, delay = run.result()
+            except Exception as exc:
+                logger.warning("ai summary job #{} failed ({}): {}", job.id, type(exc).__name__, exc)  # type: ignore[attr-defined]
+                await asyncio.to_thread(job.retry, 30, type(exc).__name__)  # type: ignore[attr-defined]
+                return
+            if action == "retry":
+                await asyncio.to_thread(job.retry, int(delay), "transient_llm")  # type: ignore[attr-defined]
+            else:
+                await asyncio.to_thread(job.ack)  # type: ignore[attr-defined]
+        finally:
+            for t in (hb, lost_wait, run):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(hb, lost_wait, run, return_exceptions=True)
+            slots.release()
 
     async def _consume_render_queue(self) -> None:
         q = self.repo.dbm.render_queue

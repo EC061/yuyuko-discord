@@ -2394,89 +2394,85 @@ class AccountsRepository:
         steals a live pending lease. The previous `summary_json` is kept so a failed regenerate can
         restore it via `restore_ai_summary_ready`.
         """
+        with self.db.transaction() as tx:
+            return self._claim_ai_summary_tx(
+                tx,
+                deployment_scope=deployment_scope,
+                battle_key=battle_key,
+                subject_account_db_id=subject_account_db_id,
+                lang=lang,
+                input_revision=input_revision,
+                model_id=model_id,
+                prompt_version=prompt_version,
+                schema_version=schema_version,
+                lease_token=lease_token,
+                lease_ttl_seconds=lease_ttl_seconds,
+                force=force,
+                audit_account_id=audit_account_id,
+                audit_detail=audit_detail,
+            )
+
+    def _claim_ai_summary_tx(
+        self,
+        tx: Any,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+        lease_ttl_seconds: int,
+        force: bool,
+        audit_account_id: str | None,
+        audit_detail: dict[str, Any] | None,
+    ) -> tuple[bool, dict[str, Any] | None]:
         now = int(time.time())
         expires = now + max(15, int(lease_ttl_seconds))
-        with self.db.transaction() as tx:
-            rows = tx.query(
-                """
-                SELECT status, lease_token, lease_expires_at, generator_kind, summary_json, created_at, updated_at
-                FROM match_ai_summaries
-                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
-                  AND lang = ? AND input_revision = ? AND model_id = ?
-                  AND prompt_version = ? AND schema_version = ?
-                LIMIT 1
-                """,
-                [
-                    deployment_scope,
-                    battle_key,
-                    int(subject_account_db_id),
-                    lang,
-                    input_revision,
-                    model_id,
-                    prompt_version,
-                    int(schema_version),
-                ],
-            )
-            if rows:
-                r = rows[0]
-                st = str(r["status"])
-                exp = int(r["lease_expires_at"] or 0)
-                if st == "pending" and exp > now:
-                    return False, {
-                        "status": st,
-                        "generator_kind": r["generator_kind"],
-                        "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
-                    }
-                kept_llm = r["generator_kind"] == "llm" and bool(r["summary_json"])
-                if not force and st == "pending" and kept_llm:
-                    tx.execute(
-                        """
-                        UPDATE match_ai_summaries
-                        SET status = 'ready', lease_token = NULL, lease_expires_at = NULL, updated_at = ?
-                        WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
-                          AND lang = ? AND input_revision = ? AND model_id = ?
-                          AND prompt_version = ? AND schema_version = ?
-                        """,
-                        [
-                            now,
-                            deployment_scope,
-                            battle_key,
-                            int(subject_account_db_id),
-                            lang,
-                            input_revision,
-                            model_id,
-                            prompt_version,
-                            int(schema_version),
-                        ],
-                    )
-                    return False, {
-                        "status": "ready",
-                        "generator_kind": "llm",
-                        "summary": json.loads(r["summary_json"]),
-                    }
-                if not force and st == "ready" and r["generator_kind"] == "llm":
-                    return False, {
-                        "status": st,
-                        "generator_kind": r["generator_kind"],
-                        "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
-                    }
-                if not force and st == "failed_cooldown" and exp > now:
-                    return False, {
-                        "status": st,
-                        "generator_kind": r["generator_kind"],
-                        "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
-                    }
+        rows = tx.query(
+            """
+            SELECT status, lease_token, lease_expires_at, generator_kind, summary_json, created_at, updated_at
+            FROM match_ai_summaries
+            WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+              AND lang = ? AND input_revision = ? AND model_id = ?
+              AND prompt_version = ? AND schema_version = ?
+            LIMIT 1
+            """,
+            [
+                deployment_scope,
+                battle_key,
+                int(subject_account_db_id),
+                lang,
+                input_revision,
+                model_id,
+                prompt_version,
+                int(schema_version),
+            ],
+        )
+        if rows:
+            r = rows[0]
+            st = str(r["status"])
+            exp = int(r["lease_expires_at"] or 0)
+            if st == "pending" and exp > now:
+                return False, {
+                    "status": st,
+                    "generator_kind": r["generator_kind"],
+                    "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+                }
+            kept_llm = r["generator_kind"] == "llm" and bool(r["summary_json"])
+            if not force and st == "pending" and kept_llm:
                 tx.execute(
                     """
                     UPDATE match_ai_summaries
-                    SET status = 'pending', lease_token = ?, lease_expires_at = ?, updated_at = ?
+                    SET status = 'ready', lease_token = NULL, lease_expires_at = NULL, updated_at = ?
                     WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
                       AND lang = ? AND input_revision = ? AND model_id = ?
                       AND prompt_version = ? AND schema_version = ?
                     """,
                     [
-                        lease_token,
-                        expires,
                         now,
                         deployment_scope,
                         battle_key,
@@ -2488,20 +2484,35 @@ class AccountsRepository:
                         int(schema_version),
                     ],
                 )
-                if force and audit_account_id:
-                    self._write_audit_tx(tx, audit_account_id, "ai_summary_regenerated", audit_detail or {}, now)
-                return True, None
-
+                return False, {
+                    "status": "ready",
+                    "generator_kind": "llm",
+                    "summary": json.loads(r["summary_json"]),
+                }
+            if not force and st == "ready" and r["generator_kind"] == "llm":
+                return False, {
+                    "status": st,
+                    "generator_kind": r["generator_kind"],
+                    "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+                }
+            if not force and st == "failed_cooldown" and exp > now:
+                return False, {
+                    "status": st,
+                    "generator_kind": r["generator_kind"],
+                    "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+                }
             tx.execute(
                 """
-                INSERT INTO match_ai_summaries (
-                    deployment_scope, battle_key, subject_account_db_id, lang, input_revision,
-                    model_id, prompt_version, schema_version, status, lease_token, lease_expires_at,
-                    created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                UPDATE match_ai_summaries
+                SET status = 'pending', lease_token = ?, lease_expires_at = ?, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
                 """,
                 [
+                    lease_token,
+                    expires,
+                    now,
                     deployment_scope,
                     battle_key,
                     int(subject_account_db_id),
@@ -2510,15 +2521,197 @@ class AccountsRepository:
                     model_id,
                     prompt_version,
                     int(schema_version),
-                    lease_token,
-                    expires,
-                    now,
-                    now,
                 ],
             )
             if force and audit_account_id:
                 self._write_audit_tx(tx, audit_account_id, "ai_summary_regenerated", audit_detail or {}, now)
             return True, None
+
+        tx.execute(
+            """
+            INSERT INTO match_ai_summaries (
+                deployment_scope, battle_key, subject_account_db_id, lang, input_revision,
+                model_id, prompt_version, schema_version, status, lease_token, lease_expires_at,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+            """,
+            [
+                deployment_scope,
+                battle_key,
+                int(subject_account_db_id),
+                lang,
+                input_revision,
+                model_id,
+                prompt_version,
+                int(schema_version),
+                lease_token,
+                expires,
+                now,
+                now,
+            ],
+        )
+        if force and audit_account_id:
+            self._write_audit_tx(tx, audit_account_id, "ai_summary_regenerated", audit_detail or {}, now)
+        return True, None
+
+    def find_active_ai_summary_job(
+        self,
+        *,
+        deployment_scope: str,
+        battle_keys: list[str],
+        subject_account_db_id: int,
+        lang: str,
+        tx: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """A live pending job for this player & battle under any alias key / revision / prompt / model."""
+        keys = [k for k in dict.fromkeys(battle_keys) if k]
+        if not keys:
+            return None
+        rows = (tx or self.db).query(
+            f"""
+            SELECT battle_key, input_revision, model_id, prompt_version, schema_version, generator_kind,
+                   summary_json, lease_expires_at
+            FROM match_ai_summaries
+            WHERE deployment_scope = ? AND battle_key IN ({",".join("?" for _ in keys)})
+              AND subject_account_db_id = ? AND lang = ? AND status = 'pending' AND lease_expires_at > ?
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            [deployment_scope, *keys, int(subject_account_db_id), lang, int(time.time())],
+        )
+        if not rows:
+            return None
+        r = rows[0]
+        return {
+            "status": "pending",
+            "battle_key": str(r["battle_key"]),
+            "input_revision": str(r["input_revision"]),
+            "model_id": str(r["model_id"]),
+            "prompt_version": str(r["prompt_version"]),
+            "schema_version": int(r["schema_version"]),
+            "generator_kind": r["generator_kind"],
+            "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+            "lease_expires_at": int(r["lease_expires_at"] or 0),
+        }
+
+    def claim_and_enqueue_ai_summary_job(
+        self,
+        *,
+        queue: Any,
+        payload: dict[str, Any],
+        alias_battle_keys: list[str],
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+        lease_ttl_seconds: int,
+        force: bool = False,
+        audit_account_id: str | None = None,
+        audit_detail: dict[str, Any] | None = None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Claim the summary row and enqueue its durable job in ONE transaction.
+
+        Refuses (returns the live row) while any alias key / revision already has a live pending job,
+        so a replay attach or a new prompt version never starts a second generation for the same player.
+        """
+        with self.db.transaction() as tx:
+            active = self.find_active_ai_summary_job(
+                deployment_scope=deployment_scope,
+                battle_keys=[battle_key, *alias_battle_keys],
+                subject_account_db_id=subject_account_db_id,
+                lang=lang,
+                tx=tx,
+            )
+            if active is not None:
+                return False, active
+            claimed, existing = self._claim_ai_summary_tx(
+                tx,
+                deployment_scope=deployment_scope,
+                battle_key=battle_key,
+                subject_account_db_id=subject_account_db_id,
+                lang=lang,
+                input_revision=input_revision,
+                model_id=model_id,
+                prompt_version=prompt_version,
+                schema_version=schema_version,
+                lease_token=lease_token,
+                lease_ttl_seconds=lease_ttl_seconds,
+                force=force,
+                audit_account_id=audit_account_id,
+                audit_detail=audit_detail,
+            )
+            if claimed and queue is not None:
+                queue.enqueue(payload, tx=tx)
+            return claimed, existing
+
+    def takeover_ai_summary_lease(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        request_token: str,
+        exec_token: str,
+        lease_ttl_seconds: int,
+        deadline_at: int,
+    ) -> str:
+        """Fence a queue delivery: swap in this delivery's `exec_token` (= `request_token:<suffix>`).
+
+        The request stays recoverable until `deadline_at` even if an earlier delivery's lease lapsed: as
+        long as the row is still pending under this request's token (nobody re-claimed it), the delivery
+        takes it over. Any earlier delivery loses its token, so its publish / restore / release / cooldown
+        writes become no-ops.
+
+        Returns `"ok"` (full execution lease granted), `"late"` (taken over with a short lease because a
+        full call no longer fits before the deadline: the caller must settle the row now) or `"gone"`
+        (published, settled or re-claimed by a newer request).
+        """
+        now = int(time.time())
+        expires = now + max(15, int(lease_ttl_seconds))
+        result = "ok"
+        if expires > int(deadline_at):
+            expires, result = now + 15, "late"
+        prefix = f"{request_token}:"
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                UPDATE match_ai_summaries
+                SET lease_token = ?, lease_expires_at = ?, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                  AND status = 'pending'
+                  AND (lease_token = ? OR substr(lease_token, 1, ?) = ?)
+                """,
+                [
+                    exec_token,
+                    expires,
+                    now,
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    request_token,
+                    len(prefix),
+                    prefix,
+                ],
+            )
+            return result if int(tx.query("SELECT changes() AS c")[0]["c"]) == 1 else "gone"
 
     def publish_ai_summary(
         self,

@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -859,6 +859,47 @@ MIGRATION_V15_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_daily_snapshots_date ON daily_snapshots(snapshot_date, realm, account_id)",
 )
 
+# AI reviews are shared across prod and the staging replica (one scope, see llm_summary.AI_SUMMARY_SCOPE).
+# Fold finished staging reviews into the shared scope; staging rows stay (additive) but are no longer read.
+# A prod row with the same key that holds no LLM review (cooldown / expired or released pending) takes the
+# staging review; prod reviews and live prod leases are never touched.
+_V16_STAGING_MATCH = """
+      FROM match_ai_summaries st
+     WHERE st.deployment_scope <> 'prod' AND st.status = 'ready' AND st.generator_kind = 'llm'
+       AND st.summary_json IS NOT NULL
+       AND st.battle_key = match_ai_summaries.battle_key
+       AND st.subject_account_db_id = match_ai_summaries.subject_account_db_id
+       AND st.lang = match_ai_summaries.lang AND st.input_revision = match_ai_summaries.input_revision
+       AND st.model_id = match_ai_summaries.model_id AND st.prompt_version = match_ai_summaries.prompt_version
+       AND st.schema_version = match_ai_summaries.schema_version
+     ORDER BY st.updated_at DESC LIMIT 1
+"""
+MIGRATION_V16_SQL: tuple[str, ...] = (
+    f"""
+    UPDATE match_ai_summaries
+       SET status = 'ready', lease_token = NULL, lease_expires_at = NULL, generator_kind = 'llm',
+           summary_json = (SELECT st.summary_json {_V16_STAGING_MATCH}),
+           updated_at = (SELECT st.updated_at {_V16_STAGING_MATCH})
+     WHERE deployment_scope = 'prod'
+       AND NOT (generator_kind = 'llm' AND summary_json IS NOT NULL)
+       AND NOT (status = 'pending' AND COALESCE(lease_expires_at, 0) > CAST(strftime('%s', 'now') AS INTEGER))
+       AND EXISTS (SELECT 1 {_V16_STAGING_MATCH})
+    """,
+    """
+    INSERT OR IGNORE INTO match_ai_summaries (
+        deployment_scope, battle_key, subject_account_db_id, lang, input_revision, model_id,
+        prompt_version, schema_version, status, lease_token, lease_expires_at, generator_kind,
+        summary_json, created_at, updated_at
+    )
+    SELECT 'prod', battle_key, subject_account_db_id, lang, input_revision, model_id,
+           prompt_version, schema_version, status, NULL, NULL, generator_kind,
+           summary_json, created_at, updated_at
+      FROM match_ai_summaries
+     WHERE deployment_scope <> 'prod' AND status = 'ready' AND generator_kind = 'llm'
+       AND summary_json IS NOT NULL
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -875,6 +916,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     13: MIGRATION_V13_SQL,
     14: MIGRATION_V14_SQL,
     15: MIGRATION_V15_SQL,
+    16: MIGRATION_V16_SQL,
 }
 
 
@@ -927,7 +969,7 @@ class DatabaseManager:
         self.match_queue = self._db.queue("wows_match", visibility_timeout_s=120, max_attempts=6)
         self.render_queue = self._db.queue("wows_render", visibility_timeout_s=180, max_attempts=5)
         self.postgame_queue = self._db.queue("wows_postgame", visibility_timeout_s=90, max_attempts=40)
-        self.ai_summary_queue = self._db.queue("wows_ai_summary", visibility_timeout_s=120, max_attempts=3)
+        self.ai_summary_queue = self._db.queue("wows_ai_summary", visibility_timeout_s=120, max_attempts=4)
         return self
 
     def _pre_open_backup_if_needed(self) -> None:

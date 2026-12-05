@@ -167,6 +167,9 @@ class Settings(BaseSettings):
     llm_model: str = "qwen3.8-flash-next"
     llm_timeout_seconds: float = Field(default=180.0, ge=5.0, le=300.0)
     llm_job_max_age_seconds: int = Field(default=300, ge=30, le=3600)
+    # Wall-clock budget of one queued AI review (queue wait + transient retries + LLM call). Keep the
+    # desktop client's pending-poll window (PostGameSpotlight MAX_POLL_ATTEMPTS) at least this long.
+    llm_job_deadline_seconds: int = Field(default=600, ge=120, le=3600)
     llm_max_concurrency: int = Field(default=1, ge=1, le=8)
     llm_temperature: float = Field(default=0.6, ge=0.0, le=1.5)
     llm_reasoning_effort: Literal["default", "none", "low", "medium", "high"] = "default"

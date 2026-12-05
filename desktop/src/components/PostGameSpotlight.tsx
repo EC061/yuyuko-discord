@@ -39,7 +39,9 @@ import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "..
 
 const HERO_TAGS = new Set<TagId>(["mvp", "svp", "xp_ace"]);
 const POLL_DELAY_MS = 3500;
-const MAX_POLL_ATTEMPTS = 65; // ~227s (> 180s cold-start LLM timeout + 30s lease buffer)
+// ~630s: covers the server's queued-review deadline (LLM_JOB_DEADLINE_SECONDS, default 600s = queue wait
+// + transient retries + 180s LLM call), so a pending review is never abandoned before the server settles it.
+const MAX_POLL_ATTEMPTS = 180;
 
 export interface SummaryReadySignal {
   match_id: string;
@@ -410,6 +412,7 @@ function SpotlightCard({
     const targetMatch = matchId;
     const targetAccount = p.account_id;
     const targetLang = lang;
+    let settled = false;
     (async () => {
       try {
         const res = await getPlayerPostGameSummary(targetMatch, targetAccount, targetLang);
@@ -422,6 +425,7 @@ function SpotlightCard({
           return;
         }
         if (hasDisplayableReview(res.body)) {
+          settled = true;
           setAiByLang((prev) => ({ ...prev, [targetLang]: res.body }));
           setReviewView("ai");
           setAiLoading(false);
@@ -430,6 +434,7 @@ function SpotlightCard({
           setAiError(null);
           setRegenState((st) => (st === "running" ? null : st));
         } else if (isLlmUnavailableResponse(res.body)) {
+          settled = true;
           setAiByLang((prev) => {
             const next = { ...prev };
             delete next[targetLang];
@@ -441,6 +446,11 @@ function SpotlightCard({
         }
       } catch {
         // ignore transient fetch errors
+      } finally {
+        // This handler bumped reqGenRef, which stops the pending poll loop: if the push did not
+        // settle the card (fetch error, still pending on this replica, ...), restart polling so it
+        // is not left on the skeleton until the safety-net timeout.
+        if (!settled && !cancelled && reqGenRef.current === gen) setPollNonce((n) => n + 1);
       }
     })();
     return () => {

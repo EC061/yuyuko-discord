@@ -239,7 +239,7 @@ describe("PostGameSpotlight AI Review", () => {
       ok: true,
       body: mkResp({ status: "pending", generator_kind: "none", summary: null }),
     });
-    // Exhaust all 65 poll attempts + 1 pending Refresh GET, then resolve ready on the resumed poll
+    // Exhaust all 180 poll attempts + 1 pending Refresh GET, then resolve ready on the resumed poll
     render(
       <SquadSpotlight
         title="Spotlight"
@@ -259,9 +259,9 @@ describe("PostGameSpotlight AI Review", () => {
       fireEvent.click(screen.getByTestId("spotlight-ai-review-SelfPlayer"));
     });
 
-    // Advance past 65 poll attempts so timeout triggers
+    // Advance past 180 poll attempts so timeout triggers
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(66 * 3600);
+      await vi.advanceTimersByTimeAsync(181 * 3600);
     });
     expect(screen.getByText("Refresh")).toBeTruthy();
 
