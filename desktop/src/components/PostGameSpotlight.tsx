@@ -181,19 +181,33 @@ function MiniStat({
   /** Native tooltip, e.g. the average the value is compared with. */
   valueTitle?: string;
 }) {
+  // With a breakdown popover the average goes into the popover: a native title inside the hover trigger
+  // would stack a second (browser) tooltip on top of it.
+  const title = breakdown ? undefined : valueTitle;
   const shown = valueColor ? (
-    <span style={{ color: valueColor }} title={valueTitle}>
+    <span style={{ color: valueColor }} title={title}>
       {value}
     </span>
   ) : (
-    <span title={valueTitle}>{value}</span>
+    <span title={title}>{value}</span>
   );
+  const popover =
+    breakdown && valueTitle ? (
+      <>
+        {breakdown}
+        <div className="mt-1.5 pt-1.5 border-t border-[var(--border-color)] text-[11px] text-[var(--text-muted)] num">
+          {valueTitle}
+        </div>
+      </>
+    ) : (
+      breakdown
+    );
   return (
     <div className={`min-w-0 ${className ?? ""}`}>
       <div className="text-[11px] text-[var(--text-muted)] truncate">{label}</div>
       <div className="text-[12px] font-semibold num text-[var(--text-primary)] truncate flex items-baseline gap-1">
         {breakdown ? (
-          <StatHover content={breakdown} ariaLabel={`${label} ${typeof value === "string" ? value : ""}`.trim()} testId={testId}>
+          <StatHover content={popover} ariaLabel={`${label} ${typeof value === "string" ? value : ""}`.trim()} testId={testId}>
             {shown}
           </StatHover>
         ) : (
@@ -722,10 +736,10 @@ function SpotlightCard({
   const baselines = statBaselines(p);
   const kRatio = killsRatio(p.actual_frags, baselines.frags);
   /** Tooltip: the average this value is coloured against, plus the ratio (colour is never the only cue). */
-  const avgTitle = (actual: number | null | undefined, avg: number | null, decimals = false) =>
+  const avgTitle = (actual: number | null | undefined, avg: number | null, decimals = false, withRatio = true) =>
     avgTooltip(
       avg !== null ? `${zh ? "平均" : "Avg"} ${decimals ? avg.toFixed(2) : formatCompactNumber(Math.round(avg))}` : null,
-      avg !== null && actual !== null && actual !== undefined ? actual / avg : null
+      withRatio && avg !== null && actual !== null && actual !== undefined ? actual / avg : null
     );
 
   return (
@@ -880,7 +894,7 @@ function SpotlightCard({
               label={zh ? "击杀" : "Kills"}
               value={String(p.actual_frags ?? "-")}
               valueColor={statRatioColor(kRatio, 1)}
-              valueTitle={avgTitle(p.actual_frags, baselines.frags, true)}
+              valueTitle={avgTitle(p.actual_frags, baselines.frags, true, false)}
             />
             <MiniStat
               label={zh ? "点亮" : "Spot"}

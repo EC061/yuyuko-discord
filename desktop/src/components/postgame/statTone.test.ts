@@ -48,6 +48,8 @@ describe("statBaselines", () => {
     expect(b.damage).toBeNull();
     expect(b.spotting).toBeNull();
     expect(b.potential).toBeNull();
+    expect(b.frags).toBeNull();
+    expect(b.xpRatio).toBeNull();
   });
 });
 
