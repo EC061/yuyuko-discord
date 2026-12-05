@@ -167,9 +167,12 @@ function nowClock(): string {
   return d.toISOString().slice(0, 19).replace("T", " ");
 }
 
-/** A battle still being played (unsupported modes are flagged at ingest but are still the live battle). */
-function isRealtimeMatch(m: LiveMatch): boolean {
-  return m.status === "live" || m.status === "unsupported_mode";
+/**
+ * Results are in: the battle on the radar is definitely over. Status alone can't say "still playing":
+ * the server marks a match `post_pending` seconds into the battle once Stage 2 finishes.
+ */
+function isFinishedMatch(m: LiveMatch): boolean {
+  return m.status === "completed" || m.status === "partial" || m.coverage?.result_source === "replay";
 }
 
 export const App: React.FC = () => {
@@ -235,15 +238,27 @@ export const App: React.FC = () => {
     setLogs((prev) => [{ time: nowClock(), message }, ...prev].slice(0, 80));
   }, []);
 
+  /** Take the battle off the radar (it's over) and make it the post-game selection. */
+  const retireLiveMatch = useCallback((m: LiveMatch) => {
+    endedLiveIdsRef.current.add(m.id);
+    setLiveMatch((cur) => (cur && cur.id === m.id ? null : cur));
+    setActiveMatch((cur) => mergeMatchPreferReplay(cur && cur.id === m.id ? cur : null, m));
+  }, []);
+
   const handleReplayMatchUpgraded = useCallback((updated: LiveMatch) => {
     setActiveMatch((cur) => (cur && cur.id === updated.id ? mergeMatchPreferReplay(cur, updated) : cur));
-    setLiveMatch((cur) => (cur && cur.id === updated.id ? mergeMatchPreferReplay(cur, updated) : cur));
+    const live = liveMatchRef.current;
+    if (live && live.id === updated.id && isFinishedMatch(updated)) {
+      retireLiveMatch(mergeMatchPreferReplay(live, updated));
+    } else {
+      setLiveMatch((cur) => (cur && cur.id === updated.id ? mergeMatchPreferReplay(cur, updated) : cur));
+    }
     updateHistories((prev) => projectMatchIntoHistory(prev, updated));
   }, []);
 
   const isAnotherBattleLive = useCallback((matchId: string) => {
     const cur = liveMatchRef.current;
-    return Boolean(cur && cur.status === "live" && cur.id !== matchId);
+    return Boolean(cur && cur.id !== matchId);
   }, []);
 
   const replayAttach = useReplayAttach({
@@ -402,7 +417,11 @@ export const App: React.FC = () => {
         ingested = res.body.match;
         const m = res.body.match;
         replayAttachRef.current.registerMatch(m);
-        if (!skipPostgame && isRealtimeMatch(m) && !endedLiveIdsRef.current.has(m.id)) {
+        if (skipPostgame) {
+          // An opened replay file is never a live battle, even though the server marks it unsupported_mode.
+          endedLiveIdsRef.current.add(m.id);
+        }
+        if (!skipPostgame && !isFinishedMatch(m) && !endedLiveIdsRef.current.has(m.id)) {
           // A battle in progress: radar only. The post-game selection is left alone.
           liveMatchIdRef.current = m.id;
           setLiveMatch((cur) => mergeMatchPreferReplay(cur, m));
@@ -574,16 +593,18 @@ export const App: React.FC = () => {
             liveMatchRef.current && liveMatchRef.current.id === ev.match.id ? liveMatchRef.current : null;
           const prevMatchForId =
             activeMatchRef.current && activeMatchRef.current.id === ev.match.id ? activeMatchRef.current : prevLive;
-          const stillLive = isRealtimeMatch(ev.match) && !endedLiveIdsRef.current.has(ev.match.id);
-          if (prevLive && !stillLive) {
-            // The battle on the radar just ended: it moves to post-game and the radar clears.
-            endedLiveIdsRef.current.add(ev.match.id);
-            setLiveMatch((cur) => (cur && cur.id === ev.match.id ? null : cur));
-            setActiveMatch(mergeMatchPreferReplay(prevLive, ev.match));
+          if (prevLive && isFinishedMatch(ev.match)) {
+            // Results for the battle on the radar: it's over, so it moves to post-game and the radar clears.
+            retireLiveMatch(mergeMatchPreferReplay(prevLive, ev.match));
           } else {
+            const adoptable =
+              ev.match.id === liveMatchIdRef.current &&
+              !endedLiveIdsRef.current.has(ev.match.id) &&
+              !isFinishedMatch(ev.match);
             setLiveMatch((cur) => {
               if (cur) return cur.id === ev.match.id ? mergeMatchPreferReplay(cur, ev.match) : cur;
-              return stillLive && ev.type !== "postgame.updated" ? ev.match : cur;
+              // Only the battle this client ingested as live may (re)appear on the radar.
+              return adoptable ? ev.match : cur;
             });
             setActiveMatch((cur) => (cur && cur.id === ev.match.id ? mergeMatchPreferReplay(cur, ev.match) : cur));
           }
@@ -605,7 +626,9 @@ export const App: React.FC = () => {
             }
             // Auto-switch from Live Radar to Post-Game once per match only when the match actually
             // finished (completed/partial or our own player resolved), never on 1 stray lagged opponent.
-            const curMatch = prevLive ?? activeMatchRef.current;
+            // Never pull the user off the radar while a different battle is being played.
+            const otherBattleLive = Boolean(liveMatchRef.current && liveMatchRef.current.id !== ev.match.id);
+            const curMatch = otherBattleLive ? null : (prevLive ?? activeMatchRef.current);
             const selfResolved = (ev.match.players || []).some(
               (p: any) => p.is_self && (p.post_status === "exact" || p.post_status === "diluted")
             );
@@ -712,7 +735,8 @@ export const App: React.FC = () => {
             setLiveMatch((m) => (m && m.id === cur.id ? null : m));
             return;
           }
-          if (cur.status === "completed" || cur.status === "partial") {
+          if (isFinishedMatch(cur)) {
+            retireLiveMatch(cur);
             return;
           }
           const nowMs = Date.now();
@@ -731,9 +755,7 @@ export const App: React.FC = () => {
               : "Battle ended; switched to Post-Game and checking stats..."
           );
           // The battle is over: it leaves the radar and becomes the post-game selection.
-          endedLiveIdsRef.current.add(cur.id);
-          setLiveMatch((m) => (m && m.id === cur.id ? null : m));
-          setActiveMatch((m) => mergeMatchPreferReplay(m && m.id === cur.id ? m : null, cur));
+          retireLiveMatch(cur);
           if (autoSwitchedPostgameMatchIdRef.current !== cur.id) {
             autoSwitchedPostgameMatchIdRef.current = cur.id;
             setTab("postgame");
