@@ -223,6 +223,16 @@ describe("Spotlight stat hover breakdowns", () => {
     expect(screen.getByTitle("Avg 1.00").style.color).toBe("rgb(0, 166, 153)");
   });
 
+  it("cards are subgrid rows without layout containment so stats and reviews line up across the squad", () => {
+    renderCard(mkPlayer());
+    const card = screen.getByTestId("spotlight-card-SelfPlayer");
+    expect(card.className).toContain("grid-rows-subgrid");
+    expect(card.className).toContain("row-span-2");
+    // container-type (Tailwind `@container`) implies layout containment, which disables subgrid.
+    expect(card.className.split(/\s+/)).not.toContain("@container");
+    expect(card.parentElement!.className).toContain("grid-rows-[auto_auto]");
+  });
+
   it("hover opens after a short delay; stats never open the rating drawer but the rating does", () => {
     vi.useFakeTimers();
     const onOpen = renderCard(mkPlayer());

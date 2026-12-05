@@ -744,7 +744,10 @@ function SpotlightCard({
 
   return (
     <div
-      className="@container card overflow-hidden grid grid-rows-subgrid row-span-2 animate-in min-w-0"
+      // No `@container` here: container-type implies layout containment, which turns a subgrid back into an
+      // independent grid (CSS Grid 2), so the stats / review rows would stop lining up across cards.
+      data-testid={`spotlight-card-${p.nickname}`}
+      className="card overflow-hidden grid grid-rows-subgrid row-span-2 animate-in min-w-0"
       style={p.is_self ? { boxShadow: "inset 2px 0 0 var(--accent)" } : undefined}
     >
       {/* Top clickable stats area (sibling to review footer so nested buttons never collide with card click/keydown) */}
@@ -758,7 +761,7 @@ function SpotlightCard({
             : undefined
         }
         data-testid={`spotlight-why-${p.nickname}`}
-        className={`p-3.5 flex flex-col gap-2.5 min-w-0 transition-colors ${showFooter ? "" : "row-span-2"} ${
+        className={`@container p-3.5 flex flex-col gap-2.5 min-w-0 transition-colors ${showFooter ? "" : "row-span-2"} ${
           resolved ? "cursor-pointer hover:bg-[color-mix(in_srgb,var(--bg-subtle)_45%,transparent)]" : ""
         }`}
       >
@@ -881,7 +884,7 @@ function SpotlightCard({
 
         {/* Compact stats grid (includes uploader XP & credits neutrally when present) */}
         {exact && (
-          <div className="grid grid-cols-2 @[260px]:grid-cols-4 gap-x-3 gap-y-1.5 py-2 border-t border-[var(--border-color)] min-w-0">
+          <div className="grid grid-cols-2 @[232px]:grid-cols-4 gap-x-3 gap-y-1.5 py-2 border-t border-[var(--border-color)] min-w-0">
             <MiniStat
               label={zh ? "伤害" : "DMG"}
               value={formatCompactNumber(p.actual_damage)}
@@ -956,7 +959,7 @@ function SpotlightCard({
                       sub={`${zh ? "净" : "net"} ${formatCompactNumber(p.earned_credits)}`}
                       breakdown={creditsBreakdown(earned, zh, p.earned_source_names)}
                       testId={`stat-credits-${p.nickname}`}
-                      className="@[260px]:col-span-2"
+                      className="@[232px]:col-span-2"
                     />
                   ) : (
                     <MiniStat label={zh ? "银币" : "Credits"} value={formatCompactNumber(p.earned_credits)} />
