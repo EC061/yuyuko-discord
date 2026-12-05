@@ -233,7 +233,7 @@ describe("ParityViews tab isolation", () => {
     fireEvent.change(screen.getByLabelText("Custom days"), { target: { value: "999" } });
     fireEvent.click(searchButton());
 
-    await screen.findByText(/between 1 and 365/);
+    await screen.findByText(/between 1 and 60/);
     expect(apiMock.mock.calls.length).toBe(callsBefore);
   });
 

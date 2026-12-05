@@ -121,6 +121,12 @@ class WorkerRunner:
             except Exception as exc:
                 logger.warning("Rating baseline refresh failed: {}", exc)
             try:
+                pruned = await asyncio.to_thread(self.repo.prune_daily_snapshots)
+                if pruned:
+                    logger.info("Pruned {} daily snapshots past retention", pruned)
+            except Exception as exc:
+                logger.warning("Daily snapshot pruning failed: {}", exc)
+            try:
                 await asyncio.wait_for(self._stop.wait(), timeout=6 * 3600)
             except TimeoutError:
                 continue

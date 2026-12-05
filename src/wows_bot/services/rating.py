@@ -639,6 +639,32 @@ def _competition_ranks(scores: dict[int, float]) -> dict[int, int]:
     return {acc: first_pos[v] for acc, v in scores.items()}
 
 
+def _positive(v: Any) -> bool:
+    try:
+        return v is not None and float(v) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def lobby_objective_zero(replay_players: list[dict[str, Any]]) -> bool | None:
+    """True only when the replay proves nobody in the lobby earned capture or defence points.
+
+    Any positive observation (AFK rows included) -> False. Domination `cp_*` fields are the only
+    trustworthy zeroes (the legacy fields are synthesised as 0 when a build omits them), so if any
+    row lacks them and nothing is positive the answer is unknown (None) and no override applies.
+    """
+    if not replay_players:
+        return None
+    known = True
+    for row in replay_players:
+        fields = ("cp_capture_points", "capture_points", "cp_dropped_points", "dropped_capture_points")
+        if any(_positive(row.get(f)) for f in fields):
+            return False
+        if row.get("cp_capture_points") is None or row.get("cp_dropped_points") is None:
+            known = False
+    return True if known else None
+
+
 def compute_match_xp_context(
     replay_players: list[dict[str, Any]],
     *,
@@ -693,6 +719,7 @@ def compute_match_xp_context(
         "max_tier": max(tiers) if tiers else None,
         "match_top_tier": max(tiers) if tiers else None,
         "short_game": 0 < duration_sec < V2_SHORT_GAME_SEC,
+        "lobby_objective_zero": lobby_objective_zero(replay_players),
     }
 
 
@@ -875,6 +902,11 @@ def rate_actual_match_v2(
         ratios["A"] = max(1.0, ratios["A"])
     if not tier_a and ship_type in _V2_OBJECTIVE_REWARD_ONLY_CLASSES:
         ratios["O"] = max(1.0, ratios["O"])
+    # Nobody in the lobby earned objective points (no-cap mode, early end...): the expectation is
+    # zero, so zero is normal rather than a 0x failure.
+    objective_neutral = ctx.get("lobby_objective_zero") is True and obj_units <= 0
+    if objective_neutral:
+        ratios["O"] = 1.0
 
     weights = v2_effective_weights(
         weights,
@@ -926,6 +958,7 @@ def rate_actual_match_v2(
             "ratio": round(ratios[k], 3),
             "weight": round(weights[k], 4),
             "contribution": round(weights[k] * ratios[k], 4),
+            **({"neutral_reason": "no_lobby_objectives"} if k == "O" and objective_neutral else {}),
         }
         for k in V2_FACTOR_KEYS
         if k in ratios and weights[k] > 0

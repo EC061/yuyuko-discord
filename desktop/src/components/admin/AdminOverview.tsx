@@ -3,7 +3,7 @@ import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContai
 import { chartTooltipStyle, seriesColors } from "../../lib/chartStyle";
 import { useTheme } from "../../lib/themes";
 import type { AdminOverviewKpis, AdminOverviewResponse, AdminWindow, Lang } from "../../types";
-import { errorText, fmtBytes, fmtPct, PanelState, utcDayLabel, type AdminCall } from "./adminShared";
+import { adminWindowOptions, bucketWord, errorText, fmtBytes, fmtPct, PanelState, utcDayLabel, type AdminCall } from "./adminShared";
 
 type Direction = "up_good" | "down_good" | "neutral";
 
@@ -91,23 +91,23 @@ export function AdminOverview({
   const scoped = Boolean(accountId);
 
   const kpis: KpiDef[] = useMemo(() => {
-    if (!k || !p || !data) return [];
+    if (!k || !data) return [];
     return [
       {
         key: "sessions",
         label: scoped ? (zh ? "会话活跃次数" : "Active sessions") : zh ? "活跃用户（会话）" : "Active users (sessions)",
         value: k.session_activity.toLocaleString(),
         cur: k.session_activity,
-        prev: p.session_activity,
+        prev: p?.session_activity ?? null,
         dir: "up_good",
       },
-      { key: "matches", label: zh ? "对局数" : "Matches", value: k.matches.toLocaleString(), cur: k.matches, prev: p.matches, dir: "up_good" },
+      { key: "matches", label: zh ? "对局数" : "Matches", value: k.matches.toLocaleString(), cur: k.matches, prev: p?.matches ?? null, dir: "up_good" },
       {
         key: "replay",
         label: zh ? "回放附加率" : "Replay attach rate",
         value: fmtPct(k.replay_attach_rate),
         cur: k.replay_attach_rate,
-        prev: p.replay_attach_rate,
+        prev: p?.replay_attach_rate ?? null,
         dir: "up_good",
         pct: true,
         note: zh ? `${k.replay_matches}/${k.finished_matches} 局` : `${k.replay_matches}/${k.finished_matches} games`,
@@ -117,7 +117,7 @@ export function AdminOverview({
         label: zh ? "AI 复盘（LLM）" : "AI reviews (LLM)",
         value: k.ai_ready.toLocaleString(),
         cur: k.ai_ready,
-        prev: p.ai_ready,
+        prev: p?.ai_ready ?? null,
         dir: "up_good",
         note: zh ? `进行中 ${k.ai_pending}` : `${k.ai_pending} pending`,
       },
@@ -126,7 +126,7 @@ export function AdminOverview({
         label: zh ? "AI 回退占比（当前缓存）" : "AI fallback (cache state)",
         value: fmtPct(k.ai_fallback_state_ratio),
         cur: k.ai_fallback_state_ratio,
-        prev: p.ai_fallback_state_ratio,
+        prev: p?.ai_fallback_state_ratio ?? null,
         dir: "down_good",
         pct: true,
       },
@@ -145,7 +145,7 @@ export function AdminOverview({
             label: zh ? "新注册用户" : "New accounts",
             value: k.new_accounts.toLocaleString(),
             cur: k.new_accounts,
-            prev: p.new_accounts,
+            prev: p?.new_accounts ?? null,
             dir: "up_good",
             note: zh
               ? `WG 授权 ${data.wg_auth.active} · 7 天内到期 ${data.wg_auth.expiring_7d}`
@@ -159,16 +159,17 @@ export function AdminOverview({
     for (const d of data?.series ?? []) Object.keys(d.by_realm).forEach((r) => set.add(r));
     return [...set].sort();
   }, [data]);
+  const longSpan = data ? data.until - data.since > 330 * 86400 : false;
   const chartRows = useMemo(
     () =>
       (data?.series ?? []).map((d) => ({
-        label: utcDayLabel(d.day),
+        label: utcDayLabel(d.day, longSpan),
         ...Object.fromEntries(realms.map((r) => [r.toUpperCase(), d.by_realm[r] ?? 0])),
         attach: d.replay_attach_rate === null ? null : Math.round(d.replay_attach_rate * 1000) / 10,
         ai_ready: d.ai_ready,
         ai_failed: d.ai_failed,
       })),
-    [data, realms]
+    [data, realms, longSpan]
   );
   const colors = seriesColors(tokens);
   const tooltip = chartTooltipStyle(tokens);
@@ -177,11 +178,9 @@ export function AdminOverview({
   const noMatches = (data?.series ?? []).every((d) => d.matches === 0);
   const noAi = (data?.series ?? []).every((d) => d.ai_ready === 0 && d.ai_failed === 0);
 
-  const windows: Array<[AdminWindow, string]> = [
-    ["24h", "24h"],
-    ["7d", zh ? "7 天" : "7d"],
-    ["30d", zh ? "30 天" : "30d"],
-  ];
+  const windows = adminWindowOptions(zh);
+  const bucket = bucketWord(data?.bucket_sec, zh);
+  const hasPrevious = Boolean(p);
 
   return (
     <div className="space-y-3" data-testid="admin-overview">
@@ -196,18 +195,19 @@ export function AdminOverview({
               : "Whole platform"}
           {data && (
             <span className="ml-2">
-              · {zh ? "UTC 日期" : "UTC days"}
+              · {bucket.per}
+              {!data.kpis.previous && (zh ? " · 无对比周期" : " · no comparison period")}
             </span>
           )}
         </div>
-        <div className="ml-auto inline-flex rounded-[6px] border border-[var(--border-color)] overflow-hidden" role="group" aria-label={zh ? "时间范围" : "Time window"}>
+        <div className="ml-auto shrink-0 inline-flex rounded-[6px] border border-[var(--border-color)] overflow-hidden" role="group" aria-label={zh ? "时间范围" : "Time window"}>
           {windows.map(([id, label]) => (
             <button
               key={id}
               type="button"
               aria-pressed={win === id}
               onClick={() => setWin(id)}
-              className={`px-2.5 py-1 text-[12px] cursor-pointer ${
+              className={`px-2.5 py-1 text-[12px] whitespace-nowrap cursor-pointer ${
                 win === id ? "bg-[var(--bg-subtle)] font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)]"
               }`}
             >
@@ -227,7 +227,7 @@ export function AdminOverview({
             <div key={d.key} className="card p-3.5 flex flex-col gap-1 min-w-0" data-testid={`admin-kpi-${d.key}`}>
               <span className="meta truncate" title={d.label}>{d.label}</span>
               <span className="kpi-value num">{d.value}</span>
-              {d.cur !== null || d.prev !== null ? <Delta cur={d.cur} prev={d.prev} dir={d.dir} pct={d.pct} zh={zh} /> : null}
+              {hasPrevious && (d.cur !== null || d.prev !== null) ? <Delta cur={d.cur} prev={d.prev} dir={d.dir} pct={d.pct} zh={zh} /> : null}
               {d.note && <span className="text-[11px] text-[var(--text-muted)] truncate">{d.note}</span>}
             </div>
           ))}
@@ -237,7 +237,7 @@ export function AdminOverview({
       {data && (
         <div className={`grid grid-cols-1 lg:grid-cols-2 gap-3 ${loading ? "opacity-60" : ""}`}>
           <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-fig-realm">
-            <figcaption id="admin-fig-realm" className="text-[12px] font-semibold mb-2">{zh ? "每日对局（按服务器）" : "Matches per day by realm"}</figcaption>
+            <figcaption id="admin-fig-realm" className="text-[12px] font-semibold mb-2">{zh ? `${bucket.adj}对局（按服务器）` : `Matches ${bucket.adj} by realm`}</figcaption>
             {noMatches ? (
               <PanelState loading={false} error={null} empty zh={zh} onRetry={() => void load()} />
             ) : (
@@ -259,7 +259,7 @@ export function AdminOverview({
           </figure>
 
           <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-fig-attach">
-            <figcaption id="admin-fig-attach" className="text-[12px] font-semibold mb-2">{zh ? "每日回放附加率 (%)" : "Replay attach rate per day (%)"}</figcaption>
+            <figcaption id="admin-fig-attach" className="text-[12px] font-semibold mb-2">{zh ? `${bucket.adj}回放附加率 (%)` : `Replay attach rate ${bucket.adj} (%)`}</figcaption>
             {noMatches ? (
               <PanelState loading={false} error={null} empty zh={zh} onRetry={() => void load()} />
             ) : (
@@ -280,7 +280,7 @@ export function AdminOverview({
           {!scoped && (
             <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-fig-ai">
               <figcaption id="admin-fig-ai" className="text-[12px] font-semibold mb-2">
-                {zh ? "每日 AI 复盘（LLM 成功 vs 回退）" : "AI reviews per day (LLM vs fallback)"}
+                {zh ? `${bucket.adj} AI 复盘（LLM 成功 vs 回退）` : `AI reviews ${bucket.adj} (LLM vs fallback)`}
               </figcaption>
               {noAi ? (
                 <PanelState loading={false} error={null} empty zh={zh} onRetry={() => void load()} />

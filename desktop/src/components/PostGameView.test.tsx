@@ -4,6 +4,9 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
 import { PostGameView } from "./PostGameView";
+import { lobbyHadNoObjectives, normalizeBreakdownFactors } from "./PlayerBreakdownDrawer";
+import { computeHistoryBounds } from "../lib/historyGroups";
+import type { HistoryArchive } from "../lib/useHistoryArchive";
 
 afterEach(() => {
   cleanup();
@@ -167,7 +170,8 @@ function makeHistory(match: LiveMatch): MatchSummaryItem[] {
       map_name: match.map_name,
       map_display_name: match.map_display_name,
       match_group: match.match_group,
-      started_at: match.started_at,
+      // History rows default to "today" so they sit in the always-open group.
+      started_at: Math.floor(Date.now() / 1000) - 60,
       ended_at: match.ended_at,
       status: match.status,
       outcome: match.outcome,
@@ -336,7 +340,11 @@ describe("PostGameView responsive boards", () => {
 
     const drawer = document.getElementById("postgame-history-drawer") as HTMLElement;
     expect(drawer).not.toBeNull();
-    fireEvent.click(within(drawer).getByRole("button"));
+    const rows = within(drawer)
+      .getAllByRole("button")
+      .filter((b) => !b.hasAttribute("aria-expanded"));
+    expect(rows).toHaveLength(1);
+    fireEvent.click(rows[0]);
     expect(onSelectMatch).toHaveBeenCalledWith("match-1");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
@@ -876,5 +884,104 @@ describe("PostGameView history rating & replay regenerate", () => {
       />
     );
     expect(screen.queryByTestId("replay-regenerate-button")).toBeNull();
+  });
+});
+
+describe("PostGameView grouped history rail", () => {
+  function makeArchive(overrides: Partial<HistoryArchive> = {}): HistoryArchive {
+    return {
+      bounds: computeHistoryBounds(),
+      groups: {},
+      open: new Set(),
+      counts: [3, 0, 2, 1, 1],
+      toggle: vi.fn(),
+      reveal: vi.fn(),
+      loadMore: vi.fn(),
+      ...overrides,
+    };
+  }
+
+  it("shows today expanded and the older groups folded with server counts", () => {
+    const match = makeMatch(true);
+    const archive = makeArchive();
+    render(
+      <PostGameView lang="zh" match={null} history={makeHistory(match)} archive={archive}
+        onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    const rail = screen.getAllByTestId("history-group-today")[0].parentElement as HTMLElement;
+    expect(within(rail).getAllByRole("button").filter((b) => !b.hasAttribute("aria-expanded"))).toHaveLength(1);
+    const week = within(rail).getByTestId("history-group-toggle-week");
+    expect(week.getAttribute("aria-expanded")).toBe("false");
+    expect(week.textContent).toContain("过去一周");
+    expect(week.textContent).toContain("1");
+    expect(within(rail).queryByTestId("history-group-toggle-year")).toBeNull(); // count 0 -> hidden
+    expect(within(rail).getByTestId("history-group-toggle-older").textContent).toContain("3");
+    fireEvent.click(week);
+    expect(archive.toggle).toHaveBeenCalledWith("week");
+    expect(screen.getAllByText("7").length).toBeGreaterThan(0); // header total = sum of counts
+  });
+
+  it("renders loaded archive rows inside an open group and pages with load more", () => {
+    const match = makeMatch(true);
+    const archive = makeArchive();
+    const old: MatchSummaryItem = {
+      ...makeHistory(match)[0],
+      id: "old-1",
+      started_at: archive.bounds.todayStart - 2 * 86400,
+      self_actual_rating: 6.4,
+    };
+    const opened = makeArchive({
+      open: new Set(["week"]),
+      groups: { week: { items: [old], loading: false, loaded: true, hasMore: true, error: false } },
+    });
+    const onSelect = vi.fn();
+    render(
+      <PostGameView lang="en" match={null} history={makeHistory(match)} archive={opened}
+        onSelectMatch={onSelect} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    const group = screen.getAllByTestId("history-group-week")[0];
+    fireEvent.click(within(group).getByTestId("history-rating-old-1"));
+    expect(onSelect).toHaveBeenCalledWith("old-1");
+    fireEvent.click(within(group).getByTestId("history-load-more-week"));
+    expect(opened.loadMore).toHaveBeenCalledWith("week", undefined);
+  });
+
+  it("unfolds the group that holds the selected match", () => {
+    const match = { ...makeMatch(true), started_at: Math.floor(Date.now() / 1000) - 40 * 86400 };
+    const archive = makeArchive();
+    render(
+      <PostGameView lang="en" match={match} history={[]} archive={archive}
+        onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    expect(archive.reveal).toHaveBeenCalledWith("year");
+  });
+});
+
+describe("objective factor with no lobby captures", () => {
+  const objectives = (p: Partial<RadarPlayer>, lobby?: RadarPlayer[]) =>
+    normalizeBreakdownFactors(
+      makePlayer({
+        post_source: "replay",
+        actual_breakdown: { factors: [{ key: "O", weight: 0.06, ratio: 0, contribution: 0 }] },
+        ...p,
+      }),
+      lobby
+    )[0];
+
+  it("reads as normal when the server flags it or nobody in the lobby captured", () => {
+    expect(objectives({}).neutral).toBe(false);
+    const flagged = normalizeBreakdownFactors(
+      makePlayer({
+        actual_breakdown: {
+          factors: [{ key: "O", weight: 0.06, ratio: 1, contribution: 0.06, neutral_reason: "no_lobby_objectives" }],
+        },
+      })
+    )[0];
+    expect(flagged.neutral).toBe(true);
+    const zero = makePlayer({ actual_capture_points: 0, actual_dropped_capture_points: 0 });
+    expect(objectives({}, [zero, zero]).neutral).toBe(true);
+    expect(objectives({}, [zero, makePlayer({ actual_capture_points: 30, actual_dropped_capture_points: 0 })]).neutral).toBe(false);
+    expect(objectives({}, [zero, makePlayer({})]).neutral).toBe(false); // unknown telemetry
+    expect(lobbyHadNoObjectives([])).toBe(false);
   });
 });

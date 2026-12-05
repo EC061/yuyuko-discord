@@ -147,6 +147,8 @@ export interface ScoreFactorItem {
   score_contribution?: number;
   contribution?: number;
   raw?: Record<string, number | string | boolean | null>;
+  /** Set when the factor was scored neutral (1.0×) because it had no expectation, e.g. a lobby without captures. */
+  neutral_reason?: "no_lobby_objectives" | string;
 }
 
 export interface ActualBreakdownV2 {
@@ -566,7 +568,7 @@ export interface PostGameSummaryResponse {
 }
 
 // ---------------- Admin console analytics ----------------
-export type AdminWindow = "24h" | "7d" | "30d";
+export type AdminWindow = "24h" | "7d" | "30d" | "90d" | "365d" | "all";
 
 export interface AdminScope {
   account_id: string;
@@ -604,7 +606,10 @@ export interface AdminOverviewResponse {
   since: number;
   until: number;
   scope: AdminScope | null;
-  kpis: { current: AdminOverviewKpis; previous: AdminOverviewKpis };
+  /** Series bucket width in seconds: 86400 (daily) or a multiple of a week for long windows. */
+  bucket_sec?: number;
+  /** `previous` is null for the all-time window (no comparison period). */
+  kpis: { current: AdminOverviewKpis; previous: AdminOverviewKpis | null };
   series: AdminOverviewDay[];
   wg_auth: { active: number; expiring_7d: number };
   postgame_backlog: number;
@@ -642,6 +647,8 @@ export interface AdminPlayerStats {
   };
   bindings: Array<{ realm: string; account_id: number; nickname: string }>;
   window: AdminWindow;
+  /** Rating-trend bucket width in seconds (daily, or whole weeks for long windows). */
+  bucket_sec?: number;
   truncated: boolean;
   battles: number;
   wins: number;

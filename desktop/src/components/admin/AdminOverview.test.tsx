@@ -55,6 +55,23 @@ const ok = (body: AdminOverviewResponse): ApiEnvelope<AdminOverviewResponse> => 
 afterEach(() => cleanup());
 
 describe("AdminOverview", () => {
+  it("all-time window shows KPIs without deltas and weekly chart captions", async () => {
+    const call = vi.fn().mockResolvedValue(
+      ok(payload({ window: "all", bucket_sec: 7 * 86400, kpis: { current: kpis(), previous: null } }))
+    );
+    render(<AdminOverview lang="en" call={call as never} refreshNonce={0} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    await act(async () => {});
+    expect(call).toHaveBeenLastCalledWith("GET", "/api/v1/admin/stats/overview?window=all");
+    const matches = screen.getByTestId("admin-kpi-matches");
+    expect(within(matches).getByText("40")).toBeTruthy();
+    expect(matches.textContent).not.toContain("%");
+    expect(screen.getAllByTestId(/^admin-kpi-/)).toHaveLength(6);
+    expect(screen.getByRole("figure", { name: "Matches per week by realm" })).toBeTruthy();
+    for (const label of ["90d", "1y"]) expect(screen.getByRole("button", { name: label })).toBeTruthy();
+  });
+
   it("renders KPIs with direction-aware deltas, charts and health", async () => {
     const call = vi.fn().mockResolvedValue(ok(payload()));
     render(<AdminOverview lang="en" call={call as never} refreshNonce={0} />);

@@ -24,6 +24,8 @@ export interface PlayerBreakdownDrawerProps {
   mode: "pregame" | "postgame";
   lang: Lang;
   onClose: () => void;
+  /** Everyone in the match; lets older ratings show a capture-less lobby as neutral rather than 0×. */
+  lobbyPlayers?: RadarPlayer[];
 }
 
 interface NormalizedFactor {
@@ -35,6 +37,18 @@ interface NormalizedFactor {
   contribution: number;
   detailZh: string;
   detailEn: string;
+  /** No expectation for this factor in this match (e.g. nobody captured): zero is normal, not a failure. */
+  neutral: boolean;
+}
+
+/** True only when every player's capture/defence points are known and all zero. */
+export function lobbyHadNoObjectives(players: RadarPlayer[] | undefined): boolean {
+  if (!players || players.length === 0) return false;
+  return players.every((p) => {
+    const cap = p.actual_capture_points;
+    const def = p.actual_dropped_capture_points;
+    return typeof cap === "number" && typeof def === "number" && cap <= 0 && def <= 0;
+  });
 }
 
 const FACTOR_LABELS: Record<string, { canonical: string; zh: string; en: string }> = {
@@ -154,7 +168,7 @@ function buildFactorDetail(
   return { zh: "", en: "" };
 }
 
-export function normalizeBreakdownFactors(p: RadarPlayer): NormalizedFactor[] {
+export function normalizeBreakdownFactors(p: RadarPlayer, lobbyPlayers?: RadarPlayer[]): NormalizedFactor[] {
   const bd = p.actual_breakdown;
   const rawFactors = Array.isArray(bd?.factors) ? bd!.factors! : [];
   if (rawFactors.length === 0) return [];
@@ -174,6 +188,13 @@ export function normalizeBreakdownFactors(p: RadarPlayer): NormalizedFactor[] {
         numOrNull(f.contribution) ??
         (ratio !== null ? f.weight * ratio : 0);
       const detail = buildFactorDetail(meta.canonical, f, p, bd);
+      const neutral =
+        meta.canonical === "objectives" &&
+        (f.neutral_reason === "no_lobby_objectives" || ((ratio ?? 0) <= 0 && lobbyHadNoObjectives(lobbyPlayers)));
+      if (neutral) {
+        detail.zh = "本场无人占点 · 按正常表现计";
+        detail.en = "No one captured this match · counted as normal";
+      }
       return {
         canonicalKey: meta.canonical,
         labelZh: meta.zh,
@@ -183,6 +204,7 @@ export function normalizeBreakdownFactors(p: RadarPlayer): NormalizedFactor[] {
         contribution,
         detailZh: detail.zh,
         detailEn: detail.en,
+        neutral,
       };
     });
 }
@@ -212,6 +234,7 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
   mode,
   lang,
   onClose,
+  lobbyPlayers,
 }) => {
   const zh = lang === "zh";
   const [prFocus] = usePrFocus();
@@ -245,7 +268,7 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
     impactPr !== null && classicPr !== null && classicPr > 0 ? Math.round(impactPr - classicPr) : null;
   const showDivergence = prDiff !== null && Math.abs(prDiff) >= 300;
 
-  const factors = mode === "postgame" ? normalizeBreakdownFactors(player) : [];
+  const factors = mode === "postgame" ? normalizeBreakdownFactors(player, lobbyPlayers) : [];
   const bd = player.actual_breakdown;
 
   const divergenceTooltip =
@@ -410,10 +433,12 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
 
                   <div className="space-y-2.5">
                     {factors.map((f) => {
-                      const r = f.ratio ?? 0;
+                      // A neutral factor (no expectation this match) reads as "normal": bar at the 1.0× tick.
+                      const r = f.neutral ? Math.max(1, f.ratio ?? 0) : (f.ratio ?? 0);
                       const barPct = Math.max(2, Math.min(100, (r / 2.5) * 100));
-                      const barColor =
-                        r >= 1.35
+                      const barColor = f.neutral
+                        ? "var(--text-muted)"
+                        : r >= 1.35
                           ? "var(--success)"
                           : r >= 0.9
                             ? "var(--accent)"
@@ -431,8 +456,12 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
                             </div>
                             <div className="text-right num shrink-0 flex items-center gap-1.5">
                               {f.ratio !== null && (
-                                <span className="font-semibold" style={{ color: barColor }}>
-                                  {f.ratio.toFixed(2)}×
+                                <span
+                                  className="font-semibold"
+                                  style={{ color: barColor }}
+                                  data-testid={f.neutral ? `factor-neutral-${f.canonicalKey}` : undefined}
+                                >
+                                  {f.neutral && f.ratio <= 0 ? (zh ? "正常" : "Normal") : `${f.ratio.toFixed(2)}×`}
                                 </span>
                               )}
                               <span className="meta">

@@ -1922,17 +1922,75 @@ class AccountsRepository:
         rows = conn.query(f"SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches WHERE id = ?", [match_id])
         return self._decode_live_match(rows[0]) if rows else None
 
-    def list_live_matches_for_owner(self, owner_account_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+    def list_live_matches_for_owner(
+        self,
+        owner_account_id: str,
+        *,
+        limit: int = 30,
+        since: int | None = None,
+        until: int | None = None,
+        before_started: int | None = None,
+        before_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Owner's matches, newest first. `since`/`until` bound `started_at` half-open `[since, until)`;
+        `(before_started, before_id)` is a keyset cursor (ordered by `started_at DESC, id DESC`)."""
+        lim = max(1, min(100, limit))
+        ranged = since is not None or until is not None or before_started is not None
+        if not ranged:
+            rows = self.db.query(
+                f"""
+                SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
+                WHERE owner_account_id = ?
+                ORDER BY started_at DESC, created_at DESC
+                LIMIT ?
+                """,
+                [owner_account_id, lim],
+            )
+            return [self._decode_live_match(r) for r in rows]
+        where = ["owner_account_id = ?"]
+        args: list[Any] = [owner_account_id]
+        if since is not None:
+            where.append("started_at >= ?")
+            args.append(int(since))
+        if until is not None:
+            where.append("started_at < ?")
+            args.append(int(until))
+        if before_started is not None:
+            where.append("(started_at < ? OR (started_at = ? AND id < ?))")
+            args.extend([int(before_started), int(before_started), str(before_id or "")])
         rows = self.db.query(
             f"""
             SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
-            WHERE owner_account_id = ?
-            ORDER BY started_at DESC, created_at DESC
+            WHERE {" AND ".join(where)}
+            ORDER BY started_at DESC, id DESC
             LIMIT ?
             """,
-            [owner_account_id, max(1, min(100, limit))],
+            [*args, lim],
         )
         return [self._decode_live_match(r) for r in rows]
+
+    def count_live_matches_for_owner(self, owner_account_id: str, bounds: list[int]) -> list[int]:
+        """Counts for the half-open `started_at` ranges split by ascending `bounds`:
+        `(-inf, b0), [b0, b1), ..., [bn, +inf)` (len(bounds) + 1 values)."""
+        edges = [int(b) for b in bounds]
+        cases = []
+        args: list[Any] = []
+        lo: int | None = None
+        for hi in [*edges, None]:
+            cond = []
+            if lo is not None:
+                cond.append("started_at >= ?")
+                args.append(lo)
+            if hi is not None:
+                cond.append("started_at < ?")
+                args.append(hi)
+            cases.append(f"SUM(CASE WHEN {' AND '.join(cond) or '1'} THEN 1 ELSE 0 END) AS c{len(cases)}")
+            lo = hi
+        row = self.db.query(
+            f"SELECT {', '.join(cases)} FROM live_matches WHERE owner_account_id = ?",
+            [*args, owner_account_id],
+        )[0]
+        return [int(row[f"c{i}"] or 0) for i in range(len(cases))]
 
     def list_recent_live_matches_for_owner(
         self, owner_account_id: str, realm: str, *, since: int, until: int, tx: Any | None = None

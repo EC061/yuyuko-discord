@@ -294,7 +294,8 @@ async def test_periodic_maintenance_retains_player_and_match_history(dbm: Databa
     assert repo.get_tracked_account("na", 1) is not None
     assert repo.get_account_stats_cache("na", 1) is None
     assert dbm.db.query("SELECT fetched_at FROM wg_account_stats_cache") == [{"fetched_at": old}]
-    assert repo.get_daily_snapshot_on_or_before("na", 1, "2024-01-01") is not None
+    # Daily snapshots past the 60-day retention are pruned; per-battle history below is kept forever.
+    assert repo.get_daily_snapshot_on_or_before("na", 1, "2024-01-01") is None
     assert len(repo.get_match_group_with_records(1)["records"]) == 1
     assert accounts.get_live_match_for_owner("old-match", owner.id) is not None
     assert accounts.get_replay_results("roster", 1) == {}

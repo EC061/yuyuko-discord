@@ -91,6 +91,39 @@ def test_overview_counts_series_and_scope(tmp_path: Path) -> None:
         dbm.close()
 
 
+def test_overview_long_and_all_time_windows(tmp_path: Path) -> None:
+    client, container, dbm = _build_test_app(tmp_path)
+    try:
+        _admin, u1, _u2 = _seed(container)
+        container.accounts.save_live_match(_match(u1.id, "ancient", started=NOW - 400 * DAY))
+        year = compute_overview(container.accounts, window="365d", ai_scope="prod", wg_origin="prod", now=NOW)
+        assert year["bucket_sec"] == 7 * DAY and len(year["series"]) <= 160
+        assert year["kpis"]["current"]["matches"] == 6
+        assert sum(d["matches"] for d in year["series"]) == 6
+        assert year["kpis"]["previous"]["matches"] == 1  # the 400-day-old match
+
+        ov = compute_overview(container.accounts, window="all", ai_scope="prod", wg_origin="prod", now=NOW)
+        assert ov["kpis"]["previous"] is None
+        cur = ov["kpis"]["current"]
+        assert cur["matches"] == 7 and cur["ai_ready"] == 3
+        # Accounts are counted with no lower bound, independent of match history.
+        later = compute_overview(container.accounts, window="all", ai_scope="prod", wg_origin="prod",
+                                 now=int(time.time()) + 10)
+        assert later["kpis"]["current"]["new_accounts"] == 3
+        assert ov["since"] <= NOW - 400 * DAY and ov["bucket_sec"] >= 7 * DAY
+        assert sum(d["matches"] for d in ov["series"]) == 7 and len(ov["series"]) <= 160
+
+        quarter = compute_overview(container.accounts, window="90d", ai_scope="prod", wg_origin="prod", now=NOW)
+        assert quarter["bucket_sec"] == DAY and quarter["kpis"]["previous"] is not None
+
+        from wows_bot.services.admin_stats import player_stats
+
+        st = player_stats(container.accounts, u1.id, window="all", ai_scope="prod", now=NOW)
+        assert st["since"] == 0 and st["bucket_sec"] >= 7 * DAY
+    finally:
+        dbm.close()
+
+
 def test_overview_zero_denominators_and_half_open_window(tmp_path: Path) -> None:
     client, container, dbm = _build_test_app(tmp_path)
     try:
@@ -190,6 +223,8 @@ def test_overview_route_admin_only_scoped_and_no_store(tmp_path: Path) -> None:
         body = r.json()
         assert body["window"] == "30d" and body["health"]["process_local"] is True
         assert client.get("/api/v1/admin/stats/overview?window=1y", headers=admin_headers).status_code == 422
+        for w in ("90d", "365d", "all"):
+            assert client.get(f"/api/v1/admin/stats/overview?window={w}", headers=admin_headers).status_code == 200
         assert client.get("/api/v1/admin/stats/overview?account_id=nope", headers=admin_headers).status_code == 404
         scoped = client.get(f"/api/v1/admin/stats/overview?account_id={u1.id}", headers=admin_headers).json()
         assert scoped["scope"]["account_id"] == u1.id

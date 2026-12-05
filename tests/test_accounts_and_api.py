@@ -633,6 +633,14 @@ def test_admin_console_endpoints_session_revocation_deletion_and_invites(tmp_pat
         r_old = client.get("/api/v1/stats/recent?since_date=2020-01-01", headers=user_b_headers)
         assert r_old.status_code == 400
         assert r_old.json()["detail"] == "since_date_too_old"
+        # Recent stats reach back at most 60 days (daily snapshot retention).
+        d61 = (today_utc - timedelta(days=61)).strftime("%Y-%m-%d")
+        d60 = (today_utc - timedelta(days=60)).strftime("%Y-%m-%d")
+        r_61 = client.get(f"/api/v1/stats/recent?since_date={d61}", headers=user_b_headers)
+        assert r_61.status_code == 400 and r_61.json()["detail"] == "since_date_too_old"
+        assert client.get(f"/api/v1/stats/recent?since_date={d60}", headers=user_b_headers).status_code == 404
+        # Older clients sending 90/365 days still get a (clamped) answer rather than a 422.
+        assert client.get("/api/v1/stats/recent?days=365", headers=user_b_headers).status_code == 404
 
         # Create a Discord-linked user with real Discord bindings, then delete account:
         # verify ALL child rows are deleted while real Discord user_bindings survive!

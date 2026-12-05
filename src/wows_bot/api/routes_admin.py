@@ -55,7 +55,7 @@ def _health(container: ApiContainer) -> dict[str, Any]:
 @router.get("/stats/overview")
 async def admin_stats_overview(
     response: Response,
-    window: str = Query(default="7d", pattern="^(24h|7d|30d)$"),
+    window: str = Query(default="7d", pattern=admin_stats.WINDOW_PATTERN),
     account_id: str | None = Query(default=None, min_length=1, max_length=64),
     _: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
@@ -102,7 +102,7 @@ def _audit_view(container: ApiContainer, admin: AppAccount, target: str, view: s
 async def admin_player_stats(
     account_id: str,
     response: Response,
-    window: str = Query(default="30d", pattern="^(24h|7d|30d)$"),
+    window: str = Query(default="30d", pattern=admin_stats.WINDOW_PATTERN),
     admin: AppAccount = Depends(get_admin_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:

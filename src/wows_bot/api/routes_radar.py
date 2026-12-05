@@ -117,13 +117,42 @@ def _self_rating_summary(self_p: dict[str, Any] | None) -> tuple[float | None, s
     return rating, color if isinstance(color, str) and color else None
 
 
-@router.get("/matches")
-async def list_matches(
-    limit: int = Query(default=25, ge=1, le=100),
+@router.get("/matches/counts")
+async def count_matches(
+    bounds: str = Query(..., max_length=200, pattern=r"^\d{1,12}(,\d{1,12}){0,7}$"),
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    matches = await asyncio.to_thread(container.accounts.list_live_matches_for_owner, account.id, limit=limit)
+    """Match counts for the history rail's folded groups: ranges split by strictly ascending epoch `bounds`."""
+    edges = [int(b) for b in bounds.split(",")]
+    if any(b >= a for a, b in zip(edges[1:], edges, strict=False)):
+        raise HTTPException(status_code=422, detail="bounds_not_ascending")
+    counts = await asyncio.to_thread(container.accounts.count_live_matches_for_owner, account.id, edges)
+    return {"bounds": edges, "counts": counts}
+
+
+@router.get("/matches")
+async def list_matches(
+    limit: int = Query(default=25, ge=1, le=100),
+    since: int | None = Query(default=None, ge=0),
+    until: int | None = Query(default=None, ge=0),
+    before_started: int | None = Query(default=None, ge=0),
+    before_id: str | None = Query(default=None, max_length=64),
+    account: AppAccount = Depends(get_approved_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Owner's matches, newest first. Optional `[since, until)` range and `(before_started, before_id)` cursor."""
+    if (before_started is None) != (before_id is None):
+        raise HTTPException(status_code=422, detail="cursor_requires_both_fields")
+    matches = await asyncio.to_thread(
+        container.accounts.list_live_matches_for_owner,
+        account.id,
+        limit=limit,
+        since=since,
+        until=until,
+        before_started=before_started,
+        before_id=before_id,
+    )
     await asyncio.to_thread(container.radar.hydrate_teammate_replay_status, matches)
     # Strip heavy pre_ship_snapshot blobs from list summary view
     compact = []

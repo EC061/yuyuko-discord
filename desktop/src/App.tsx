@@ -38,6 +38,7 @@ import {
   type ThemePrefs,
 } from "./lib/themes";
 import { useAppUpdater } from "./lib/updater";
+import { useHistoryArchive } from "./lib/useHistoryArchive";
 import {
   bumpViewCacheSessionGen,
   clearAccountViewCache,
@@ -188,6 +189,27 @@ export const App: React.FC = () => {
 
   const [activeMatch, setActiveMatch] = useState<LiveMatch | null>(null);
   const [matchHistory, setMatchHistory] = useState<MatchSummaryItem[]>([]);
+  const archiveRequest = useCallback(
+    <T,>(path: string) => apiRequest<T>("GET", path) as Promise<{ ok: boolean; body: T }>,
+    []
+  );
+  const historyArchive = useHistoryArchive({
+    enabled: Boolean(account?.is_approved),
+    request: archiveRequest,
+    headKey: `${matchHistory[0]?.id ?? ""}:${matchHistory.length}`,
+  });
+  const archiveApplyRef = useRef(historyArchive.apply);
+  archiveApplyRef.current = historyArchive.apply;
+  /** Apply one list transform to the recent list and to loaded archive pages alike. */
+  const updateHistories = useCallback((fn: (items: MatchSummaryItem[]) => MatchSummaryItem[]) => {
+    setMatchHistory(fn);
+    archiveApplyRef.current(fn);
+  }, []);
+  const archiveResetRef = useRef(historyArchive.reset);
+  archiveResetRef.current = historyArchive.reset;
+  useEffect(() => {
+    archiveResetRef.current();
+  }, [account?.id]);
   const [lastArena, setLastArena] = useState<ParsedArenaInfo | null>(null);
   const [radarBusy, setRadarBusy] = useState(false);
   const [postPolling, setPostPolling] = useState(false);
@@ -207,7 +229,7 @@ export const App: React.FC = () => {
 
   const handleReplayMatchUpgraded = useCallback((updated: LiveMatch) => {
     setActiveMatch((cur) => (cur && cur.id === updated.id ? mergeMatchPreferReplay(cur, updated) : cur));
-    setMatchHistory((prev) => projectMatchIntoHistory(prev, updated));
+    updateHistories((prev) => projectMatchIntoHistory(prev, updated));
   }, []);
 
   const isAnotherBattleLive = useCallback((matchId: string) => {
@@ -483,7 +505,7 @@ export const App: React.FC = () => {
               },
             };
           });
-          setMatchHistory((prev) =>
+          updateHistories((prev) =>
             prev.map((item) =>
               item.id === ev.match_id && item.coverage?.result_source !== "replay"
                 ? {
@@ -531,7 +553,7 @@ export const App: React.FC = () => {
             if (ev.type === "postgame.updated" && ev.match.status !== "live") return cur;
             return ev.match;
           });
-          setMatchHistory((prev) => projectMatchIntoHistory(prev, ev.match));
+          updateHistories((prev) => projectMatchIntoHistory(prev, ev.match));
           replayAttachRef.current.registerMatch(ev.match);
           if (ev.type === "radar.completed") {
             pushLog(curLang === "zh" ? "数据获取成功，已开启后台 30 分钟战后追踪。" : "Match data ready; 30-min post-game tracker active.");
@@ -789,7 +811,7 @@ export const App: React.FC = () => {
     if (res.ok && res.body?.match) {
       const loaded = res.body.match;
       setActiveMatch((cur) => mergeMatchPreferReplay(cur, loaded));
-      setMatchHistory((prev) => projectMatchIntoHistory(prev, loaded));
+      updateHistories((prev) => projectMatchIntoHistory(prev, loaded));
       replayAttachRef.current.registerMatch(loaded);
       replayAttachRef.current.notifyMatchSelected(loaded);
     }
@@ -1012,6 +1034,7 @@ export const App: React.FC = () => {
               lang={lang}
               match={activeMatch}
               history={matchHistory}
+              archive={historyArchive}
               onSelectMatch={handleSelectHistoryMatch}
               onTriggerPoll={handleTriggerPostPoll}
               polling={postPolling}
