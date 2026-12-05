@@ -223,13 +223,15 @@ export interface SimulateInput {
 }
 
 const MAX_SIM_TOTAL_OPENS = 1_500_000;
+/** Per-container box cap applied to every simulation input. */
+export const MAX_SIM_BOXES_PER_CONTAINER = 500;
 
 export function runSimulationLocal(input: SimulateInput): SimulationResult {
   let nTrials = Math.max(100, Math.min(10000, Math.floor(input.trials || 5000)));
   const counts: Record<ContainerId, number> = {
-    santas_ultra_gift: Math.max(0, Math.min(500, Math.floor(input.boxCounts.santas_ultra_gift || 0))),
-    santas_mega_gift: Math.max(0, Math.min(500, Math.floor(input.boxCounts.santas_mega_gift || 0))),
-    santas_gift: Math.max(0, Math.min(500, Math.floor(input.boxCounts.santas_gift || 0))),
+    santas_ultra_gift: Math.max(0, Math.min(MAX_SIM_BOXES_PER_CONTAINER, Math.floor(input.boxCounts.santas_ultra_gift || 0))),
+    santas_mega_gift: Math.max(0, Math.min(MAX_SIM_BOXES_PER_CONTAINER, Math.floor(input.boxCounts.santas_mega_gift || 0))),
+    santas_gift: Math.max(0, Math.min(MAX_SIM_BOXES_PER_CONTAINER, Math.floor(input.boxCounts.santas_gift || 0))),
   };
   const baseTotalBoxes = counts.santas_ultra_gift + counts.santas_mega_gift + counts.santas_gift;
   if (baseTotalBoxes > 0 && baseTotalBoxes * nTrials > MAX_SIM_TOTAL_OPENS) {

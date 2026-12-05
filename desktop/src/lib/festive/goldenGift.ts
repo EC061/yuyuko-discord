@@ -69,7 +69,6 @@ export interface GoldenGiftOutlook {
   newJersey: {
     shipId: number | null;
     nameEn: string;
-    nameZh: string;
     owned: boolean;
     /** Battle Forged ship chance per box and its pity. */
     dropChance: number;
@@ -157,7 +156,6 @@ export function computeGoldenGiftOutlook(args: {
     newJersey: {
       shipId: bfShipId,
       nameEn: bf?.ship_name_en ?? "New Jersey BF",
-      nameZh: bf?.ship_name_en ?? "New Jersey BF",
       owned: bfOwned,
       dropChance: bfChance,
       pityLimit: bfPityLimit,

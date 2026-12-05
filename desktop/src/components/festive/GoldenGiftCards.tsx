@@ -232,6 +232,22 @@ function NewJerseyCalculator({
   goldenPity: number;
 }) {
   const nj = outlook.newJersey;
+  const shownPity = Math.max(0, Math.min(goldenPity, outlook.pityLimit - 1));
+  const bfText = zh
+    ? `「战火锻造补给箱」（${(nj.dropChance * 100).toFixed(0)}% 新泽西 BF，第 ${nj.pityLimit} 箱必出，平均 ${fmt(nj.bfBoxesToShip, 2)} 箱）`
+    : `a Battle Forged box (${(nj.dropChance * 100).toFixed(0)}% New Jersey BF, guaranteed on #${nj.pityLimit}, ~${fmt(nj.bfBoxesToShip, 2)} boxes)`;
+  const steps: string[] = [];
+  if (outlook.standardRemaining > 0)
+    steps.push(zh ? `先出完 ${outlook.standardRemaining} 艘标准船` : `clear ${outlook.standardRemaining} standard ship(s)`);
+  if (outlook.goldenRemaining > 0)
+    steps.push(zh ? `再出完 ${outlook.goldenRemaining} 艘金色涂装` : `then ${outlook.goldenRemaining} golden variant(s)`);
+  const pathText = nj.unlocked
+    ? zh
+      ? `金箱池已集齐：每次出船都是${bfText}。`
+      : `Golden pool complete: every ship hit is ${bfText}.`
+    : zh
+      ? `路径：${steps.join(" → ")} → 之后每次出船改为${bfText}。`
+      : `Path: ${steps.join(" → ")} → every later ship hit becomes ${bfText}.`;
   return (
     <div
       className="rounded-xl border p-3 space-y-1.5 text-xs"
@@ -243,30 +259,36 @@ function NewJerseyCalculator({
         <div className="text-[var(--friendly)] font-semibold">{zh ? "已拥有新泽西 BF ✓" : "New Jersey BF owned ✓"}</div>
       ) : (
         <>
-          <div className="text-[var(--text-secondary)] leading-relaxed">
-            {zh
-              ? `路径：先出完 ${outlook.standardRemaining} 艘标准船 → 再出完 ${outlook.goldenRemaining} 艘金色涂装 → 之后每次出船改为「战火锻造补给箱」（${(nj.dropChance * 100).toFixed(0)}% 新泽西 BF，第 ${nj.pityLimit} 箱必出，平均 ${fmt(nj.bfBoxesToShip, 2)} 箱）。`
-              : `Path: clear ${outlook.standardRemaining} standard ship(s) → then ${outlook.goldenRemaining} golden variant(s) → every later ship hit becomes a Battle Forged box (${(nj.dropChance * 100).toFixed(0)}% New Jersey BF, guaranteed on #${nj.pityLimit}, ~${fmt(nj.bfBoxesToShip, 2)} boxes).`}
-          </div>
+          <div className="text-[var(--text-secondary)] leading-relaxed">{pathText}</div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tnum">
-            <Stat label={zh ? "预计还需金箱" : "Golden Gifts needed"} value={`≈ ${fmt(outlook.giftsToNewJersey ?? 0, 1)}`} />
             <Stat
-              label={zh ? "≈ 超级箱" : "≈ Mega crates"}
+              label={zh ? "预计还需金箱" : "Golden Gifts needed"}
+              value={`≈ ${fmt(outlook.giftsToNewJersey ?? 0, 1)}`}
+              sub={
+                outlook.standardRemaining > 0
+                  ? zh
+                    ? `其中集齐标准船 ≈${fmt(outlook.giftsToClearStandard, 1)}`
+                    : `≈${fmt(outlook.giftsToClearStandard, 1)} to finish standard`
+                  : undefined
+              }
+            />
+            <Stat
+              label={zh ? "超级箱（至少）" : "Mega crates (min.)"}
               value={outlook.cratesToNewJersey.santas_mega_gift != null ? `≥ ${fmt(outlook.cratesToNewJersey.santas_mega_gift)}` : "—"}
             />
             <Stat
-              label={zh ? "≈ 终极箱" : "≈ Ultra crates"}
+              label={zh ? "终极箱（至少）" : "Ultra crates (min.)"}
               value={outlook.cratesToNewJersey.santas_ultra_gift != null ? `≥ ${fmt(outlook.cratesToNewJersey.santas_ultra_gift)}` : "—"}
             />
             <Stat
-              label={zh ? "≈ 达布隆（超级箱）" : "≈ Doubloons (Mega)"}
+              label={zh ? "达布隆·超级箱（至少）" : "Doubloons via Mega (min.)"}
               value={outlook.megaDubsToNewJersey != null ? `≥ ${fmt(outlook.megaDubsToNewJersey)}` : "—"}
             />
           </div>
           <div className="text-[10.5px] text-[var(--text-muted)] leading-relaxed">
             {zh
-              ? `按当前金箱保底 ${goldenPity}/${outlook.pityLimit - 1}、战火锻造保底 0 计算。箱数与达布隆为乐观下限：圣诞箱保底出船那一开不会出金箱；达布隆按超级箱 20 连价计，且未扣除这些箱子开出的达布隆。`
-              : `Uses Golden pity ${goldenPity}/${outlook.pityLimit - 1} and Battle Forged pity 0. Crate and doubloon figures are optimistic lower bounds: a Santa crate's pity-forced ship open can't roll a Golden Gift; doubloons use the Mega 20-pack price and ignore doubloons those crates drop back.`}
+              ? `按当前金箱保底 ${shownPity}/${outlook.pityLimit - 1}、战火锻造保底 0 计算。箱数为乐观下限：圣诞箱保底出船那一开不会出金箱。达布隆为毛支出（按超级箱 20 连价，未扣除开箱返还）。`
+              : `Uses Golden pity ${shownPity}/${outlook.pityLimit - 1} and Battle Forged pity 0. Crate counts are optimistic lower bounds: a Santa crate's pity-forced ship open can't roll a Golden Gift. Doubloons are gross (Mega 20-pack price, before any doubloons those crates drop back).`}
           </div>
         </>
       )}
@@ -279,7 +301,11 @@ function Stat({ label, value, sub }: { label: string; value: React.ReactNode; su
     <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-2 space-y-0.5 min-w-0">
       <div className="text-[10.5px] text-[var(--text-muted)] truncate">{label}</div>
       <div className="text-[15px] font-bold truncate">{value}</div>
-      {sub && <div className="text-[10.5px] text-[var(--text-muted)] truncate">{sub}</div>}
+      {sub && (
+        <div className="text-[10.5px] text-[var(--text-muted)] break-words leading-snug" title={typeof sub === "string" ? sub : undefined}>
+          {sub}
+        </div>
+      )}
     </div>
   );
 }
@@ -309,6 +335,8 @@ export function PlanGoldenOutlookCard({
   const bfP = s.battle_forged_ships?.mean ?? 0;
   const remaining = (snapshot.santa_pool.golden_pool || []).filter((g) => !planOwnedIds.has(g.ship_id));
   const bf = snapshot.santa_pool.battle_forged_ship;
+  const njObtainable = Boolean(bf && !bf.owned && !planOwnedIds.has(bf.ship_id));
+  const obtainableCount = remaining.length + (njObtainable ? 1 : 0);
   return (
     <div className="card p-4 space-y-2.5 text-xs" data-testid="plan-golden-outlook">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -329,7 +357,7 @@ export function PlanGoldenOutlookCard({
         <Stat
           label={zh ? "金箱出船（期望）" : "Golden-pool ships (exp.)"}
           value={fmt(s.golden_ships.mean, 2)}
-          sub={zh ? `剩余 ${remaining.length} 艘可出` : `${remaining.length} still obtainable`}
+          sub={zh ? `剩余 ${obtainableCount} 艘可出` : `${obtainableCount} still obtainable`}
         />
         <Stat
           label={zh ? "新泽西 BF 概率" : "New Jersey BF chance"}
@@ -348,7 +376,7 @@ export function PlanGoldenOutlookCard({
           sub={outlook.newJersey.unlocked ? (zh ? "金箱池已集齐" : "Golden pool complete") : zh ? "需先集齐金箱池" : "after the Golden pool"}
         />
       </div>
-      {remaining.length > 0 && (
+      {obtainableCount > 0 && (
         <div className="flex flex-wrap gap-1">
           {remaining.map((g) => (
             <span key={g.ship_id} className="chip chip-neutral">
@@ -356,7 +384,7 @@ export function PlanGoldenOutlookCard({
               <span className="text-[var(--text-muted)]">{g.group === "standard" ? "" : zh ? " · 金色" : " · golden"}</span>
             </span>
           ))}
-          {bf && !bf.owned && !planOwnedIds.has(bf.ship_id) && (
+          {bf && njObtainable && (
             <span className="chip chip-neutral" style={{ color: GOLD }}>
               {zh ? bf.name_zh : bf.name_en} · {zh ? "战火锻造" : "Battle Forged"}
             </span>
@@ -394,15 +422,15 @@ export function PlanEndResultCard({
 }) {
   const zh = lang === "zh";
   const end = plan.ledger.ending_balances;
-  const consumed = plan.ledger.consumed;
   const scrubbed = ((plan.scrubbed_ship_ids as number[] | undefined) || []).length;
   const s = simResult?.summary;
   const ships = s?.total_all_ships ?? s?.total_ships ?? { mean: 0, p10: 0, p50: 0, p90: 0 };
   const base = festiveOwnedBefore + scrubbed;
   const gain = (k: "coal" | "steel" | "research_points" | "credits" | "premium_days") => s?.[k]?.mean ?? 0;
   const dubsGain = s?.doubloons_gross?.mean ?? s?.doubloons?.mean ?? 0;
-  const steelStart = wallet.steelInPlan ? end.steel : Math.max(0, wallet.steel - (consumed.steel || 0));
-  const creditsStart = wallet.creditsInPlan ? end.credits : Math.max(0, wallet.credits - (consumed.credits || 0));
+  // When the request left a resource out it was sent as 0, so the plan's ending value is the change.
+  const steelStart = wallet.steelInPlan ? end.steel : Math.max(0, wallet.steel + (end.steel || 0));
+  const creditsStart = wallet.creditsInPlan ? end.credits : Math.max(0, wallet.credits + (end.credits || 0));
   return (
     <div className="card p-4 space-y-2.5 text-xs" data-testid="plan-end-result">
       <div className="flex flex-wrap items-center justify-between gap-2">

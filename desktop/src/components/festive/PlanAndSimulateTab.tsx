@@ -26,6 +26,7 @@ import {
   formatMinorCurrency,
   parseMajorToMinor,
   runSimulationLocal,
+  MAX_SIM_BOXES_PER_CONTAINER,
   type SimulateInput,
 } from "../../lib/festive/simulatorEngine";
 import { useTheme } from "../../lib/themes";
@@ -378,6 +379,13 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
 
   // Only expose simResult matching the active mode so Plan/Sim never cross-contaminate
   const simResult = simState && simState.mode === mode ? simState.result : null;
+  // The plan cards must never pair a new plan's ledger with the previous plan's Monte Carlo.
+  const simMatchesPlan = Boolean(
+    simResult &&
+      (["santas_ultra_gift", "santas_mega_gift", "santas_gift"] as ContainerId[]).every(
+        (cid) => Number(simResult.box_counts?.[cid] ?? 0) === Math.min(MAX_SIM_BOXES_PER_CONTAINER, planBoxes[cid])
+      )
+  );
 
   useEffect(() => {
     if (activeTotalBoxes <= 0 || (mode === "plan" && !plan)) {
@@ -2035,7 +2043,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
               )}
 
               {/* Golden Gift outlook + expected end result (hidden while the plan is stale or re-simulating) */}
-              {!isPlanStale && !simBusy && planView.totalBoxes > 0 && simResult && (
+              {!isPlanStale && !simBusy && planView.totalBoxes > 0 && simResult && simMatchesPlan && (
                 <PlanGoldenOutlookCard
                   lang={lang}
                   snapshot={snapshot}
@@ -2044,7 +2052,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                   goldenPity={state.pityCounters.golden_gift ?? 0}
                 />
               )}
-              {!isPlanStale && !simBusy && (planView.totalBoxes === 0 || simResult) && (
+              {!isPlanStale && !simBusy && (planView.totalBoxes === 0 || (simResult && simMatchesPlan)) && (
                 <PlanEndResultCard
                   lang={lang}
                   plan={plan}

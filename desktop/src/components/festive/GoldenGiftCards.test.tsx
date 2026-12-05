@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FestiveSnapshotResponse, SimulationResult } from "../../types/festive";
 import { GoldenPoolSection, PlanEndResultCard, PlanGoldenOutlookCard, formatChance } from "./GoldenGiftCards";
+import { SantaPoolTab } from "./SantaPoolTab";
 
 afterEach(() => cleanup());
 
@@ -108,7 +109,18 @@ describe("plan cards", () => {
     expect(card.textContent).toContain("4.2");
     expect(card.textContent).toContain("P10–P90 1–8");
     expect(card.textContent).toContain("<0.1%");
-    expect(card.textContent).toContain("3 still obtainable");
+    expect(card.textContent).toContain("4 still obtainable"); // 3 Golden-pool ships + New Jersey BF
+  });
+
+  it("keeps New Jersey BF obtainable once the Golden pool is complete", () => {
+    render(
+      <PlanGoldenOutlookCard lang="en" snapshot={snapshot({ stdOwned: true, variantsOwned: true })}
+        planOwnedIds={new Set([1, 2, 11])} simResult={sim({ battle_forged_ships: q(0.31) })} goldenPity={0} />
+    );
+    const card = screen.getByTestId("plan-golden-outlook");
+    expect(card.textContent).toContain("1 still obtainable");
+    expect(card.textContent).toContain("New Jersey BF · Battle Forged");
+    expect(card.textContent).toContain("31.0%");
   });
 
   it("adds crate drops to the plan's balances and uses wallet steel/credits when the plan left them out", () => {
@@ -133,5 +145,40 @@ describe("plan cards", () => {
     expect(card.textContent).toContain("43,000"); // wallet steel 40,000 + 3,000
     expect(card.textContent).toContain("10,000,000"); // wallet credits + 1,000,000
     expect(card.textContent).toContain("+800");
+  });
+
+  it("keeps tech-tree steel when steel was left out of the plan request", () => {
+    const plan = {
+      scrubbed_ship_ids: [],
+      ledger: { ending_balances: { cash_formatted: "$0.00", doubloons: 0, coal: 0, steel: 1_500, credits: -2_000_000, festive_tokens: 0 } },
+    };
+    render(
+      <PlanEndResultCard lang="en" plan={plan} simResult={null} festiveOwnedBefore={1} festiveTotal={2}
+        wallet={{ steel: 10_000, credits: 5_000_000, steelInPlan: false, creditsInPlan: false }} />
+    );
+    const card = screen.getByTestId("plan-end-result");
+    expect(card.textContent).toContain("11,500"); // 10,000 + 1,500 from the tech-tree step
+    expect(card.textContent).toContain("3,000,000"); // 5,000,000 − 2,000,000 rebuy
+    expect(card.textContent).toContain("opens no crates");
+  });
+});
+
+describe("SantaPoolTab Golden section", () => {
+  it("is hidden by the coal / doubloons / crate-only purchase filters", () => {
+    const snap = snapshot();
+    (snap.season as any).rollover_rule = "proportional";
+    for (const c of Object.values(snap.season.containers) as any[]) {
+      c.guaranteed_ship_at = 15;
+      c.duplicate_compensation = { resource: "steel", amount: 1250 };
+    }
+    render(
+      <SantaPoolTab lang="en" snapshot={snap} whatIfOwnedIds={[]} wishlistIds={[]} onToggleWhatIf={vi.fn()}
+        onToggleWishlist={vi.fn()} onResetWhatIf={vi.fn()} onClearWishlist={vi.fn()} goldenPity={0} />
+    );
+    expect(screen.getByTestId("golden-pool-section")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Coal" }));
+    expect(screen.queryByTestId("golden-pool-section")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Any" }));
+    expect(screen.getByTestId("golden-pool-section")).toBeTruthy();
   });
 });
