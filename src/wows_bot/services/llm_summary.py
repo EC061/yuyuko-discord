@@ -230,6 +230,23 @@ def _has_affirmative(text: str, pat: re.Pattern[str], lang: str) -> bool:
     return False
 
 
+_HEADLINE_SPLIT_RE = re.compile(r"\s*[,，、;；]\s*|\s+")
+_HEADLINE_TRAIL_RE = re.compile(r"[。．.!！?？~～…]+$")
+
+
+def _normalize_headline(headline: str, lang: str) -> str:
+    """Coerce the headline toward the fixed "clause，clause" format without rejecting the review.
+
+    Drops trailing sentence punctuation and, for Chinese, joins a two-part headline split by an ASCII
+    comma / enumeration comma / semicolon / space with a single full-width comma.
+    """
+    h = _HEADLINE_TRAIL_RE.sub("", headline.strip())
+    if lang != "zh":
+        return h
+    parts = [p for p in _HEADLINE_SPLIT_RE.split(h) if p]
+    return "，".join(parts) if len(parts) == 2 else h
+
+
 def validate_llm_summary(
     raw: dict[str, Any],
     fact_sheet: dict[str, Any],
@@ -249,7 +266,7 @@ def validate_llm_summary(
     evidence_kinds = {str(e.get("kind")) for e in evidence}
 
     # 1. Schema & bounds + sanitization
-    headline = _sanitize_text(str(raw.get("headline") or ""))
+    headline = _normalize_headline(_sanitize_text(str(raw.get("headline") or "")), str(fact_sheet.get("lang") or "zh"))
     summary = _sanitize_text(str(raw.get("summary") or ""))
     tone = str(raw.get("tone") or "")
     claims_raw = raw.get("claims")

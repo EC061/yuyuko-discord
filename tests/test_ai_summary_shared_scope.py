@@ -51,3 +51,12 @@ def test_v16_keeps_existing_prod_review(tmp_path: Path) -> None:
             tx.execute(stmt)
     rows = accounts.db.query("SELECT summary_json FROM match_ai_summaries WHERE deployment_scope = 'prod'")
     assert [json.loads(r["summary_json"])["headline"] for r in rows] == ["prod"]
+
+
+def test_headline_normalized_to_clause_comma_clause() -> None:
+    from wows_bot.services.llm_summary import _normalize_headline
+
+    assert _normalize_headline("中期连点战列, 吾妻烤成烧烤摊！", "zh") == "中期连点战列，吾妻烤成烧烤摊"
+    assert _normalize_headline("中期连点战列 吾妻烤成烧烤摊", "zh") == "中期连点战列，吾妻烤成烧烤摊"
+    assert _normalize_headline("中期连点战列，吾妻烤成烧烤摊", "zh") == "中期连点战列，吾妻烤成烧烤摊"
+    assert _normalize_headline("Grilled them all, nobody paid!", "en") == "Grilled them all, nobody paid"
