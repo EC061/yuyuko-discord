@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
+from ai_queue_helpers import drain_ai_queue
 from fastapi import Response
 
 from wows_bot.db.accounts_repo import AccountsRepository
@@ -129,7 +129,6 @@ async def test_saved_review_survives_disabled_llm_and_replay_attach_key_change(t
 @pytest.mark.asyncio
 async def test_admin_regenerate_replaces_the_saved_review(tmp_path: Path) -> None:
     from wows_bot.api.routes_radar import (
-        _SUMMARY_BG_TASKS,
         get_player_postgame_summary,
         trigger_player_postgame_summary,
     )
@@ -149,8 +148,10 @@ async def test_admin_regenerate_replaces_the_saved_review(tmp_path: Path) -> Non
             body = await trigger_player_postgame_summary("m1", 1001, resp, lang="zh", force=True, account=admin,
                                                          container=container)
             assert resp.status_code == 202 and body["regenerating"] is True
-            if _SUMMARY_BG_TASKS:
-                await asyncio.gather(*list(_SUMMARY_BG_TASKS))
+            # The old review stays visible while the queued regenerate is pending.
+            mid = await get_player_postgame_summary("m1", 1001, lang="zh", account=acc, container=container)
+            assert mid["summary"]["headline"] == OLD["headline"] and mid["regenerating"] is True
+            assert await drain_ai_queue(dbm, svc, container.accounts, container.events) == 1
         got = await get_player_postgame_summary("m1", 1001, lang="zh", account=acc, container=container)
         assert got["summary"]["headline"] == "一个人送走对面" and got["stored"] is False
         await svc.aclose()
@@ -160,18 +161,16 @@ async def test_admin_regenerate_replaces_the_saved_review(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_auto_generate_skips_when_a_review_is_saved(tmp_path: Path) -> None:
-    from wows_bot.api.routes_radar import _SUMMARY_BG_TASKS, _maybe_auto_generate_self_summary
+    from wows_bot.api.routes_radar import _maybe_auto_generate_self_summary
 
     container, dbm, svc, acc = _container(tmp_path)
     try:
         _save_old(container.accounts)
-        before = len(_SUMMARY_BG_TASKS)
         with respx.mock(assert_all_called=False) as router:
             llm = router.post("https://llm.test/v1/chat/completions").mock(return_value=httpx.Response(500))
             await _maybe_auto_generate_self_summary(container, match_id="m1", account=acc, lang="zh")
-            if _SUMMARY_BG_TASKS:
-                await asyncio.gather(*list(_SUMMARY_BG_TASKS))
-            assert not llm.called and len(_SUMMARY_BG_TASKS) <= before
+            assert await drain_ai_queue(dbm, svc, container.accounts) == 0
+            assert not llm.called
         await svc.aclose()
     finally:
         dbm.close()

@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
+from ai_queue_helpers import drain_ai_queue
 
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import ShipMeta
@@ -735,7 +736,7 @@ def test_summary_routes_enforce_llm_only_contract(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_auto_generate_self_summary_triggers_on_replay_and_broadcasts_ws(tmp_path: Path) -> None:
     from wows_bot.api.app import ApiContainer
-    from wows_bot.api.routes_radar import _SUMMARY_BG_TASKS, _maybe_auto_generate_self_summary
+    from wows_bot.api.routes_radar import _maybe_auto_generate_self_summary
     from wows_bot.clients.wg_api import WGApiClient
     from wows_bot.clients.yuyuko_rank import YuyukoRankClient
     from wows_bot.config import Settings
@@ -846,8 +847,7 @@ async def test_auto_generate_self_summary_triggers_on_replay_and_broadcasts_ws(t
                     )
                 )
                 await _maybe_auto_generate_self_summary(container, match_id="m_auto_1", account=acc, lang="zh")
-                if _SUMMARY_BG_TASKS:
-                    await asyncio.gather(*list(_SUMMARY_BG_TASKS))
+                assert await drain_ai_queue(dbm, svc, accounts, events) == 1
 
             ev = await asyncio.wait_for(q.get(), timeout=2.0)
             assert ev["type"] == "radar.summary_ready"

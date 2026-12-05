@@ -946,7 +946,7 @@ class DatabaseManager:
         self.match_queue = self._db.queue("wows_match", visibility_timeout_s=120, max_attempts=6)
         self.render_queue = self._db.queue("wows_render", visibility_timeout_s=180, max_attempts=5)
         self.postgame_queue = self._db.queue("wows_postgame", visibility_timeout_s=90, max_attempts=40)
-        self.ai_summary_queue = self._db.queue("wows_ai_summary", visibility_timeout_s=120, max_attempts=3)
+        self.ai_summary_queue = self._db.queue("wows_ai_summary", visibility_timeout_s=120, max_attempts=4)
         return self
 
     def _pre_open_backup_if_needed(self) -> None:

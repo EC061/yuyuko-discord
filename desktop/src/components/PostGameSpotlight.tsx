@@ -39,7 +39,9 @@ import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "..
 
 const HERO_TAGS = new Set<TagId>(["mvp", "svp", "xp_ace"]);
 const POLL_DELAY_MS = 3500;
-const MAX_POLL_ATTEMPTS = 65; // ~227s (> 180s cold-start LLM timeout + 30s lease buffer)
+// ~630s: covers the server's queued-review deadline (LLM_JOB_DEADLINE_SECONDS, default 600s = queue wait
+// + transient retries + 180s LLM call), so a pending review is never abandoned before the server settles it.
+const MAX_POLL_ATTEMPTS = 180;
 
 export interface SummaryReadySignal {
   match_id: string;
