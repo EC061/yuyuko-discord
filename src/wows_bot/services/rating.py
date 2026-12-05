@@ -985,6 +985,9 @@ def rate_actual_match_v2(
             "expected_source": expected_source,
             "expected_damage": round(expected.average_damage, 1),
             "expected_frags": round(expected.average_frags, 2),
+            # Ship utility baselines (unscaled; multiply by time_factor like the S / T ratios do).
+            "expected_spotting": round(util["spotting"], 1),
+            "expected_potential": round(util["potential"], 1),
             "classic_pr": classic_pr,
             "impact_pr": impact_pr,
             "composite_ratio": round(composite, 3),

@@ -567,3 +567,12 @@ def test_tier_a_requires_min_lobby_count_and_verified_xp() -> None:
     unverified_ctx = {**_LOBBY, "xp_verified": False}
     out_unverified = _avg_dd(match_xp_context=unverified_ctx)
     assert out_unverified["signal_tier"] == "api_exact"
+
+
+def test_v2_breakdown_exposes_utility_baselines_matching_the_ratios() -> None:
+    kw = {"raw_xp": 1000, "damage_delta": 30000, "frags_delta": 1, "spotting_delta": 20000, "potential_delta": 300000}
+    out = _v2(DD, "Destroyer", duration_sec=840, life_time_sec=840, **kw)
+    bd = out["breakdown"]
+    assert bd["expected_spotting"] > 0 and bd["expected_potential"] > 0
+    s_ratio = next(f["ratio"] for f in bd["factors"] if f["key"] == "S")
+    assert s_ratio == pytest.approx(min(2.5, 20000 / (bd["expected_spotting"] * bd["time_factor"])), rel=1e-2)
