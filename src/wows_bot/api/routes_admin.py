@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from wows_bot.api.app import ApiContainer, get_admin_account, get_container
 from wows_bot.db.accounts_repo import AppAccount
 from wows_bot.services import admin_stats
+from wows_bot.services.llm_summary import AI_SUMMARY_SCOPE
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -70,7 +71,7 @@ async def admin_stats_overview(
 
     def compute() -> dict[str, Any]:
         return admin_stats.compute_overview(
-            container.accounts, window=window, ai_scope=origin, wg_origin=origin, scope=scope
+            container.accounts, window=window, ai_scope=AI_SUMMARY_SCOPE, wg_origin=origin, scope=scope
         )
 
     key = ("overview", origin, window, account_id or "", tuple(scope["owner_keys"]) if scope else ())
@@ -111,7 +112,7 @@ async def admin_player_stats(
     origin = container.settings.wg_auth_origin
 
     def compute() -> dict[str, Any]:
-        return admin_stats.player_stats(container.accounts, account_id, window=window, ai_scope=origin)
+        return admin_stats.player_stats(container.accounts, account_id, window=window, ai_scope=AI_SUMMARY_SCOPE)
 
     try:
         data = await admin_cache(container).get_or_compute(("player_stats", origin, account_id, window), compute)
@@ -140,7 +141,7 @@ async def admin_player_matches(
             admin_stats.player_matches,
             container.accounts,
             account_id,
-            ai_scope=container.settings.wg_auth_origin,
+            ai_scope=AI_SUMMARY_SCOPE,
             limit=limit,
             before_started=before_started,
             before_id=before_id,

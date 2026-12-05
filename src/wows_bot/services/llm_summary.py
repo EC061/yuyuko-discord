@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import re
 import time
@@ -24,6 +25,19 @@ from wows_bot.services.postgame_analyzer import (
 from wows_bot.services.ship_profiles import ResolvedShipProfile
 
 MAX_LLM_RESPONSE_BYTES = 64 * 1024
+
+# AI reviews are keyed by battle/subject/lang/input revision/model/prompt/schema, so they are
+# deployment-independent. Prod and the staging (dev) replica share one SQLite DB and must read and
+# write the same rows, otherwise a review generated on one is invisible on the other.
+AI_SUMMARY_SCOPE = "prod"
+
+# Durable queue job payload format (`wows_ai_summary`). Bump when the payload shape changes.
+AI_JOB_PAYLOAD_VERSION = 1
+AI_JOB_TYPE = "generate_ai_summary"
+
+
+class TransientLLMError(Exception):
+    """Upstream LLM hiccup (429/5xx, timeout, connection error, open circuit) worth retrying."""
 _CONTROL_AND_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _HTML_TAG_RE = re.compile(r"<[^>]{1,80}>")
 _NEG_ZH = re.compile(r"(没有|无|未带|无法|不能|不具备|缺少|没带|并非|无烟|没有烟|非)")
@@ -225,6 +239,23 @@ def _has_affirmative(text: str, pat: re.Pattern[str], lang: str) -> bool:
     return False
 
 
+_HEADLINE_SPLIT_RE = re.compile(r"\s*[,，、;；]\s*|\s+")
+_HEADLINE_TRAIL_RE = re.compile(r"[。．.!！?？~～…]+$")
+
+
+def _normalize_headline(headline: str, lang: str) -> str:
+    """Coerce the headline toward the fixed "clause，clause" format without rejecting the review.
+
+    Drops trailing sentence punctuation and, for Chinese, joins a two-part headline split by an ASCII
+    comma / enumeration comma / semicolon / space with a single full-width comma.
+    """
+    h = _HEADLINE_TRAIL_RE.sub("", headline.strip())
+    if lang != "zh":
+        return h
+    parts = [p for p in _HEADLINE_SPLIT_RE.split(h) if p]
+    return "，".join(parts) if len(parts) == 2 else h
+
+
 def validate_llm_summary(
     raw: dict[str, Any],
     fact_sheet: dict[str, Any],
@@ -244,7 +275,7 @@ def validate_llm_summary(
     evidence_kinds = {str(e.get("kind")) for e in evidence}
 
     # 1. Schema & bounds + sanitization
-    headline = _sanitize_text(str(raw.get("headline") or ""))
+    headline = _normalize_headline(_sanitize_text(str(raw.get("headline") or "")), str(fact_sheet.get("lang") or "zh"))
     summary = _sanitize_text(str(raw.get("summary") or ""))
     tone = str(raw.get("tone") or "")
     claims_raw = raw.get("claims")
@@ -389,7 +420,8 @@ class LLMSummaryService:
         temperature: float = 0.6,
         reasoning_effort: str = "default",
         max_tokens: int = 1800,
-        deployment_scope: str = "prod",
+        deployment_scope: str = AI_SUMMARY_SCOPE,
+        job_deadline_seconds: int = 600,
     ) -> None:
         self.enabled = bool(enabled and base_url and api_key and model)
         self.base_url = base_url.rstrip("/")
@@ -399,7 +431,10 @@ class LLMSummaryService:
         self.temperature = float(temperature)
         self.reasoning_effort = str(reasoning_effort or "default").strip().lower()
         self.max_tokens = int(max_tokens)
-        self.deployment_scope = str(deployment_scope or "prod")
+        self.deployment_scope = str(deployment_scope or AI_SUMMARY_SCOPE)
+        # Hard wall-clock budget for a queued review (queue wait + retries + LLM call); the pending row
+        # never outlives it, and the desktop client polls at least this long.
+        self.job_deadline_seconds = max(self.execution_lease_seconds() + 240, int(job_deadline_seconds))
         self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
         self._client: httpx.AsyncClient | None = None
         self._consecutive_failures = 0
@@ -436,13 +471,21 @@ class LLMSummaryService:
         fact_sheet: dict[str, Any],
         profile: ResolvedShipProfile,
         on_acquire: Any | None = None,
+        raise_transient: bool = False,
     ) -> tuple[dict[str, Any] | None, str]:
         """Return `(summary_dict, generator_kind)` where kind is `'llm'`, `'deterministic_v2'` (actual failure), or `'unavailable'` (skipped).
 
         `on_acquire` (async, -> bool) runs once LLM capacity is acquired; False aborts as unavailable
         (e.g. the caller's lease was lost while queued).
+
+        `raise_transient=True` (queue worker) raises `TransientLLMError` for retryable upstream failures
+        instead of returning the deterministic fallback, so the job can be retried within its deadline.
         """
-        if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted" or self.is_circuit_open():
+        if not self.enabled or fact_sheet.get("data_tier") == "wg_api_diluted":
+            return None, "unavailable"
+        if self.is_circuit_open():
+            if raise_transient:
+                raise TransientLLMError("circuit_open")
             return None, "unavailable"
 
         lang = str(fact_sheet.get("lang") or "zh")
@@ -465,6 +508,8 @@ class LLMSummaryService:
 
         async with self._sem:
             if self.is_circuit_open():
+                if raise_transient:
+                    raise TransientLLMError("circuit_open")
                 return None, "unavailable"
             if on_acquire is not None and not await on_acquire():
                 return None, "unavailable"
@@ -489,9 +534,11 @@ class LLMSummaryService:
                         return resp.status_code, bytes(buf)
 
                 status_code, raw_bytes = await asyncio.wait_for(_do_stream(), timeout=self.timeout_seconds)
-                if status_code in (429, 502, 503, 504):
+                if status_code in (429, 500, 502, 503, 504):
                     logger.warning("LLM summary upstream HTTP {}", status_code)
                     self._record_failure()
+                    if raise_transient:
+                        raise TransientLLMError(f"http_{status_code}")
                     return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
                 if status_code >= 400:
                     logger.warning("LLM summary HTTP {}: {}", status_code, raw_bytes[:200].decode("utf-8", "replace"))
@@ -517,7 +564,15 @@ class LLMSummaryService:
 
                 self._record_success()
                 return validated, "llm"
-            except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+            except TransientLLMError:
+                raise
+            except (httpx.HTTPError, TimeoutError) as exc:
+                logger.warning("LLM summary call failed ({}): {}", type(exc).__name__, exc)
+                self._record_failure()
+                if raise_transient:
+                    raise TransientLLMError(type(exc).__name__) from exc
+                return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
+            except (ValueError, KeyError, TypeError) as exc:
                 logger.warning("LLM summary call failed ({}): {}", type(exc).__name__, exc)
                 self._record_failure()
                 return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
@@ -818,3 +873,184 @@ class LLMSummaryService:
         )
         return {"status": "failed_cooldown", "generator_kind": "deterministic_v2", "model_id": "deterministic_v2",
                 "input_revision": input_revision, "summary": summary}
+
+    # ---- Durable queue jobs (`wows_ai_summary`) -------------------------------------------------
+
+    def execution_lease_seconds(self) -> int:
+        """DB lease one delivery holds (re-armed on acquiring LLM capacity).
+
+        Covers a full LLM call plus the worst-case honker redelivery delay after a crash (queue
+        visibility: 120s at claim, then 60s per heartbeat), so a redelivery normally finds it live.
+        """
+        return max(int(self.timeout_seconds) + 90, 150)
+
+    def build_job_payload(
+        self,
+        *,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        fact_sheet: dict[str, Any],
+        profile: ResolvedShipProfile,
+        realm: str,
+        correlation_key: str,
+        request_token: str,
+        deadline_at: int,
+        forced: bool,
+    ) -> dict[str, Any]:
+        """Self-contained job: carries the complete row key so any build/replica targets the same row."""
+        return {
+            "type": AI_JOB_TYPE,
+            "v": AI_JOB_PAYLOAD_VERSION,
+            "key": self._job_key(battle_key, subject_account_db_id, lang, input_revision),
+            "request_token": request_token,
+            "deadline_at": int(deadline_at),
+            "forced": bool(forced),
+            "realm": realm,
+            "correlation_key": correlation_key,
+            "fact_sheet": fact_sheet,
+            "profile": dataclasses.asdict(profile),
+        }
+
+    def _accepts_job_key(self, key: dict[str, Any]) -> bool:
+        return (
+            self.enabled
+            and key.get("deployment_scope") == self.deployment_scope
+            and key.get("model_id") == self.model
+            and key.get("prompt_version") == PROMPT_VERSION
+            and int(key.get("schema_version") or -1) == FACT_SHEET_SCHEMA_VERSION
+        )
+
+    async def run_queued_job(
+        self,
+        payload: dict[str, Any],
+        *,
+        accounts_repo: Any,
+        events: Any | None = None,
+        attempt: int = 1,
+        max_attempts: int = 1,
+    ) -> tuple[str, int]:
+        """Execute one delivery of a durable AI summary job.
+
+        Returns `("ack", 0)` when the job is finished (published, settled, superseded or expired) and
+        `("retry", delay_s)` after a transient upstream failure that still fits the request deadline.
+        The `match_ai_summaries` row is the source of truth; every write is fenced on this delivery's
+        execution token, so a stale or concurrent delivery can never overwrite a newer result.
+        """
+        if payload.get("type") != AI_JOB_TYPE or int(payload.get("v") or 0) != AI_JOB_PAYLOAD_VERSION:
+            logger.warning("Dropping AI summary job with unknown payload (type={}, v={})",
+                           payload.get("type"), payload.get("v"))
+            return "ack", 0
+        key = dict(payload["key"])
+        request_token = str(payload["request_token"])
+        deadline_at = int(payload["deadline_at"])
+        exec_token = f"{request_token}:{uuid.uuid4().hex[:12]}"
+        took = await asyncio.to_thread(
+            accounts_repo.takeover_ai_summary_lease,
+            **key,
+            request_token=request_token,
+            exec_token=exec_token,
+            lease_ttl_seconds=self.execution_lease_seconds(),
+            deadline_at=deadline_at,
+        )
+        if took == "gone":
+            # Already published / settled by an earlier delivery, or re-claimed by a newer request.
+            return "ack", 0
+
+        lang = str(key["lang"])
+        subject = int(key["subject_account_db_id"])
+        realm = str(payload.get("realm") or "") or None
+        corr = str(payload.get("correlation_key") or "") or None
+        base_evt = {"account_db_id": subject, "lang": lang, "input_revision": key["input_revision"]}
+
+        if took == "late":
+            # Not enough time left for a full call: settle now so clients stop seeing "pending".
+            logger.warning("AI summary job past its deadline; settling without a new review")
+            await self._settle_without_summary(accounts_repo, events, key, exec_token, realm, corr, base_evt, None)
+            return "ack", 0
+
+        if not self._accepts_job_key(key):
+            # Built for another model / prompt / schema (mixed rollout) or the LLM is off here: give the
+            # request back so the next click from an up-to-date replica can claim it again.
+            logger.warning("AI summary job key not served by this worker ({}); releasing", key)
+            await self._settle_without_summary(accounts_repo, events, key, exec_token, realm, corr, base_evt, None)
+            return "ack", 0
+
+        fact_sheet = payload["fact_sheet"]
+        prof = dict(payload["profile"])
+        for f in ("equipped_capabilities", "anti_capabilities", "unknown_slots"):
+            prof[f] = tuple(prof.get(f) or ())
+        profile = ResolvedShipProfile(**prof)
+
+        async def _renew() -> bool:
+            return bool(
+                await asyncio.to_thread(
+                    accounts_repo.renew_ai_summary_lease,
+                    **key,
+                    lease_token=exec_token,
+                    lease_ttl_seconds=self.execution_lease_seconds(),
+                )
+            )
+
+        try:
+            summary, kind = await self.synthesize(fact_sheet, profile, on_acquire=_renew, raise_transient=True)
+        except TransientLLMError as exc:
+            delay = 20 if str(exc) != "circuit_open" else 60
+            fits = int(time.time()) + delay + self.execution_lease_seconds() <= deadline_at
+            if attempt < max_attempts and fits:
+                # Keep the row pending across the retry delay; the next delivery takes over the lease.
+                kept = await asyncio.to_thread(
+                    accounts_repo.renew_ai_summary_lease,
+                    **key,
+                    lease_token=exec_token,
+                    lease_ttl_seconds=delay + self.execution_lease_seconds(),
+                )
+                if kept:
+                    logger.info("AI summary job transient failure ({}); retrying in {}s", exc, delay)
+                    return "retry", delay
+                return "ack", 0
+            summary = build_deterministic_summary_v2(fact_sheet, profile)
+            kind = "deterministic_v2"
+
+        if kind == "llm" and summary is not None:
+            published = await asyncio.to_thread(
+                accounts_repo.publish_ai_summary, **key, lease_token=exec_token, generator_kind=kind, summary=summary
+            )
+            if published:
+                await self._notify(accounts_repo, events, realm, corr, {**base_evt, "status": "ready", "generator_kind": "llm"})
+            return "ack", 0
+        await self._settle_without_summary(
+            accounts_repo, events, key, exec_token, realm, corr, base_evt,
+            summary if kind == "deterministic_v2" else None,
+        )
+        return "ack", 0
+
+    async def _settle_without_summary(
+        self,
+        accounts_repo: Any,
+        events: Any | None,
+        key: dict[str, Any],
+        exec_token: str,
+        realm: str | None,
+        corr: str | None,
+        base_evt: dict[str, Any],
+        fallback: dict[str, Any] | None,
+    ) -> None:
+        """No new LLM review: restore a kept one, else drop the request (skipped) or record a cooldown (failed)."""
+        if await asyncio.to_thread(accounts_repo.restore_ai_summary_ready, **key, lease_token=exec_token):
+            await self._notify(accounts_repo, events, realm, corr, {**base_evt, "status": "ready", "generator_kind": "llm"})
+            return
+        if fallback is None:
+            if await asyncio.to_thread(accounts_repo.release_ai_summary_lease, **key, lease_token=exec_token):
+                await self._notify(
+                    accounts_repo, events, realm, corr, {**base_evt, "status": "unavailable", "generator_kind": "none"}
+                )
+            return
+        if await asyncio.to_thread(
+            accounts_repo.fail_ai_summary_cooldown, **key, lease_token=exec_token, cooldown_seconds=60
+        ):
+            await self._notify(
+                accounts_repo, events, realm, corr,
+                {**base_evt, "status": "failed_cooldown", "generator_kind": "deterministic_v2"},
+            )

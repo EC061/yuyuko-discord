@@ -155,7 +155,7 @@ async def run_app(settings: Settings) -> None:
         temperature=settings.llm_temperature,
         reasoning_effort=settings.llm_reasoning_effort,
         max_tokens=settings.llm_max_tokens,
-        deployment_scope=settings.wg_auth_origin,
+        job_deadline_seconds=settings.llm_job_deadline_seconds,
     )
 
     def _build_bot() -> WoWSDiscordBot:
@@ -199,6 +199,7 @@ async def run_app(settings: Settings) -> None:
             accounts_repo=accounts_repo,
             radar=radar,
             events=events,
+            llm_summary=llm_summary,
         )
         worker.start()
         repo.touch_heartbeat("ready")

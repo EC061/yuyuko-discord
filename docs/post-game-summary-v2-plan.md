@@ -301,6 +301,7 @@ LLM_API_KEY=
 LLM_MODEL=qwen3.8-flash-next
 LLM_TIMEOUT_SECONDS=90.0
 LLM_JOB_MAX_AGE_SECONDS=300
+LLM_JOB_DEADLINE_SECONDS=600   # wall-clock budget of one queued review (wows_ai_summary)
 LLM_MAX_CONCURRENCY=1
 LLM_TEMPERATURE=0.35
 LLM_REASONING_EFFORT=default
@@ -384,7 +385,7 @@ All migrations are **strictly additive** (new tables + nullable columns) so prod
      - Replay-backed: `battle_key = "arena:{realm}:{roster_key}:{arena_unique_id}"`
      - Pre-replay (WG API): `battle_key = "corr:{realm}:{correlation_key}"`
    - Columns:
-     - `deployment_scope TEXT NOT NULL` (`'prod'` | `'staging'`)
+     - `deployment_scope TEXT NOT NULL` (always `'prod'` since schema v16: reviews are shared by prod and the staging replica, independent of `WG_AUTH_ORIGIN`)
      - `battle_key TEXT NOT NULL`
      - `subject_account_db_id INTEGER NOT NULL` (the WoWS player being summarized — 1 generation per player per battle, never per client!)
      - `lang TEXT NOT NULL`

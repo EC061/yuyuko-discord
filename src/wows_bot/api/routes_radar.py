@@ -454,7 +454,7 @@ def _get_llm_service(container: ApiContainer) -> LLMSummaryService:
         temperature=s.llm_temperature,
         reasoning_effort=s.llm_reasoning_effort,
         max_tokens=s.llm_max_tokens,
-        deployment_scope=s.wg_auth_origin,
+        job_deadline_seconds=s.llm_job_deadline_seconds,
     )
 
 
@@ -482,6 +482,60 @@ async def _stored_llm_summary(
         subject_account_db_id=subject_account_db_id,
         lang=lang,
     )
+
+
+async def _enqueue_summary_job(
+    container: ApiContainer,
+    llm_svc: LLMSummaryService,
+    *,
+    match_doc: dict[str, Any],
+    replay_row: dict[str, Any] | None,
+    battle_key: str,
+    account_db_id: int,
+    lang: str,
+    input_revision: str,
+    fact_sheet: dict[str, Any],
+    profile: Any,
+    force: bool = False,
+    audit_account_id: str | None = None,
+    audit_detail: dict[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Claim the review row and enqueue its durable `wows_ai_summary` job atomically.
+
+    The job survives restarts and the user leaving the page: a worker (on any replica) generates it and
+    the next visit reads the saved review. Without a queue (no honker) it runs in-process instead.
+    """
+    request_token = uuid.uuid4().hex
+    deadline_at = int(time.time()) + llm_svc.job_deadline_seconds
+    payload = llm_svc.build_job_payload(
+        battle_key=battle_key,
+        subject_account_db_id=account_db_id,
+        lang=lang,
+        input_revision=input_revision,
+        fact_sheet=fact_sheet,
+        profile=profile,
+        realm=str(match_doc.get("realm") or "na"),
+        correlation_key=str(match_doc.get("correlation_key") or ""),
+        request_token=request_token,
+        deadline_at=deadline_at,
+        forced=force,
+    )
+    queue = container.repo.dbm.ai_summary_queue
+    claimed, existing = await asyncio.to_thread(
+        container.accounts.claim_and_enqueue_ai_summary_job,
+        queue=queue,
+        payload=payload,
+        alias_battle_keys=_summary_battle_keys(match_doc, replay_row),
+        **payload["key"],
+        lease_token=request_token,
+        lease_ttl_seconds=llm_svc.job_deadline_seconds,
+        force=force,
+        audit_account_id=audit_account_id,
+        audit_detail=audit_detail,
+    )
+    if claimed and queue is None:
+        _track_bg_task(llm_svc.run_queued_job(payload, accounts_repo=container.accounts, events=container.events))
+    return claimed, existing
 
 
 async def _maybe_auto_generate_self_summary(
@@ -537,38 +591,18 @@ async def _maybe_auto_generate_self_summary(
         # Saved reviews are permanent: never auto-generate over one (only an admin regenerates).
         if await _stored_llm_summary(container, llm_svc, match_doc, replay_row, account_db_id, lang):
             return
-        battle_key = compute_battle_key(match_doc, replay_row)
-        now = int(time.time())
-        cached = await asyncio.to_thread(
-            container.accounts.get_ai_summary,
-            deployment_scope=llm_svc.deployment_scope,
-            battle_key=battle_key,
-            subject_account_db_id=account_db_id,
+        # The claim skips a ready / live-pending / cooling-down row (any alias key) on its own.
+        await _enqueue_summary_job(
+            container,
+            llm_svc,
+            match_doc=match_doc,
+            replay_row=replay_row,
+            battle_key=compute_battle_key(match_doc, replay_row),
+            account_db_id=account_db_id,
             lang=lang,
             input_revision=input_revision,
-            model_id=llm_svc.model,
-            prompt_version=PROMPT_VERSION,
-            schema_version=FACT_SHEET_SCHEMA_VERSION,
-        )
-        if cached:
-            st = cached.get("status")
-            exp = int(cached.get("lease_expires_at") or 0)
-            if st == "ready" and cached.get("generator_kind") == "llm" and cached.get("summary"):
-                return
-            if st in ("pending", "failed_cooldown") and exp > now:
-                return
-        _track_bg_task(
-            llm_svc.generate_and_cache(
-                accounts_repo=container.accounts,
-                battle_key=battle_key,
-                subject_account_db_id=account_db_id,
-                fact_sheet=fact_sheet,
-                profile=profile,
-                input_revision=input_revision,
-                events=container.events,
-                realm=str(match_doc.get("realm") or "na"),
-                correlation_key=str(match_doc.get("correlation_key") or ""),
-            )
+            fact_sheet=fact_sheet,
+            profile=profile,
         )
     except Exception as exc:
         logger.warning("Auto-trigger AI summary skipped for match {}: {}", match_id, exc)
@@ -763,6 +797,21 @@ async def get_player_postgame_summary(
         cur_status = "unavailable"
         out_model_id = model_id
 
+    if cur_status == "unavailable" or (cur_status == "ready" and not regenerating):
+        # A job may be live under the other alias key (pre/post replay) or an older revision/prompt.
+        active = await asyncio.to_thread(
+            container.accounts.find_active_ai_summary_job,
+            deployment_scope=llm_svc.deployment_scope,
+            battle_keys=_summary_battle_keys(match_doc, replay_row),
+            subject_account_db_id=account_db_id,
+            lang=eff_lang,
+        )
+        if active is not None:
+            if cur_status == "ready":
+                regenerating = True
+            else:
+                cur_status = "pending"
+
     is_stored = False
     if cur_status != "ready" and stored:
         # A review saved for this battle under an older revision / prompt / model is served as-is.
@@ -910,19 +959,17 @@ async def trigger_player_postgame_summary(
         }
         if llm_svc.is_circuit_open():
             return {**base, "status": "unavailable"}
-        lease_token = uuid.uuid4().hex
-        claimed, _existing = await asyncio.to_thread(
-            container.accounts.claim_ai_summary_job,
-            deployment_scope=llm_svc.deployment_scope,
+        claimed, _existing = await _enqueue_summary_job(
+            container,
+            llm_svc,
+            match_doc=match_doc,
+            replay_row=replay_row,
             battle_key=battle_key,
-            subject_account_db_id=account_db_id,
+            account_db_id=account_db_id,
             lang=eff_lang,
             input_revision=input_revision,
-            model_id=model_id,
-            prompt_version=PROMPT_VERSION,
-            schema_version=FACT_SHEET_SCHEMA_VERSION,
-            lease_token=lease_token,
-            lease_ttl_seconds=llm_svc.forced_lease_ttl_seconds(),
+            fact_sheet=fact_sheet,
+            profile=profile,
             force=True,
             audit_account_id=account.id,
             audit_detail={
@@ -932,21 +979,6 @@ async def trigger_player_postgame_summary(
                 "battle_key": battle_key,
             },
         )
-        if claimed:
-            _track_bg_task(
-                llm_svc.generate_and_cache(
-                    accounts_repo=container.accounts,
-                    battle_key=battle_key,
-                    subject_account_db_id=account_db_id,
-                    fact_sheet=fact_sheet,
-                    profile=profile,
-                    input_revision=input_revision,
-                    events=container.events,
-                    realm=str(match_doc.get("realm") or "na"),
-                    correlation_key=str(match_doc.get("correlation_key") or ""),
-                    forced_lease_token=lease_token,
-                )
-            )
         response.status_code = status.HTTP_202_ACCEPTED
         return {**base, "status": "pending", "regenerating": bool(claimed)}
 
@@ -1025,19 +1057,61 @@ async def trigger_player_postgame_summary(
             "evidence": fact_sheet["evidence"],
         }
 
-    _track_bg_task(
-        llm_svc.generate_and_cache(
-            accounts_repo=container.accounts,
-            battle_key=battle_key,
-            subject_account_db_id=account_db_id,
-            fact_sheet=fact_sheet,
-            profile=profile,
-            input_revision=input_revision,
-            events=container.events,
-            realm=str(match_doc.get("realm") or "na"),
-            correlation_key=str(match_doc.get("correlation_key") or ""),
-        )
+    claimed, existing = await _enqueue_summary_job(
+        container,
+        llm_svc,
+        match_doc=match_doc,
+        replay_row=replay_row,
+        battle_key=battle_key,
+        account_db_id=account_db_id,
+        lang=eff_lang,
+        input_revision=input_revision,
+        fact_sheet=fact_sheet,
+        profile=profile,
     )
+    if (
+        not claimed
+        and existing
+        and existing.get("status") == "ready"
+        and existing.get("generator_kind") == "llm"
+        and existing.get("summary")
+    ):
+        # Lost a race with another client that just finished it.
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "ready",
+            "generator_kind": "llm",
+            "model_id": model_id,
+            "llm_enabled": True,
+            "summary": existing["summary"],
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
+    if not claimed and existing and existing.get("status") == "failed_cooldown":
+        # A concurrent delivery just failed and entered its cooldown.
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "failed_cooldown",
+            "generator_kind": "deterministic_v2",
+            "model_id": "deterministic_v2",
+            "llm_enabled": True,
+            "summary": build_deterministic_summary_v2(fact_sheet, profile),
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
+    # Claimed, or another client/alias key already has a live job: either way it is pending.
     response.status_code = status.HTTP_202_ACCEPTED
     return {
         "match_id": match_id,
