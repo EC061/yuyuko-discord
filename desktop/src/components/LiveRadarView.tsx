@@ -9,6 +9,7 @@ import {
   RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
+  TrendingDown,
 } from "lucide-react";
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
@@ -72,6 +73,11 @@ const EDGE_LABELS: Record<string, { zh: string; en: string; color: string }> = {
   strong_enemy: { zh: "敌方大优", en: "Strong Enemy Edge", color: "var(--enemy)" },
 };
 
+/** 下等马: flagged as the roster's weak link. */
+function isWeakLink(p: RadarPlayer): boolean {
+  return (p.highlight_tags || []).includes("weak_link");
+}
+
 function PlayerChips({
   p,
   zh,
@@ -82,10 +88,10 @@ function PlayerChips({
   metrics?: RosterMetrics;
 }) {
   const tags = p.highlight_tags || [];
-  const chips: Array<{ key: string; label: string; dotColor?: string }> = [];
+  const chips: Array<{ key: string; label: string; dotColor?: string; danger?: boolean }> = [];
   if (tags.includes("guildmate")) chips.push({ key: "guild", label: zh ? "工会" : "Guild" });
   if (tags.includes("carry_threat")) chips.push({ key: "carry", label: zh ? "上等马" : "Carry", dotColor: "var(--success)" });
-  if (tags.includes("weak_link")) chips.push({ key: "weak", label: zh ? "下等马" : "Weak", dotColor: "var(--danger)" });
+  if (isWeakLink(p)) chips.push({ key: "weak", label: zh ? "下等马" : "Weak link", danger: true });
   if (p.is_bot) chips.push({ key: "bot", label: "BOT" });
   if (chips.length === 0) return null;
 
@@ -100,7 +106,13 @@ function PlayerChips({
   return (
     <>
       {chips.map((c) => (
-        <span key={c.key} className="chip chip-neutral shrink-0" style={sizeStyle}>
+        <span
+          key={c.key}
+          className={`chip ${c.danger ? "chip-danger" : "chip-neutral"} shrink-0`}
+          style={sizeStyle}
+          data-testid={c.danger ? "chip-weak-link" : undefined}
+        >
+          {c.danger && <TrendingDown className="shrink-0" style={{ width: "1.25em", height: "1.25em" }} strokeWidth={2.5} aria-hidden="true" />}
           {c.dotColor && (
             <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: c.dotColor }} />
           )}
@@ -357,7 +369,11 @@ export const LiveRadarView: React.FC<Props> = ({
                     [{p.clan_tag}]
                   </span>
                 )}
-                <span className="font-medium text-[var(--text-primary)] truncate" style={{ fontSize: `${m.nameFs}px` }}>
+                <span
+                  className={`truncate ${isWeakLink(p) ? "font-semibold text-[var(--danger)]" : "font-medium text-[var(--text-primary)]"}`}
+                  style={{ fontSize: `${m.nameFs}px` }}
+                  data-testid={isWeakLink(p) ? "weak-link-name" : undefined}
+                >
                   {displayName}
                 </span>
                 {!p.hidden_profile && p.last_battle_days != null && (
