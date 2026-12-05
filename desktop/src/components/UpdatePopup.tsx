@@ -3,6 +3,7 @@ import { Download, RotateCw, X, AlertTriangle, RefreshCw } from "lucide-react";
 import { formatBytes, updateProgressPct, type AppUpdaterState } from "../lib/updater";
 import type { Lang } from "../types";
 import { UpdateOverlay } from "./UpdateOverlay";
+import { MarkdownNotes } from "./MarkdownNotes";
 
 export const UpdateProgressBar: React.FC<{
   downloaded: number;
@@ -40,7 +41,8 @@ export const UpdatePopup: React.FC<{
   const installing = phase === "installing";
   const failed = phase === "error";
   const pct = updateProgressPct(downloaded, total);
-  const notes = update.body.trim();
+  // The release title heading repeats the version shown above; drop it to save space.
+  const notes = update.body.trim().replace(/^#{1,2}\s+[^\n]*\n+/, "").trim();
 
   return (
     <>
@@ -49,7 +51,7 @@ export const UpdatePopup: React.FC<{
         role="dialog"
         aria-live="polite"
         aria-label={zh ? "软件更新" : "Software update"}
-        className={`update-popup fixed bottom-3 z-[55] w-[300px] max-w-[calc(100vw-1.5rem)] rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] overflow-hidden ${
+        className={`update-popup fixed bottom-3 z-[55] w-[340px] max-w-[calc(100vw-1.5rem)] rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] overflow-hidden ${
           withSidebar ? "left-[calc(12rem+0.75rem)]" : "left-3"
         }`}
         style={{ boxShadow: "var(--shadow-popover)" }}
@@ -107,8 +109,11 @@ export const UpdatePopup: React.FC<{
               </div>
             </div>
           ) : notes ? (
-            <div className="text-[11px] leading-snug text-[var(--text-secondary)] whitespace-pre-line line-clamp-3">
-              {notes}
+            <div
+              className="max-h-48 overflow-y-auto [scrollbar-gutter:stable] -mr-1.5 pr-1.5"
+              data-testid="update-popup-notes"
+            >
+              <MarkdownNotes content={notes} compact />
             </div>
           ) : null}
 
