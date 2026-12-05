@@ -1093,6 +1093,24 @@ async def trigger_player_postgame_summary(
             "ship_profile": fact_sheet["ship_profile"],
             "evidence": fact_sheet["evidence"],
         }
+    if not claimed and existing and existing.get("status") == "failed_cooldown":
+        # A concurrent delivery just failed and entered its cooldown.
+        return {
+            "match_id": match_id,
+            "battle_key": battle_key,
+            "account_db_id": account_db_id,
+            "lang": eff_lang,
+            "data_tier": fact_sheet["data_tier"],
+            "input_revision": input_revision,
+            "status": "failed_cooldown",
+            "generator_kind": "deterministic_v2",
+            "model_id": "deterministic_v2",
+            "llm_enabled": True,
+            "summary": build_deterministic_summary_v2(fact_sheet, profile),
+            "verified_tags": verified_tags,
+            "ship_profile": fact_sheet["ship_profile"],
+            "evidence": fact_sheet["evidence"],
+        }
     # Claimed, or another client/alias key already has a live job: either way it is pending.
     response.status_code = status.HTTP_202_ACCEPTED
     return {

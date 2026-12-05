@@ -101,7 +101,10 @@ async def test_crashed_delivery_is_taken_over_and_stale_delivery_is_fenced(tmp_p
         assert acc_repo.takeover_ai_summary_lease(
             **key, request_token=payload["request_token"], exec_token=payload["request_token"] + ":a",
             lease_ttl_seconds=svc.execution_lease_seconds(), deadline_at=payload["deadline_at"],
-        )
+        ) == "ok"
+        # Its lease even lapses before the redelivery arrives: the request is still recoverable.
+        with acc_repo.db.transaction() as tx:
+            tx.execute("UPDATE match_ai_summaries SET lease_expires_at = 1")
         # Redelivery B runs the same payload: it takes over A's live lease and publishes.
         with respx.mock:
             respx.post(LLM_URL).mock(return_value=_ok())
@@ -153,6 +156,10 @@ async def test_job_past_deadline_or_for_another_prompt_is_not_run(tmp_path: Path
             llm = router.post(LLM_URL).mock(return_value=_ok())
             late = {**payload, "deadline_at": int(time.time()) + 5}
             assert await svc.run_queued_job(late, accounts_repo=container.accounts) == ("ack", 0)
+            # The late request is settled (not left "pending" with an empty queue).
+            assert container.accounts.db.query("SELECT COUNT(*) AS c FROM match_ai_summaries")[0]["c"] == 0
+            await _trigger(container, acc)
+            payload = _claim(dbm).payload
             other = {**payload, "key": {**payload["key"]}}
             svc.model = "some-other-model"
             other["key"]["model_id"] = "qwen3.8-flash-next"
@@ -211,6 +218,53 @@ async def test_worker_runs_and_acks_a_queued_job(tmp_path: Path) -> None:
         assert _row(container.accounts)["status"] == "ready"
         assert slots._value == 1  # capacity handed back
         assert dbm.ai_summary_queue.claim_one("t") is None  # acked, never redelivered
+        await svc.aclose()
+    finally:
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_post_reports_cooldown_when_a_concurrent_delivery_just_failed(tmp_path: Path) -> None:
+    container, dbm, svc, acc = _container(tmp_path)
+    try:
+        await _trigger(container, acc)
+        payload = _claim(dbm).payload
+        with respx.mock:
+            respx.post(LLM_URL).mock(return_value=httpx.Response(503))
+            await svc.run_queued_job(payload, accounts_repo=container.accounts, attempt=4, max_attempts=4)
+        resp, body = await _trigger(container, acc)
+        assert body["status"] == "failed_cooldown" and resp.status_code != 202
+        await svc.aclose()
+    finally:
+        dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_consumer_loop_claims_runs_and_stops(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from wows_bot.services.worker import WorkerRunner
+
+    container, dbm, svc, acc = _container(tmp_path)
+    try:
+        await _trigger(container, acc)
+        runner = WorkerRunner(
+            settings=SimpleNamespace(llm_max_concurrency=2), repo=container.repo, poller=None,  # type: ignore[arg-type]
+            renderer=None, deliver_image=None, accounts_repo=container.accounts,  # type: ignore[arg-type]
+            events=container.events, llm_summary=svc,
+        )
+        with respx.mock:
+            respx.post(LLM_URL).mock(return_value=_ok())
+            loop_task = asyncio.create_task(runner._consume_ai_summary_queue())
+            for _ in range(100):
+                if _row(container.accounts)["status"] == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            runner._stop.set()
+            await asyncio.wait_for(loop_task, timeout=3)
+        assert _row(container.accounts)["status"] == "ready"
+        assert dbm.ai_summary_queue.claim_one("t") is None
         await svc.aclose()
     finally:
         dbm.close()

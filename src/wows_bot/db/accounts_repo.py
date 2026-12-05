@@ -2665,17 +2665,23 @@ class AccountsRepository:
         exec_token: str,
         lease_ttl_seconds: int,
         deadline_at: int,
-    ) -> bool:
+    ) -> str:
         """Fence a queue delivery: swap in this delivery's `exec_token` (= `request_token:<suffix>`).
 
-        Succeeds only while the request's pending lease is live and a full execution lease still fits
-        before `deadline_at`. Any earlier delivery of the same request loses its token, so its publish /
-        restore / release / cooldown writes become no-ops.
+        The request stays recoverable until `deadline_at` even if an earlier delivery's lease lapsed: as
+        long as the row is still pending under this request's token (nobody re-claimed it), the delivery
+        takes it over. Any earlier delivery loses its token, so its publish / restore / release / cooldown
+        writes become no-ops.
+
+        Returns `"ok"` (full execution lease granted), `"late"` (taken over with a short lease because a
+        full call no longer fits before the deadline: the caller must settle the row now) or `"gone"`
+        (published, settled or re-claimed by a newer request).
         """
         now = int(time.time())
         expires = now + max(15, int(lease_ttl_seconds))
+        result = "ok"
         if expires > int(deadline_at):
-            return False
+            expires, result = now + 15, "late"
         prefix = f"{request_token}:"
         with self.db.transaction() as tx:
             tx.execute(
@@ -2685,7 +2691,7 @@ class AccountsRepository:
                 WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
                   AND lang = ? AND input_revision = ? AND model_id = ?
                   AND prompt_version = ? AND schema_version = ?
-                  AND status = 'pending' AND lease_expires_at > ?
+                  AND status = 'pending'
                   AND (lease_token = ? OR substr(lease_token, 1, ?) = ?)
                 """,
                 [
@@ -2700,13 +2706,12 @@ class AccountsRepository:
                     model_id,
                     prompt_version,
                     int(schema_version),
-                    now,
                     request_token,
                     len(prefix),
                     prefix,
                 ],
             )
-            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
+            return result if int(tx.query("SELECT changes() AS c")[0]["c"]) == 1 else "gone"
 
     def publish_ai_summary(
         self,

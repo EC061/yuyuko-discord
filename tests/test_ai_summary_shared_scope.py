@@ -60,3 +60,33 @@ def test_headline_normalized_to_clause_comma_clause() -> None:
     assert _normalize_headline("中期连点战列 吾妻烤成烧烤摊", "zh") == "中期连点战列，吾妻烤成烧烤摊"
     assert _normalize_headline("中期连点战列，吾妻烤成烧烤摊", "zh") == "中期连点战列，吾妻烤成烧烤摊"
     assert _normalize_headline("Grilled them all, nobody paid!", "en") == "Grilled them all, nobody paid"
+
+
+def test_v16_fills_prod_row_without_a_review(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "s.db").open()
+    accounts = AccountsRepository(dbm)
+    _insert(accounts, "prod", kind="deterministic_v2", status="failed_cooldown")
+    with accounts.db.transaction() as tx:
+        tx.execute("UPDATE match_ai_summaries SET summary_json = NULL, lease_expires_at = 0")
+    _insert(accounts, "staging")
+    with accounts.db.transaction() as tx:
+        for stmt in MIGRATION_V16_SQL:
+            tx.execute(stmt)
+    got = accounts.get_latest_llm_summary(
+        deployment_scope=AI_SUMMARY_SCOPE, battle_keys=["bk"], subject_account_db_id=1001, lang="zh"
+    )
+    assert got is not None and got["summary"]["headline"] == "staging"
+
+
+def test_v16_never_touches_a_live_prod_lease(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "s.db").open()
+    accounts = AccountsRepository(dbm)
+    _insert(accounts, "prod", kind="", status="pending")
+    with accounts.db.transaction() as tx:
+        tx.execute("UPDATE match_ai_summaries SET summary_json = NULL, generator_kind = NULL")
+    _insert(accounts, "staging")
+    with accounts.db.transaction() as tx:
+        for stmt in MIGRATION_V16_SQL:
+            tx.execute(stmt)
+    row = accounts.db.query("SELECT status, lease_token FROM match_ai_summaries WHERE deployment_scope = 'prod'")[0]
+    assert row["status"] == "pending" and row["lease_token"] == "tok"

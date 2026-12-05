@@ -434,7 +434,7 @@ class LLMSummaryService:
         self.deployment_scope = str(deployment_scope or AI_SUMMARY_SCOPE)
         # Hard wall-clock budget for a queued review (queue wait + retries + LLM call); the pending row
         # never outlives it, and the desktop client polls at least this long.
-        self.job_deadline_seconds = max(int(self.timeout_seconds) * 2 + 60, int(job_deadline_seconds))
+        self.job_deadline_seconds = max(self.execution_lease_seconds() + 240, int(job_deadline_seconds))
         self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
         self._client: httpx.AsyncClient | None = None
         self._consecutive_failures = 0
@@ -877,8 +877,12 @@ class LLMSummaryService:
     # ---- Durable queue jobs (`wows_ai_summary`) -------------------------------------------------
 
     def execution_lease_seconds(self) -> int:
-        """DB lease one delivery holds: a full LLM call plus margin (re-armed on acquiring capacity)."""
-        return int(self.timeout_seconds) + 30
+        """DB lease one delivery holds (re-armed on acquiring LLM capacity).
+
+        Covers a full LLM call plus the worst-case honker redelivery delay after a crash (queue
+        visibility: 120s at claim, then 60s per heartbeat), so a redelivery normally finds it live.
+        """
+        return max(int(self.timeout_seconds) + 90, 150)
 
     def build_job_payload(
         self,
@@ -950,8 +954,8 @@ class LLMSummaryService:
             lease_ttl_seconds=self.execution_lease_seconds(),
             deadline_at=deadline_at,
         )
-        if not took:
-            # Already published / settled by an earlier delivery, superseded, or past its deadline.
+        if took == "gone":
+            # Already published / settled by an earlier delivery, or re-claimed by a newer request.
             return "ack", 0
 
         lang = str(key["lang"])
@@ -959,6 +963,12 @@ class LLMSummaryService:
         realm = str(payload.get("realm") or "") or None
         corr = str(payload.get("correlation_key") or "") or None
         base_evt = {"account_db_id": subject, "lang": lang, "input_revision": key["input_revision"]}
+
+        if took == "late":
+            # Not enough time left for a full call: settle now so clients stop seeing "pending".
+            logger.warning("AI summary job past its deadline; settling without a new review")
+            await self._settle_without_summary(accounts_repo, events, key, exec_token, realm, corr, base_evt, None)
+            return "ack", 0
 
         if not self._accepts_job_key(key):
             # Built for another model / prompt / schema (mixed rollout) or the LLM is off here: give the

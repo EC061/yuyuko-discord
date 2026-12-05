@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import time
 import uuid
@@ -339,17 +340,24 @@ class WorkerRunner:
         q = self.repo.dbm.ai_summary_queue
         assert q is not None and self.llm_summary is not None
         slots = asyncio.Semaphore(max(1, int(self.settings.llm_max_concurrency)))
-        await slots.acquire()  # only claim a job when there is capacity to run it
-        try:
-            async for job in q.claim(self._ai_worker_id, idle_poll_s=1.0):
-                if self._stop.is_set():
-                    break
-                task = asyncio.create_task(self._run_ai_summary_job(job, slots), name=f"ai-summary-job-{job.id}")
-                self._ai_jobs.add(task)
-                task.add_done_callback(self._ai_jobs.discard)
-                await slots.acquire()
-        finally:
-            slots.release()
+        while not self._stop.is_set():
+            await slots.acquire()  # only claim a job when there is capacity to run it
+            # A unique honker owner per claim: with one shared id, a stale delivery's ack/heartbeat
+            # would also act on a redelivery of the same job claimed by this process.
+            owner = f"{self._ai_worker_id}-{uuid.uuid4().hex[:8]}"
+            try:
+                job = await asyncio.to_thread(q.claim_one, owner)
+            except BaseException:
+                slots.release()
+                raise
+            if job is None:
+                slots.release()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+                continue
+            task = asyncio.create_task(self._run_ai_summary_job(job, slots), name=f"ai-summary-job-{job.id}")
+            self._ai_jobs.add(task)
+            task.add_done_callback(self._ai_jobs.discard)
 
     async def _run_ai_summary_job(self, job: object, slots: asyncio.Semaphore) -> None:
         assert self.llm_summary is not None
