@@ -133,18 +133,73 @@ describe("plan cards", () => {
     };
     render(
       <PlanEndResultCard
-        lang="en" plan={plan} simResult={sim()} festiveOwnedBefore={20} festiveTotal={80}
+        lang="en"
+        plan={plan}
+        simResult={sim({ golden_ships: q(0.6) })}
+        pools={{ santaOwnedBefore: 20, santaTotal: 75, santaScrubbed: 2, goldenOwnedBefore: 0, goldenTotal: 4, bfOwnedBefore: false, hasBfShip: true }}
         wallet={{ steel: 40_000, credits: 9_000_000, steelInPlan: false, creditsInPlan: false }}
       />
     );
     const card = screen.getByTestId("plan-end-result");
-    expect(card.textContent).toContain("33 / 80"); // 20 + 2 bought + 11 crates
-    expect(card.textContent).toContain("P10–P90 30–36");
-    expect(card.textContent).toContain("6,000"); // 1,000 doubloons + 5,000 drops
+    expect(card.textContent).toContain("32 / 75"); // 20 + 2 bought + 10 Santa crate ships
+    expect(card.textContent).toContain("0.6 / 4"); // Golden pool shown separately
+    expect(card.textContent).toContain("6,000"); // 1,000 doubloons + 5,000 drops (reinvest off)
     expect(card.textContent).toContain("20,500"); // coal
     expect(card.textContent).toContain("43,000"); // wallet steel 40,000 + 3,000
     expect(card.textContent).toContain("10,000,000"); // wallet credits + 1,000,000
     expect(card.textContent).toContain("+800");
+    expect(card.textContent).toContain("$12.00");
+  });
+
+  it("shows net leftover doubloons, Christmas pool cleared status, and duplicate steel when reinvesting doubloons", () => {
+    const plan = {
+      scrubbed_ship_ids: [],
+      ledger: {
+        consumed: { doubloons: 165_000, coal: 0, steel: 0, credits: 0 },
+        ending_balances: { cash_formatted: "$2.53", doubloons: 204, coal: 0, steel: 0, credits: 0, festive_tokens: 0 },
+      },
+    };
+    const onToggle = vi.fn();
+    const reinvSim: SimulationResult = {
+      ...sim({
+        total_ships: q(36),
+        golden_ships: q(5.7),
+        battle_forged_ships: q(0.109),
+        duplicate_santa_ships: q(36.1),
+        doubloons: q(442),
+        doubloons_gross: q(51_010),
+        doubloons_spent: q(50_773),
+        steel: q(57_256),
+        steel_from_duplicates: q(45_181),
+        reinvested_boxes: q(51.9),
+      }),
+      reinvest_doubloons: true,
+      initial_doubloons: 204,
+      pool_completion: { santa_cleared_prob: 1, golden_cleared_prob: 0.332, bf_owned_prob: 0.109 },
+    };
+    render(
+      <PlanEndResultCard
+        lang="en"
+        plan={plan}
+        simResult={reinvSim}
+        pools={{ santaOwnedBefore: 107, santaTotal: 143, santaScrubbed: 0, goldenOwnedBefore: 0, goldenTotal: 7, bfOwnedBefore: false, hasBfShip: true }}
+        wallet={{ steel: 30_000, credits: 37_000_000, steelInPlan: false, creditsInPlan: false }}
+        reinvestDoubloons={true}
+        onToggleReinvestDoubloons={onToggle}
+      />
+    );
+    const card = screen.getByTestId("plan-end-result");
+    expect(card.textContent).toContain("143 / 143");
+    expect(card.textContent).toContain("✓ Cleared");
+    expect(card.textContent).toContain("36.1 dupes → Steel");
+    expect(card.textContent).toContain("5.7 / 7");
+    expect(card.textContent).toContain("442"); // net doubloons left, not 51,010 gross
+    expect(card.textContent).toContain("Reinvested +51.9 Mega");
+    expect(card.textContent).toContain("87,256"); // 30,000 + 57,256
+    expect(card.textContent).toContain("+45,181 duplicate comp");
+
+    fireEvent.click(within(card).getByRole("checkbox"));
+    expect(onToggle).toHaveBeenCalledWith(false);
   });
 
   it("keeps tech-tree steel when steel was left out of the plan request", () => {
@@ -153,8 +208,13 @@ describe("plan cards", () => {
       ledger: { ending_balances: { cash_formatted: "$0.00", doubloons: 0, coal: 0, steel: 1_500, credits: -2_000_000, festive_tokens: 0 } },
     };
     render(
-      <PlanEndResultCard lang="en" plan={plan} simResult={null} festiveOwnedBefore={1} festiveTotal={2}
-        wallet={{ steel: 10_000, credits: 5_000_000, steelInPlan: false, creditsInPlan: false }} />
+      <PlanEndResultCard
+        lang="en"
+        plan={plan}
+        simResult={null}
+        pools={{ santaOwnedBefore: 1, santaTotal: 2, santaScrubbed: 0, goldenOwnedBefore: 0, goldenTotal: 0, bfOwnedBefore: false, hasBfShip: false }}
+        wallet={{ steel: 10_000, credits: 5_000_000, steelInPlan: false, creditsInPlan: false }}
+      />
     );
     const card = screen.getByTestId("plan-end-result");
     expect(card.textContent).toContain("11,500"); // 10,000 + 1,500 from the tech-tree step

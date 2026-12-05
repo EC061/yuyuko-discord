@@ -217,6 +217,8 @@ export interface SimulateInput {
   pityCounters: Partial<Record<ContainerId | "golden_gift", number>>;
   reinvestDoubloons: boolean;
   reinvestContainer?: "santas_mega_gift" | "santas_gift";
+  /** Leftover doubloons available before opening crates; combined with dropped doubloons when reinvestDoubloons is true. */
+  initialDoubloons?: number;
   trials: number;
   seed: number;
   includeCurve?: boolean;
@@ -272,6 +274,7 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
   const reinvestUnitCost = reinvestContainer === "santas_mega_gift" ? 1250 : 250;
   const reinvest5Cost = reinvestContainer === "santas_mega_gift" ? 5625 : 1125;
   const reinvest20Cost = reinvestContainer === "santas_mega_gift" ? 18750 : 4500;
+  const initDubs = input.reinvestDoubloons ? Math.max(0, Math.floor(input.initialDoubloons || 0)) : 0;
 
   const totalShipsArr = new Int32Array(nTrials);
   const totalAllShipsArr = new Int32Array(nTrials);
@@ -282,16 +285,21 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
   const goldenShipsArr = new Int32Array(nTrials);
   const bfBoxesArr = new Int32Array(nTrials);
   const bfShipsArr = new Int32Array(nTrials);
+  const dupSantaShipsArr = new Int32Array(nTrials);
   const dubsArr = new Int32Array(nTrials);
   const dubsGrossArr = new Int32Array(nTrials);
   const dubsSpentArr = new Int32Array(nTrials);
   const coalArr = new Int32Array(nTrials);
   const steelArr = new Int32Array(nTrials);
+  const dupSteelArr = new Int32Array(nTrials);
   const rpArr = new Int32Array(nTrials);
   const creditsArr = new Int32Array(nTrials);
   const premArr = new Int32Array(nTrials);
   const reinvArr = new Int32Array(nTrials);
 
+  let santaClearedHits = 0;
+  let goldenClearedHits = 0;
+  let bfOwnedHits = 0;
   let wishlistAnyHits = 0;
   let wishlistAllHits = 0;
   const rng = new Mulberry32(input.seed);
@@ -321,13 +329,15 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
     let gotGBoxes = 0;
     let gotGShips = 0;
     let gotDubs = 0;
-    let spendableDubs = 0;
+    let spendableDubs = initDubs;
     let dubsReinvestSpent = 0;
     let gotBfBoxes = 0;
     let gotBfShips = 0;
+    let gotDupSantaShips = 0;
     let bfOwned = bfBaseOwned;
     let gotCoal = 0;
     let gotSteel = 0;
+    let gotDupSteel = 0;
     let gotRp = 0;
     let gotCredits = 0;
     let gotPrem = 0;
@@ -335,7 +345,7 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
     const acquired = new Set<number>();
 
     const queue: Record<ContainerId, number> = { ...counts };
-    const maxExtra = 200;
+    const maxExtra = 500;
 
     const openBattleForged = () => {
       gotBfBoxes += 1;
@@ -362,6 +372,7 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
           gotBfShips += 1;
         } else {
           gotSteel += bfCompSteel;
+          gotDupSteel += bfCompSteel;
         }
       }
     };
@@ -425,6 +436,8 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
             const pk = pickPoolProportional(cWeights, rem, rng);
             if (pk === null) {
               gotSteel += cComp;
+              gotDupSteel += cComp;
+              gotDupSantaShips += 1;
             } else {
               const sid = rem[pk].splice(rng.randInt(rem[pk].length), 1)[0];
               acquired.add(sid);
@@ -440,6 +453,8 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
               const pk = pickPoolProportional(cWeights, rem, rng);
               if (pk === null) {
                 gotSteel += cComp;
+                gotDupSteel += cComp;
+                gotDupSantaShips += 1;
               } else {
                 const sid = rem[pk].splice(rng.randInt(rem[pk].length), 1)[0];
                 acquired.add(sid);
@@ -521,15 +536,21 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
     goldenShipsArr[t] = gotGShips;
     bfBoxesArr[t] = gotBfBoxes;
     bfShipsArr[t] = gotBfShips;
+    dupSantaShipsArr[t] = gotDupSantaShips;
     dubsArr[t] = input.reinvestDoubloons ? spendableDubs : gotDubs;
     dubsGrossArr[t] = gotDubs;
     dubsSpentArr[t] = dubsReinvestSpent;
     coalArr[t] = gotCoal;
     steelArr[t] = gotSteel;
+    dupSteelArr[t] = gotDupSteel;
     rpArr[t] = gotRp;
     creditsArr[t] = gotCredits;
     premArr[t] = gotPrem;
     reinvArr[t] = reinvested;
+
+    if (rem.common.length === 0 && rem.uncommon.length === 0 && rem.rare.length === 0) santaClearedHits += 1;
+    if (gStd.length === 0 && gGold.length === 0) goldenClearedHits += 1;
+    if (bfOwned) bfOwnedHits += 1;
 
     if (unownedWishlist.size > 0) {
       let wHits = 0;
@@ -580,6 +601,7 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
     season_id: input.seasonId,
     box_counts: counts,
     reinvest_doubloons: input.reinvestDoubloons,
+    initial_doubloons: initDubs,
     summary: {
       total_ships: summarizeArray(totalShipsArr),
       total_all_ships: summarizeArray(totalAllShipsArr),
@@ -590,15 +612,22 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
       golden_ships: summarizeArray(goldenShipsArr),
       battle_forged_opened: summarizeArray(bfBoxesArr),
       battle_forged_ships: summarizeArray(bfShipsArr),
+      duplicate_santa_ships: summarizeArray(dupSantaShipsArr),
       doubloons: summarizeArray(dubsArr),
       doubloons_gross: summarizeArray(dubsGrossArr),
       doubloons_spent: summarizeArray(dubsSpentArr),
       coal: summarizeArray(coalArr),
       steel: summarizeArray(steelArr),
+      steel_from_duplicates: summarizeArray(dupSteelArr),
       research_points: summarizeArray(rpArr),
       credits: summarizeArray(creditsArr),
       premium_days: summarizeArray(premArr),
       reinvested_boxes: summarizeArray(reinvArr),
+    },
+    pool_completion: {
+      santa_cleared_prob: Number((santaClearedHits / nTrials).toFixed(5)),
+      golden_cleared_prob: Number((goldenClearedHits / nTrials).toFixed(5)),
+      bf_owned_prob: Number((bfOwnedHits / nTrials).toFixed(5)),
     },
     wishlist: {
       unowned_target_count: unownedWishlist.size,

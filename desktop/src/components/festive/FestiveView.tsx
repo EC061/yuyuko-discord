@@ -71,6 +71,7 @@ const DEFAULT_PERSISTED_STATE: PersistedFestiveState = {
     santas_gift: 0,
   },
   reinvestDoubloons: false,
+  planReinvestDoubloons: true,
   pityCounters: {
     santas_ultra_gift: 0,
     santas_mega_gift: 0,
