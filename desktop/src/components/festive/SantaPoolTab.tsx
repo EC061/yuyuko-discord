@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Check, Search, ShoppingCart, Star, RotateCcw } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Search, ShoppingCart, Star, RotateCcw } from "lucide-react";
 import { computeEffectivePoolRates } from "../../lib/festive/simulatorEngine";
 import { formatTier } from "../../lib/radarMath";
 import type { Lang } from "../../types";
@@ -41,6 +41,23 @@ export const SantaPoolTab: React.FC<Props> = ({
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "unowned" | "owned" | "wishlist">("all");
   const [acqFilter, setAcqFilter] = useState<"all" | "coal" | "dubs" | "crate_only">("all");
+  const [expandedPools, setExpandedPools] = useState<Record<PoolKey | "golden", boolean>>({
+    rare: false,
+    uncommon: false,
+    common: false,
+    golden: false,
+  });
+
+  const togglePool = (key: PoolKey | "golden") => {
+    setExpandedPools((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+  const allExpanded =
+    expandedPools.rare && expandedPools.uncommon && expandedPools.common && (acqFilter !== "all" || expandedPools.golden);
+  const toggleAllPools = () => {
+    const next = !allExpanded;
+    setExpandedPools({ rare: next, uncommon: next, common: next, golden: next });
+  };
+  const hasSearchQuery = query.trim().length > 0;
 
   const whatIfSet = useMemo(() => new Set(whatIfOwnedIds), [whatIfOwnedIds]);
   const wishSet = useMemo(() => new Set(wishlistIds), [wishlistIds]);
@@ -126,6 +143,9 @@ export const SantaPoolTab: React.FC<Props> = ({
                 </button>
               ))}
             </div>
+            <button type="button" onClick={toggleAllPools} className="btn text-[11px] px-2.5 py-1">
+              {allExpanded ? (zh ? "全部收起" : "Collapse All") : zh ? "全部展开" : "Expand All"}
+            </button>
             {whatIfOwnedIds.length > 0 && (
               <button type="button" onClick={onResetWhatIf} className="btn text-[11px] px-2 py-1 flex items-center gap-1">
                 <RotateCcw className="w-3 h-3" /> {zh ? "重置模拟" : "Reset What-If"}
@@ -188,21 +208,38 @@ export const SantaPoolTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 3 Pool Sections */}
+      {/* 3 Pool Sections (collapsed by default; click a tier header to expand its ships) */}
       {POOL_META.map(({ key, titleZh, titleEn, accent }) => {
         const allInPool = snapshot.santa_pool.pools[key];
         const visible = filterShips(allInPool);
         const rateInfo = liveRates.pools[key];
         const ownedCount = allInPool.length - rateInfo.remaining;
+        const isOpen = expandedPools[key] || (hasSearchQuery && visible.length > 0);
+        const isFiltered = statusFilter !== "all" || acqFilter !== "all" || hasSearchQuery;
         return (
-          <section key={key} className="card p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <section key={key} className="card p-4 space-y-3" data-testid={`santa-pool-${key}`}>
+            <button
+              type="button"
+              aria-expanded={isOpen}
+              onClick={() => togglePool(key)}
+              className="w-full text-left flex flex-wrap items-center justify-between gap-2 cursor-pointer"
+            >
               <div className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full" style={{ background: accent }} />
+                {isOpen ? (
+                  <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                )}
+                <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: accent }} />
                 <span className="font-bold text-sm">{zh ? titleZh : titleEn}</span>
                 <span className="text-xs text-[var(--text-muted)] tnum">
                   {ownedCount} / {allInPool.length} ({zh ? `剩 ${rateInfo.remaining}` : `${rateInfo.remaining} left`})
                 </span>
+                {isFiltered && (
+                  <span className="chip bg-[var(--bg-subtle)] text-[var(--text-secondary)] border border-[var(--border-color)]">
+                    {zh ? `匹配 ${visible.length}` : `${visible.length} shown`}
+                  </span>
+                )}
               </div>
               <div className="text-xs tnum flex items-center gap-2">
                 {rateInfo.exhausted ? (
@@ -226,107 +263,108 @@ export const SantaPoolTab: React.FC<Props> = ({
                   </>
                 )}
               </div>
-            </div>
+            </button>
 
-            {visible.length === 0 ? (
-              <div className="text-xs text-[var(--text-muted)] py-3 text-center">
-                {zh ? "当前筛选条件下无匹配战舰。" : "No ships match the current filters."}
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2">
-                {visible.map((s) => {
-                  const isWhatIf = !s.owned && whatIfSet.has(s.ship_id);
-                  const isOwned = s.owned || isWhatIf;
-                  const isWish = wishSet.has(s.ship_id);
-                  return (
-                    <div
-                      key={s.ship_id}
-                      className={`rounded-xl border p-2.5 flex flex-col justify-between gap-1.5 transition-all ${
-                        isWhatIf
-                          ? "border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/30"
-                          : isOwned
-                            ? "border-[var(--border-color)] bg-[var(--bg-subtle)] opacity-55"
-                            : "border-[var(--border-color)] bg-[var(--bg-card)] hover:border-[var(--accent)]"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-1">
-                        <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] tnum">
-                          {formatTier(s.tier)}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          {!s.owned && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => onToggleWishlist(s.ship_id)}
-                                title={zh ? "加入/移除心愿单" : "Pin to Wishlist"}
-                                className={`p-1 rounded hover:bg-[var(--bg-subtle)] ${
-                                  isWish ? "text-amber-500" : "text-[var(--text-muted)]"
-                                }`}
-                              >
-                                <Star className="w-3.5 h-3.5" fill={isWish ? "currentColor" : "none"} />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onToggleWhatIf(s.ship_id)}
-                                title={zh ? "模拟提前购买此船" : "Toggle What-If Owned"}
-                                className={`p-1 rounded hover:bg-[var(--bg-subtle)] ${
-                                  isWhatIf ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]"
-                                }`}
-                              >
-                                <ShoppingCart className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          )}
-                          {s.owned && <Check className="w-3.5 h-3.5 text-[var(--friendly)]" />}
+            {isOpen &&
+              (visible.length === 0 ? (
+                <div className="text-xs text-[var(--text-muted)] py-3 text-center">
+                  {zh ? "当前筛选条件下无匹配战舰。" : "No ships match the current filters."}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2">
+                  {visible.map((s) => {
+                    const isWhatIf = !s.owned && whatIfSet.has(s.ship_id);
+                    const isOwned = s.owned || isWhatIf;
+                    const isWish = wishSet.has(s.ship_id);
+                    return (
+                      <div
+                        key={s.ship_id}
+                        className={`rounded-xl border p-2.5 flex flex-col justify-between gap-1.5 transition-all ${
+                          isWhatIf
+                            ? "border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/30"
+                            : isOwned
+                              ? "border-[var(--border-color)] bg-[var(--bg-subtle)] opacity-55"
+                              : "border-[var(--border-color)] bg-[var(--bg-card)] hover:border-[var(--accent)]"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-1">
+                          <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] tnum">
+                            {formatTier(s.tier)}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {!s.owned && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleWishlist(s.ship_id)}
+                                  title={zh ? "加入/移除心愿单" : "Pin to Wishlist"}
+                                  className={`p-1 rounded hover:bg-[var(--bg-subtle)] ${
+                                    isWish ? "text-amber-500" : "text-[var(--text-muted)]"
+                                  }`}
+                                >
+                                  <Star className="w-3.5 h-3.5" fill={isWish ? "currentColor" : "none"} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleWhatIf(s.ship_id)}
+                                  title={zh ? "模拟提前购买此船" : "Toggle What-If Owned"}
+                                  className={`p-1 rounded hover:bg-[var(--bg-subtle)] ${
+                                    isWhatIf ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]"
+                                  }`}
+                                >
+                                  <ShoppingCart className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                            {s.owned && <Check className="w-3.5 h-3.5 text-[var(--friendly)]" />}
+                          </div>
+                        </div>
+
+                        {s.icon_small && (
+                          <img
+                            src={s.icon_small}
+                            alt={zh ? s.name_zh : s.name_en}
+                            loading="lazy"
+                            className="h-9 w-full object-contain mx-auto"
+                          />
+                        )}
+
+                        <div className="text-center">
+                          <div className="text-xs font-bold truncate" title={zh ? s.name_zh : s.name_en}>
+                            {zh ? s.name_zh : s.name_en}
+                          </div>
+                          <div className="mt-1 flex flex-wrap justify-center gap-1 text-[10px] tnum">
+                            {isWhatIf ? (
+                              <span className="chip bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                                {zh ? "模拟已购" : "What-If"}
+                              </span>
+                            ) : s.owned ? (
+                              <span className="text-[var(--text-muted)]">{zh ? "已在港" : "Owned"}</span>
+                            ) : s.acquisition.crate_only ? (
+                              <span className="chip bg-[var(--danger)]/15 text-[var(--danger)]">
+                                {zh ? "仅开箱" : "Crate-Only"}
+                              </span>
+                            ) : (
+                              <>
+                                {s.acquisition.armory_coal && (
+                                  <span className="chip bg-[var(--friendly)]/15 text-[var(--friendly)]">
+                                    {zh ? "煤" : "Coal"} {Math.round(s.acquisition.armory_coal / 1000)}k
+                                  </span>
+                                )}
+                                {s.acquisition.armory_doubloons && (
+                                  <span className="chip bg-amber-500/15 text-amber-500">
+                                    {s.acquisition.armory_doubloons.toLocaleString()} {zh ? "金" : "Dub"}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </div>
                         </div>
                       </div>
-
-                      {s.icon_small && (
-                        <img
-                          src={s.icon_small}
-                          alt={zh ? s.name_zh : s.name_en}
-                          loading="lazy"
-                          className="h-9 w-full object-contain mx-auto"
-                        />
-                      )}
-
-                      <div className="text-center">
-                        <div className="text-xs font-bold truncate" title={zh ? s.name_zh : s.name_en}>
-                          {zh ? s.name_zh : s.name_en}
-                        </div>
-                        <div className="mt-1 flex flex-wrap justify-center gap-1 text-[10px] tnum">
-                          {isWhatIf ? (
-                            <span className="chip bg-[var(--accent-soft)] text-[var(--accent-text)]">
-                              {zh ? "模拟已购" : "What-If"}
-                            </span>
-                          ) : s.owned ? (
-                            <span className="text-[var(--text-muted)]">{zh ? "已在港" : "Owned"}</span>
-                          ) : s.acquisition.crate_only ? (
-                            <span className="chip bg-[var(--danger)]/15 text-[var(--danger)]">
-                              {zh ? "仅开箱" : "Crate-Only"}
-                            </span>
-                          ) : (
-                            <>
-                              {s.acquisition.armory_coal && (
-                                <span className="chip bg-[var(--friendly)]/15 text-[var(--friendly)]">
-                                  {zh ? "煤" : "Coal"} {Math.round(s.acquisition.armory_coal / 1000)}k
-                                </span>
-                              )}
-                              {s.acquisition.armory_doubloons && (
-                                <span className="chip bg-amber-500/15 text-amber-500">
-                                  {s.acquisition.armory_doubloons.toLocaleString()} {zh ? "金" : "Dub"}
-                                </span>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                    );
+                  })}
+                </div>
+              ))}
           </section>
         );
       })}
@@ -341,6 +379,16 @@ export const SantaPoolTab: React.FC<Props> = ({
           goldenPity={goldenPity}
           statusFilter={statusFilter}
           query={query}
+          expanded={
+            expandedPools.golden ||
+            (hasSearchQuery &&
+              [...(snapshot.santa_pool.golden_pool || []), ...(snapshot.santa_pool.battle_forged_ship ? [snapshot.santa_pool.battle_forged_ship] : [])].some(
+                (s) =>
+                  s.name_en.toLowerCase().includes(query.trim().toLowerCase()) ||
+                  s.name_zh.toLowerCase().includes(query.trim().toLowerCase())
+              ))
+          }
+          onToggleExpand={() => togglePool("golden")}
         />
       )}
     </div>

@@ -57,6 +57,24 @@ def test_catalog_validation_and_reference_snowflakes() -> None:
     assert len(pools["common"]) == 48
     assert len(pools["rare"]) + len(pools["uncommon"]) + len(pools["common"]) == 143
 
+    # Verify live 15.11 (NY2027) Golden Gift pool & real New Jersey BF ship ID
+    gg = catalog["nested_containers"]["golden_gift"]
+    fb = catalog["fallback_ships"]
+    assert {fb[str(sid)]["name_en"] for sid in gg["ship_groups"]["standard"]["ship_ids"]} == {
+        "Tōgasa",
+        "Latouche-Tréville",
+        "Rodina",
+    }
+    assert {fb[str(sid)]["name_en"] for sid in gg["ship_groups"]["golden"]["ship_ids"]} == {
+        "Somers G",
+        "Tōgasa G",
+        "Rodina G",
+        "Tywysog Cymru",
+    }
+    assert gg["exhaustion_branch"]["ship_id"] == 3298768880
+    assert fb["3298768880"]["name_en"] == "New Jersey BF"
+    assert fb["3298768880"]["name_zh"] == "新泽西·战铸"
+
     # Exact reference screenshot totals:
     # T5=24, T6=38, T7=44, T8=60, T9=34, T10=36, T11=6 => 242 ships
     # Coal = 24*700 + 38*750 + 44*800 = 16,800 + 28,500 + 35,200 = 80,500
@@ -144,12 +162,12 @@ def test_proportional_rollover_currency_and_deterministic_simulation() -> None:
         seed=77,
     )
     assert sim_reinv["initial_doubloons"] == 1100
-    assert sim_reinv["summary"]["total_ships"]["mean"] == 21.593
-    assert sim_reinv["summary"]["duplicate_santa_ships"]["mean"] == 1.433
-    assert sim_reinv["summary"]["steel_from_duplicates"]["mean"] == 1791.667
-    assert sim_reinv["summary"]["doubloons"]["mean"] == 752.083
-    assert sim_reinv["summary"]["reinvested_boxes"]["mean"] == 15.243
-    assert sim_reinv["pool_completion"]["santa_cleared_prob"] == 0.52333
+    assert sim_reinv["summary"]["total_ships"]["mean"] == 21.61
+    assert sim_reinv["summary"]["duplicate_santa_ships"]["mean"] == 1.3
+    assert sim_reinv["summary"]["steel_from_duplicates"]["mean"] == 1625.0
+    assert sim_reinv["summary"]["doubloons"]["mean"] == 808.333
+    assert sim_reinv["summary"]["reinvested_boxes"]["mean"] == 15.423
+    assert sim_reinv["pool_completion"]["santa_cleared_prob"] == 0.52
     # Conservation identity: initial + gross - spent == net remaining
     assert abs(
         1100 + sim_reinv["summary"]["doubloons_gross"]["mean"] - sim_reinv["summary"]["doubloons_spent"]["mean"]
@@ -502,9 +520,11 @@ def test_snapshot_battle_forged_ship_ownership_and_fallback_name(tmp_path: Path)
             )
             return snap["santa_pool"]["battle_forged_ship"]
 
-        # No encyclopedia row: catalog name is the fallback, and an "unknown" port id still counts as owned.
+        # Catalog fallback_ships provides official metadata, and an "unknown" port id still counts as owned.
         unowned = bf_card([])
-        assert unowned == {**unowned, "ship_id": bf["ship_id"], "name_en": bf["ship_name_en"], "owned": False}
+        assert unowned["ship_id"] == bf["ship_id"] == 3298768880
+        assert unowned["name_en"] == bf["ship_name_en"] == "New Jersey BF"
+        assert unowned["owned"] is False
         assert bf_card([{"ship_id": bf["ship_id"], "reason": "unknown"}])["owned"] is True
         # Rentals or other exclusions never count as owned.
         assert bf_card([{"ship_id": bf["ship_id"], "reason": "rental"}])["owned"] is False

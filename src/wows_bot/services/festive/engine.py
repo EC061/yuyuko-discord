@@ -346,7 +346,7 @@ def simulate_containers(
     bf_branch = golden_cfg.get("exhaustion_branch") or {}
     bf_pity_limit = int(bf_branch.get("pity_threshold") or 3)
     bf_comp_steel = int(bf_branch.get("compensation_steel") or 2500)
-    bf_ship_id = int(bf_branch.get("ship_id") or 3539941073)
+    bf_ship_id = int(bf_branch.get("ship_id") or 3298768880)
     bf_base_owned = bf_ship_id in owned_ship_ids
     bf_outcomes = (bf_branch.get("slots") or [{}])[0].get("outcomes") or [
         {"type": "bf_ship", "weight_bp": 5000},
@@ -1453,7 +1453,7 @@ def optimize_acquisition(
         for sid in grp["ship_ids"]
         if int(sid) not in working_owned
     )
-    bf_sid = int((golden_cfg.get("exhaustion_branch") or {}).get("ship_id") or 3539941073)
+    bf_sid = int((golden_cfg.get("exhaustion_branch") or {}).get("ship_id") or 3298768880)
     rem_bf_ships = 0 if bf_sid in working_owned else 1
     any_ships_remaining = total_rem_after_scrub > 0 or rem_golden_ships > 0
     # Only New Jersey BF left: the route scorer can't value Battle Forged odds (Santa / Golden / BF pity),

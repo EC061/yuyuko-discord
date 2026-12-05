@@ -306,13 +306,13 @@ describe("PlanAndSimulateTab unified redesign", () => {
     apiRequestMock.mockResolvedValue({ ok: true, status: 200, body: makePlanResponse() });
     const snap = makeSnapshot();
     snap.santa_pool.battle_forged_ship = {
-      ship_id: 3539941073, name_en: "New Jersey BF", name_zh: "新泽西 BF", tier: 10,
+      ship_id: 3298768880, name_en: "New Jersey BF", name_zh: "新泽西·战铸", tier: 10,
       ship_type: "Battleship", nation: "usa", icon_small: "", owned: true,
     };
     render(<Harness lang="zh" initialMode="plan" snapshot={snap} />);
     fireEvent.click(screen.getAllByRole("button", { name: /生成最优买船方案/ })[0]);
     await waitFor(() => expect(screen.getByText("最终结果总览")).toBeTruthy());
-    expect(apiRequestMock.mock.calls[0][2].owned_ship_ids).toContain(3539941073);
+    expect(apiRequestMock.mock.calls[0][2].owned_ship_ids).toContain(3298768880);
 
     const outlook = await screen.findByTestId("plan-golden-outlook", {}, { timeout: 4000 });
     expect(outlook.textContent).toContain("本方案金箱可得");
