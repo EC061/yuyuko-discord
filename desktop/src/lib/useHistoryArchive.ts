@@ -31,13 +31,15 @@ export interface HistoryArchive {
   open: ReadonlySet<HistoryGroupKey>;
   /** Server counts in `COUNT_ORDER`, or null until loaded. */
   counts: number[] | null;
+  /** False when the server predates history ranges (counts endpoint missing): folded groups are hidden. */
+  supported: boolean;
   toggle: (key: HistoryGroupKey) => void;
   reveal: (key: HistoryGroupKey) => void;
   /** Load the next page; `cursor` overrides the group's own oldest item (used by "today"). */
   loadMore: (key: HistoryGroupKey, cursor?: MatchSummaryItem | null) => void;
 }
 
-type Request = <T>(path: string) => Promise<{ ok: boolean; body: T }>;
+type Request = <T>(path: string) => Promise<{ ok: boolean; body: T; status?: number }>;
 
 const EMPTY: HistoryGroupState = { items: [], loading: false, loaded: false, hasMore: true, error: false };
 
@@ -55,6 +57,9 @@ export function useHistoryArchive(opts: {
   const [groups, setGroups] = useState<Partial<Record<HistoryGroupKey, HistoryGroupState>>>({});
   const [open, setOpen] = useState<ReadonlySet<HistoryGroupKey>>(() => new Set());
   const [counts, setCounts] = useState<number[] | null>(null);
+  const [supported, setSupported] = useState(true);
+  // In-flight page loads keyed by `${epoch}:${group}` (state updates lag a render behind).
+  const inflightRef = useRef(new Set<string>());
   // Bumped on reset / day rollover: responses from an older epoch are dropped.
   const epochRef = useRef(0);
   const groupsRef = useRef(groups);
@@ -98,8 +103,10 @@ export function useHistoryArchive(opts: {
     (key: HistoryGroupKey, cursor?: MatchSummaryItem | null) => {
       if (!enabled) return;
       const cur = groupsRef.current[key] ?? EMPTY;
-      if (cur.loading) return;
       const epoch = epochRef.current;
+      const flightKey = `${epoch}:${key}`;
+      if (cur.loading || inflightRef.current.has(flightKey)) return;
+      inflightRef.current.add(flightKey);
       const range = historyGroupRange(key, boundsRef.current);
       const last = cursor === undefined ? cur.items[cur.items.length - 1] : cursor;
       const qs = new URLSearchParams({ limit: String(HISTORY_PAGE_SIZE) });
@@ -114,6 +121,7 @@ export function useHistoryArchive(opts: {
         .then((res) => ({ ok: res.ok, page: res.ok ? res.body?.matches ?? [] : [] }))
         .catch(() => ({ ok: false, page: [] as MatchSummaryItem[] }))
         .then(({ ok, page }) => {
+          inflightRef.current.delete(flightKey);
           if (epoch !== epochRef.current) return;
           setGroups((prev) => {
             const g = prev[key] ?? EMPTY;
@@ -164,7 +172,16 @@ export function useHistoryArchive(opts: {
     const qs = historyCountBounds(bounds).join(",");
     void request<{ counts: number[] }>(`/api/v1/radar/matches/counts?bounds=${qs}`)
       .then((res) => {
-        if (epoch === epochRef.current && res.ok && Array.isArray(res.body?.counts)) setCounts(res.body.counts);
+        if (epoch !== epochRef.current) return;
+        const status = (res as { status?: number }).status;
+        if (!res.ok && (status === 404 || status === 405)) {
+          setSupported(false); // older server: range paging would just repeat the newest page
+          return;
+        }
+        if (res.ok && Array.isArray(res.body?.counts)) {
+          setSupported(true);
+          setCounts(res.body.counts);
+        }
       })
       .catch(() => {
         /* counts are decorative; headers fall back to loaded totals */
@@ -172,7 +189,7 @@ export function useHistoryArchive(opts: {
   }, [enabled, bounds, headKey, request]);
 
   return useMemo(
-    () => ({ bounds, groups, open, counts, toggle, reveal, loadMore, apply, reset }),
-    [bounds, groups, open, counts, toggle, reveal, loadMore, apply, reset]
+    () => ({ bounds, groups, open, counts, supported, toggle, reveal, loadMore, apply, reset }),
+    [bounds, groups, open, counts, supported, toggle, reveal, loadMore, apply, reset]
   );
 }

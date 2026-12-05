@@ -1004,11 +1004,16 @@ export const PostGameView: React.FC<Props> = ({
           );
   }
 
-  function renderHistoryList(onPicked?: () => void) {
+  function renderHistoryList(onPicked?: () => void, listId = "history-rail") {
     const todayCount = groupCounts.today;
     const todayItems = groupedHistory.today;
+    const todayState = archive?.groups.today;
     const showTodayMore =
-      !!archive && typeof todayCount === "number" && todayCount > todayItems.length;
+      !!archive &&
+      typeof todayCount === "number" &&
+      todayCount > todayItems.length &&
+      todayState?.hasMore !== false &&
+      !todayState?.error;
     if (totalCount === 0) {
       return (
         <div className="empty-state">
@@ -1030,7 +1035,16 @@ export const PostGameView: React.FC<Props> = ({
         )}
         {todayItems.map((item) => renderHistoryItem(item, onPicked))}
         {showTodayMore && renderLoadMore("today", todayItems[todayItems.length - 1] ?? null)}
-        {FOLDED_HISTORY_GROUPS.map((key) => {
+        {todayState?.error && !todayState.loading && (
+          <button
+            type="button"
+            className="w-full px-2.5 py-1.5 meta text-left text-[var(--danger)] hover:bg-[var(--bg-subtle)] rounded-md cursor-pointer"
+            onClick={() => archive?.loadMore("today", todayItems[todayItems.length - 1] ?? null)}
+          >
+            {zh ? "加载失败，点击重试" : "Failed to load · retry"}
+          </button>
+        )}
+        {(archive?.supported ?? true) && FOLDED_HISTORY_GROUPS.map((key) => {
           const items = groupedHistory[key];
           const known = groupCounts[key];
           if (known === 0 && items.length === 0) return null;
@@ -1043,8 +1057,9 @@ export const PostGameView: React.FC<Props> = ({
                 type="button"
                 onClick={() => toggleGroup(key)}
                 aria-expanded={isOpen}
+                aria-controls={`${listId}-${key}`}
                 data-testid={`history-group-toggle-${key}`}
-                className="sticky top-0 z-10 w-full mt-1 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 meta bg-[var(--bg-app)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                className="sticky -top-1.5 z-10 w-full mt-1 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 meta bg-[var(--bg-app)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
               >
                 <span className="inline-flex items-center gap-1 font-semibold">
                   <ChevronDown
@@ -1055,11 +1070,11 @@ export const PostGameView: React.FC<Props> = ({
                 <span className="num">{known ?? (g?.loaded || !archive ? items.length : "")}</span>
               </button>
               {isOpen && (
-                <div className="space-y-0.5">
+                <div id={`${listId}-${key}`} className="space-y-0.5">
                   {items.map((item) => renderHistoryItem(item, onPicked))}
                   {g?.loading && (
-                    <div className="px-2.5 py-1.5 meta inline-flex items-center gap-1.5">
-                      <Loader2 className="w-3 h-3 animate-spin" />
+                    <div className="px-2.5 py-1.5 meta inline-flex items-center gap-1.5" role="status" aria-live="polite">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
                       {zh ? "加载中…" : "Loading…"}
                     </div>
                   )}
@@ -1144,7 +1159,7 @@ export const PostGameView: React.FC<Props> = ({
               id="postgame-history-drawer"
               className="max-h-[60vh] overflow-y-auto p-1.5 space-y-0.5 border-t border-[var(--border-color)] min-w-0"
             >
-              {renderHistoryList(() => setHistoryOpen(false))}
+              {renderHistoryList(() => setHistoryOpen(false), "history-drawer")}
             </div>
           )}
         </div>

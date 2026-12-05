@@ -190,7 +190,7 @@ export const App: React.FC = () => {
   const [activeMatch, setActiveMatch] = useState<LiveMatch | null>(null);
   const [matchHistory, setMatchHistory] = useState<MatchSummaryItem[]>([]);
   const archiveRequest = useCallback(
-    <T,>(path: string) => apiRequest<T>("GET", path) as Promise<{ ok: boolean; body: T }>,
+    <T,>(path: string) => apiRequest<T>("GET", path) as Promise<{ ok: boolean; body: T; status?: number }>,
     []
   );
   const historyArchive = useHistoryArchive({

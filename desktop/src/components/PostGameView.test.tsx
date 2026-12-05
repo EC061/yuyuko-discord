@@ -894,6 +894,7 @@ describe("PostGameView grouped history rail", () => {
       groups: {},
       open: new Set(),
       counts: [3, 0, 2, 1, 1],
+      supported: true,
       toggle: vi.fn(),
       reveal: vi.fn(),
       loadMore: vi.fn(),
@@ -954,6 +955,17 @@ describe("PostGameView grouped history rail", () => {
         onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
     );
     expect(archive.reveal).toHaveBeenCalledWith("year");
+  });
+
+  it("hides folded groups against an older server without range support", () => {
+    const match = makeMatch(true);
+    render(
+      <PostGameView lang="en" match={null} history={makeHistory(match)}
+        archive={makeArchive({ supported: false, counts: null })}
+        onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    expect(screen.queryAllByTestId(/^history-group-toggle-/)).toHaveLength(0);
+    expect(screen.getAllByTestId("history-group-today").length).toBeGreaterThan(0);
   });
 });
 
