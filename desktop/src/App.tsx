@@ -728,7 +728,8 @@ export const App: React.FC = () => {
         },
         (_source) => {
           const cur = liveMatchRef.current;
-          if (!cur) return;
+          // Already retired (e.g. results arrived over WS in the same tick): don't overwrite with a stale copy.
+          if (!cur || endedLiveIdsRef.current.has(cur.id)) return;
           if (cur.status === "unsupported_mode") {
             // No post-game for unsupported modes, but the battle is over: clear the radar.
             endedLiveIdsRef.current.add(cur.id);
