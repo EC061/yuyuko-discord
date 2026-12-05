@@ -278,7 +278,12 @@ function makePlanResponse() {
   };
 }
 
-function Harness({ lang = "zh" as "zh" | "en", initialMode = "plan" as PlanSimMode, initialState = makeState() }) {
+function Harness({
+  lang = "zh" as "zh" | "en",
+  initialMode = "plan" as PlanSimMode,
+  initialState = makeState(),
+  snapshot = makeSnapshot(),
+}) {
   const [st, setSt] = useState<PersistedFestiveState>(initialState);
   const [mode, setMode] = useState<PlanSimMode>(initialMode);
   return (
@@ -286,7 +291,7 @@ function Harness({ lang = "zh" as "zh" | "en", initialMode = "plan" as PlanSimMo
       lang={lang}
       currency="USD"
       onChangeCurrency={vi.fn()}
-      snapshot={makeSnapshot()}
+      snapshot={snapshot}
       state={st}
       onUpdateState={(patch) => setSt((prev) => ({ ...prev, ...patch }))}
       onApplyScrubbedToWhatIf={vi.fn()}
@@ -297,6 +302,33 @@ function Harness({ lang = "zh" as "zh" | "en", initialMode = "plan" as PlanSimMo
 }
 
 describe("PlanAndSimulateTab unified redesign", () => {
+  it("sends an owned New Jersey BF as owned and shows the Golden Gift outlook and expected end result", async () => {
+    apiRequestMock.mockResolvedValue({ ok: true, status: 200, body: makePlanResponse() });
+    const snap = makeSnapshot();
+    snap.santa_pool.battle_forged_ship = {
+      ship_id: 3539941073, name_en: "New Jersey BF", name_zh: "新泽西 BF", tier: 10,
+      ship_type: "Battleship", nation: "usa", icon_small: "", owned: true,
+    };
+    render(<Harness lang="zh" initialMode="plan" snapshot={snap} />);
+    fireEvent.click(screen.getAllByRole("button", { name: /生成最优买船方案/ })[0]);
+    await waitFor(() => expect(screen.getByText("最终结果总览")).toBeTruthy());
+    expect(apiRequestMock.mock.calls[0][2].owned_ship_ids).toContain(3539941073);
+
+    const outlook = await screen.findByTestId("plan-golden-outlook", {}, { timeout: 4000 });
+    expect(outlook.textContent).toContain("本方案金箱可得");
+    expect(outlook.textContent).toContain("已拥有"); // New Jersey BF owned → no chance shown
+    const end = screen.getByTestId("plan-end-result");
+    expect(end.textContent).toContain("预期最终结果");
+    expect(end.textContent).toContain("剩余达布隆");
+    // Steel is left out of the request unless steel→coal is allowed, so the wallet steel is used.
+    expect(end.textContent).toContain("钢铁");
+
+    // A stale plan hides both cards.
+    fireEvent.change(screen.getByLabelText("现金预算上限"), { target: { value: "250" } });
+    expect(screen.queryByTestId("plan-end-result")).toBeNull();
+    expect(screen.queryByTestId("plan-golden-outlook")).toBeNull();
+  });
+
   it("labels Coal manual, tracks WG override/reset, toggles Snowflake coal idempotently, flags stale plans, and shows Birthday split + Alternatives", async () => {
     apiRequestMock.mockResolvedValue({ ok: true, status: 200, body: makePlanResponse() });
 

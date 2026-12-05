@@ -245,6 +245,17 @@ export interface FestiveSnapshotResponse {
       icon_small: string;
       owned: boolean;
     }>;
+    /** New Jersey BF: only from the Golden Gift's Battle Forged branch (older servers omit it). */
+    battle_forged_ship?: {
+      ship_id: number;
+      name_en: string;
+      name_zh: string;
+      tier: number;
+      ship_type: string;
+      nation: string;
+      icon_small: string;
+      owned: boolean;
+    } | null;
   };
 }
 

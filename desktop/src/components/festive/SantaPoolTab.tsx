@@ -4,6 +4,7 @@ import { computeEffectivePoolRates } from "../../lib/festive/simulatorEngine";
 import { formatTier } from "../../lib/radarMath";
 import type { Lang } from "../../types";
 import type { ContainerId, FestiveSnapshotResponse, PoolKey, PoolShipItem } from "../../types/festive";
+import { GoldenPoolSection } from "./GoldenGiftCards";
 
 interface Props {
   lang: Lang;
@@ -14,6 +15,8 @@ interface Props {
   onToggleWishlist: (shipId: number) => void;
   onResetWhatIf: () => void;
   onClearWishlist: () => void;
+  /** Planner's Golden Gift pity, for the New Jersey BF calculator. */
+  goldenPity?: number;
 }
 
 const POOL_META: Array<{ key: PoolKey; titleZh: string; titleEn: string; accent: string }> = [
@@ -31,6 +34,7 @@ export const SantaPoolTab: React.FC<Props> = ({
   onToggleWishlist,
   onResetWhatIf,
   onClearWishlist,
+  goldenPity = 0,
 }) => {
   const zh = lang === "zh";
   const [rateBox, setRateBox] = useState<ContainerId>("santas_ultra_gift");
@@ -326,6 +330,19 @@ export const SantaPoolTab: React.FC<Props> = ({
           </section>
         );
       })}
+
+      {/* Golden Gift ships can't be bought with coal or doubloons: the purchase filters hide the section. */}
+      {acqFilter === "all" && (
+        <GoldenPoolSection
+          lang={lang}
+          snapshot={snapshot}
+          wishlistIds={wishSet}
+          onToggleWishlist={onToggleWishlist}
+          goldenPity={goldenPity}
+          statusFilter={statusFilter}
+          query={query}
+        />
+      )}
     </div>
   );
 };

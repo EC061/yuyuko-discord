@@ -92,9 +92,19 @@ class FestiveService:
         clan_steel_pct: int | None,
         clan_rp_pct: int | None,
     ) -> dict[str, Any]:
-        owned_set = set(port.ship_ids)
         santa_pools = catalog["santa_pools"]
         golden_cfg = catalog["nested_containers"]["golden_gift"]
+        bf_cfg = golden_cfg.get("exhaustion_branch") or {}
+        # Pool ownership: port ships plus catalog-listed ships the encyclopedia doesn't know yet
+        # (excluded as "unknown" only so they stay out of Snowflake tier counts).
+        catalog_pool_ids = {int(i["ship_id"]) for pk in POOL_KEYS for i in santa_pools[pk]}
+        catalog_pool_ids |= {int(sid) for grp in golden_cfg["ship_groups"].values() for sid in grp["ship_ids"]}
+        if bf_cfg.get("ship_id"):
+            catalog_pool_ids.add(int(bf_cfg["ship_id"]))
+        unknown_owned = {
+            int(e["ship_id"]) for e in (port.excluded or []) if e.get("reason") == "unknown"
+        } & catalog_pool_ids
+        owned_set = set(port.ship_ids) | unknown_owned
         fallback_ships = catalog.get("fallback_ships") or {}
 
         # Collect all ship_ids for one single SQLite IN(...) query
@@ -105,6 +115,8 @@ class FestiveService:
         for grp in golden_cfg["ship_groups"].values():
             for sid in grp["ship_ids"]:
                 all_ids.add(int(sid))
+        if bf_cfg.get("ship_id"):
+            all_ids.add(int(bf_cfg["ship_id"]))
 
         ships_map = self.repo.get_ships_map(list(all_ids))
 
@@ -202,6 +214,16 @@ class FestiveService:
                     }
                 )
 
+        # New Jersey BF: reachable only through the Golden Gift's Battle Forged branch.
+        battle_forged_ship: dict[str, Any] | None = None
+        if bf_cfg.get("ship_id"):
+            bf_sid = int(bf_cfg["ship_id"])
+            bf_disp = _ship_display(bf_sid)
+            if bf_sid not in ships_map and not (fallback_ships.get(str(bf_sid)) or {}).get("name_en"):
+                fallback_name = str(bf_cfg.get("ship_name_en") or f"Ship-{bf_sid}")
+                bf_disp["name_en"] = bf_disp["name_zh"] = fallback_name
+            battle_forged_ship = {"ship_id": bf_sid, **bf_disp, "owned": bf_sid in owned_set}
+
         sold_tt_hydrated = [
             {"ship_id": sid, **_ship_display(sid)}
             for sid in port.sold_tech_tree_ids
@@ -255,6 +277,7 @@ class FestiveService:
                 "rates": rates_by_container,
                 "pools": pools_hydrated,
                 "golden_pool": golden_hydrated,
+                "battle_forged_ship": battle_forged_ship,
             },
         }
 

@@ -26,9 +26,11 @@ import {
   formatMinorCurrency,
   parseMajorToMinor,
   runSimulationLocal,
+  MAX_SIM_BOXES_PER_CONTAINER,
   type SimulateInput,
 } from "../../lib/festive/simulatorEngine";
 import { useTheme } from "../../lib/themes";
+import { PlanEndResultCard, PlanGoldenOutlookCard } from "./GoldenGiftCards";
 import type { CurrencyCode, Lang } from "../../types";
 import type {
   BirthdayCouponMode,
@@ -211,8 +213,19 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
     for (const s of snapshot.santa_pool.golden_pool || []) {
       if (s.owned) out.push(s.ship_id);
     }
+    // New Jersey BF (Battle Forged branch): owned means duplicate steel, not a new ship.
+    const bf = snapshot.santa_pool.battle_forged_ship;
+    if (bf?.owned) out.push(bf.ship_id);
     return out;
   }, [snapshot]);
+
+  const festivePoolTotal = useMemo(
+    () =>
+      (["common", "uncommon", "rare"] as PoolKey[]).reduce((n, pk) => n + snapshot.santa_pool.pools[pk].length, 0) +
+      (snapshot.santa_pool.golden_pool || []).length +
+      (snapshot.santa_pool.battle_forged_ship ? 1 : 0),
+    [snapshot]
+  );
 
   const customSimOwnedIds = useMemo(() => {
     const s = new Set<number>(baseOwnedIds);
@@ -227,6 +240,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
     }
     return Array.from(s);
   }, [baseOwnedIds, plan]);
+  const planOwnedSet = useMemo(() => new Set<number>(planOwnedIds), [planOwnedIds]);
 
   const poolShipIds = useMemo<Record<PoolKey, number[]>>(
     () => ({
@@ -365,6 +379,13 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
 
   // Only expose simResult matching the active mode so Plan/Sim never cross-contaminate
   const simResult = simState && simState.mode === mode ? simState.result : null;
+  // The plan cards must never pair a new plan's ledger with the previous plan's Monte Carlo.
+  const simMatchesPlan = Boolean(
+    simResult &&
+      (["santas_ultra_gift", "santas_mega_gift", "santas_gift"] as ContainerId[]).every(
+        (cid) => Number(simResult.box_counts?.[cid] ?? 0) === Math.min(MAX_SIM_BOXES_PER_CONTAINER, planBoxes[cid])
+      )
+  );
 
   useEffect(() => {
     if (activeTotalBoxes <= 0 || (mode === "plan" && !plan)) {
@@ -2013,6 +2034,40 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                 )}
               </div>
 
+              {planStep5?.bf_only_remaining && (
+                <div className="card p-3 text-xs text-[var(--text-secondary)]" data-testid="plan-bf-only-note">
+                  {zh
+                    ? "圣诞船池与金箱池均已集齐，只剩新泽西 BF（战火锻造补给箱）。方案不会为它自动购买补给箱，请到「船池」查看新泽西 BF 计算器估算所需金箱。"
+                    : "Santa and Golden pools are complete; only New Jersey BF (Battle Forged) is left. The plan doesn't buy crates for it alone. See the New Jersey BF calculator in the Ship Pool tab."}
+                </div>
+              )}
+
+              {/* Golden Gift outlook + expected end result (hidden while the plan is stale or re-simulating) */}
+              {!isPlanStale && !simBusy && planView.totalBoxes > 0 && simResult && simMatchesPlan && (
+                <PlanGoldenOutlookCard
+                  lang={lang}
+                  snapshot={snapshot}
+                  planOwnedIds={planOwnedSet}
+                  simResult={simResult}
+                  goldenPity={state.pityCounters.golden_gift ?? 0}
+                />
+              )}
+              {!isPlanStale && !simBusy && (planView.totalBoxes === 0 || (simResult && simMatchesPlan)) && (
+                <PlanEndResultCard
+                  lang={lang}
+                  plan={plan}
+                  simResult={planView.totalBoxes > 0 ? simResult : null}
+                  festiveOwnedBefore={baseOwnedIds.length}
+                  festiveTotal={festivePoolTotal}
+                  wallet={{
+                    steel: state.walletManual.steel,
+                    credits: effectiveCredits,
+                    steelInPlan: state.guardrails.allowSteelToCoal,
+                    creditsInPlan: state.guardrails.includeTechTreeRebuy,
+                  }}
+                />
+              )}
+
               {/* 3. Integrated Live Monte Carlo Preview for the Recommended Plan */}
               {planView.totalBoxes > 0 && (
                 <div className="card p-4 space-y-2.5 text-xs">
@@ -2031,9 +2086,10 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                       {simResult && (
                         <>
                           <span className="chip chip-neutral text-[var(--friendly)]">
-                            {zh ? "出船 P10/P50/P90:" : "Ships P10/50/90:"}{" "}
-                            {simResult.summary.total_ships.p10} / {simResult.summary.total_ships.p50} /{" "}
-                            {simResult.summary.total_ships.p90}
+                            {zh ? "出船（含金箱）P10/P50/P90:" : "Ships incl. Golden P10/50/90:"}{" "}
+                            {(simResult.summary.total_all_ships ?? simResult.summary.total_ships).p10} /{" "}
+                            {(simResult.summary.total_all_ships ?? simResult.summary.total_ships).p50} /{" "}
+                            {(simResult.summary.total_all_ships ?? simResult.summary.total_ships).p90}
                           </span>
                           {simResult.wishlist.unowned_target_count > 0 && (
                             <span className="chip" style={WARNING_CHIP_STYLE}>
