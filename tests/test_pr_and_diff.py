@@ -432,6 +432,11 @@ def test_v2_short_blowout_scales_expectations_and_lowers_confidence() -> None:
     assert ctx["short_game"] is True
     short = _v2(DD, "Destroyer", duration_sec=350, life_time_sec=350, match_xp_context=ctx, **kw)
     assert short["breakdown"]["time_factor"] == 0.5 and short["breakdown"]["short_game"] is True
+    # The exported utility baselines, scaled by time_factor, reproduce the rating's S ratio in a short game.
+    sb = short["breakdown"]
+    s_short = next(f["ratio"] for f in sb["factors"] if f["key"] == "S")
+    assert s_short == pytest.approx(min(2.5, 20000 / (sb["expected_spotting"] * sb["time_factor"])), rel=1e-2)
+    assert sb["expected_potential"] == full["breakdown"]["expected_potential"]
     assert short["confidence"] == "medium"
     d_full = next(f["ratio"] for f in full["breakdown"]["factors"] if f["key"] == "D")
     d_short = next(f["ratio"] for f in short["breakdown"]["factors"] if f["key"] == "D")
