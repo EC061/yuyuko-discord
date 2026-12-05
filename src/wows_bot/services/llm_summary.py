@@ -24,6 +24,11 @@ from wows_bot.services.postgame_analyzer import (
 from wows_bot.services.ship_profiles import ResolvedShipProfile
 
 MAX_LLM_RESPONSE_BYTES = 64 * 1024
+
+# AI reviews are keyed by battle/subject/lang/input revision/model/prompt/schema, so they are
+# deployment-independent. Prod and the staging (dev) replica share one SQLite DB and must read and
+# write the same rows, otherwise a review generated on one is invisible on the other.
+AI_SUMMARY_SCOPE = "prod"
 _CONTROL_AND_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _HTML_TAG_RE = re.compile(r"<[^>]{1,80}>")
 _NEG_ZH = re.compile(r"(没有|无|未带|无法|不能|不具备|缺少|没带|并非|无烟|没有烟|非)")
@@ -389,7 +394,7 @@ class LLMSummaryService:
         temperature: float = 0.6,
         reasoning_effort: str = "default",
         max_tokens: int = 1800,
-        deployment_scope: str = "prod",
+        deployment_scope: str = AI_SUMMARY_SCOPE,
     ) -> None:
         self.enabled = bool(enabled and base_url and api_key and model)
         self.base_url = base_url.rstrip("/")
@@ -399,7 +404,7 @@ class LLMSummaryService:
         self.temperature = float(temperature)
         self.reasoning_effort = str(reasoning_effort or "default").strip().lower()
         self.max_tokens = int(max_tokens)
-        self.deployment_scope = str(deployment_scope or "prod")
+        self.deployment_scope = str(deployment_scope or AI_SUMMARY_SCOPE)
         self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
         self._client: httpx.AsyncClient | None = None
         self._consecutive_failures = 0

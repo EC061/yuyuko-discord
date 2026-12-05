@@ -155,7 +155,6 @@ async def run_app(settings: Settings) -> None:
         temperature=settings.llm_temperature,
         reasoning_effort=settings.llm_reasoning_effort,
         max_tokens=settings.llm_max_tokens,
-        deployment_scope=settings.wg_auth_origin,
     )
 
     def _build_bot() -> WoWSDiscordBot:

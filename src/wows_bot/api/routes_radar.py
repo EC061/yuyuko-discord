@@ -454,7 +454,6 @@ def _get_llm_service(container: ApiContainer) -> LLMSummaryService:
         temperature=s.llm_temperature,
         reasoning_effort=s.llm_reasoning_effort,
         max_tokens=s.llm_max_tokens,
-        deployment_scope=s.wg_auth_origin,
     )
 
 

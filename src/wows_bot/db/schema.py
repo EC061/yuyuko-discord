@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -859,6 +859,24 @@ MIGRATION_V15_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_daily_snapshots_date ON daily_snapshots(snapshot_date, realm, account_id)",
 )
 
+# AI reviews are shared across prod and the staging replica (one scope, see llm_summary.AI_SUMMARY_SCOPE).
+# Fold finished staging reviews into the shared scope; staging rows stay (additive) but are no longer read.
+MIGRATION_V16_SQL: tuple[str, ...] = (
+    """
+    INSERT OR IGNORE INTO match_ai_summaries (
+        deployment_scope, battle_key, subject_account_db_id, lang, input_revision, model_id,
+        prompt_version, schema_version, status, lease_token, lease_expires_at, generator_kind,
+        summary_json, created_at, updated_at
+    )
+    SELECT 'prod', battle_key, subject_account_db_id, lang, input_revision, model_id,
+           prompt_version, schema_version, status, NULL, NULL, generator_kind,
+           summary_json, created_at, updated_at
+      FROM match_ai_summaries
+     WHERE deployment_scope <> 'prod' AND status = 'ready' AND generator_kind = 'llm'
+       AND summary_json IS NOT NULL
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -875,6 +893,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     13: MIGRATION_V13_SQL,
     14: MIGRATION_V14_SQL,
     15: MIGRATION_V15_SQL,
+    16: MIGRATION_V16_SQL,
 }
 
 
