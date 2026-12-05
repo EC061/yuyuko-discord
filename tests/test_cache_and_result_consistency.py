@@ -254,6 +254,8 @@ async def test_festive_authed_port_instant_and_5min_swr(tmp_path: Path) -> None:
         assert snap["target"]["stale"] is False
         assert snap["private_wallet"]["gold"] == 2500
         assert [s["ship_id"] for s in snap["sold_tech_tree_ships"]] == [1003]
+        bf = snap["santa_pool"]["battle_forged_ship"]
+        assert bf["ship_id"] == 3539941073 and bf["owned"] is False and bf["name_en"]
 
         # Age private snapshot past 1 hour (2h old): MUST still return stale=False + refreshing=True
         # on an active authorization (never falsely prompting re-auth!) and refresh in background!

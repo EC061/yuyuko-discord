@@ -1424,7 +1424,8 @@ def optimize_acquisition(
     )
     bf_sid = int((golden_cfg.get("exhaustion_branch") or {}).get("ship_id") or 3539941073)
     rem_bf_ships = 0 if bf_sid in working_owned else 1
-    any_ships_remaining = total_rem_after_scrub > 0 or rem_golden_ships > 0
+    # New Jersey BF (Battle Forged branch) is still a crate target once both pools are complete.
+    any_ships_remaining = total_rem_after_scrub > 0 or rem_golden_ships > 0 or rem_bf_ships > 0
 
     def _cash_bundles_sorted(container_id: str) -> list[dict[str, Any]]:
         out = []

@@ -1,0 +1,137 @@
+// @vitest-environment jsdom
+import React from "react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FestiveSnapshotResponse, SimulationResult } from "../../types/festive";
+import { GoldenPoolSection, PlanEndResultCard, PlanGoldenOutlookCard, formatChance } from "./GoldenGiftCards";
+
+afterEach(() => cleanup());
+
+const slot = (bp: number) => [{ slot_index: 0, is_primary: true, outcomes: [
+  { type: "container", container_id: "golden_gift", amount: 1, weight_bp: bp },
+] }];
+const ship = (ship_id: number, name: string, group: string, owned = false) => ({
+  ship_id, pool: "golden" as const, group, name_en: name, name_zh: name, tier: 10, ship_type: "Battleship",
+  nation: "usa", icon_small: "", owned,
+});
+
+function snapshot(opts: { stdOwned?: boolean; variantsOwned?: boolean; bfOwned?: boolean } = {}) {
+  return {
+    season: {
+      containers: {
+        santas_gift: { slots: slot(100), doubloon_bundles: [{ count: 1, doubloons: 250 }] },
+        santas_mega_gift: { slots: slot(1000), doubloon_bundles: [{ count: 20, doubloons: 18750 }] },
+        santas_ultra_gift: { slots: slot(2000) },
+      },
+      nested_containers: {
+        golden_gift: {
+          vortex_id: 1, name_zh: "金色礼物补给箱", name_en: "Golden Gift", guaranteed_ship_at: 10,
+          duplicate_compensation: { resource: "steel", amount: 1250 },
+          exhaustion_branch: { name_en: "Battle Forged", ship_name_en: "New Jersey BF", ship_id: 99, pity_threshold: 3, ship_drop_bp: 5000, compensation_steel: 2500 },
+          ship_groups: { standard: { weight_bp: 9999, ship_ids: [1, 2] }, golden: { weight_bp: 1, ship_ids: [11] } },
+          slots: [{ slot_index: 0, is_primary: true, outcomes: [
+            { type: "nested_ship_group", group: "standard", weight_bp: 1000 },
+            { type: "resource", resource: "steel", amount: 3000, weight_bp: 9000 },
+          ] }],
+        },
+      },
+    },
+    santa_pool: {
+      pools: { common: [], uncommon: [], rare: [] },
+      golden_pool: [
+        ship(1, "Iowa Gold-Std", "standard", !!opts.stdOwned),
+        ship(2, "Montana Std", "standard", !!opts.stdOwned),
+        ship(11, "Golden Iwami", "golden", !!opts.variantsOwned),
+      ],
+      battle_forged_ship: { ship_id: 99, name_en: "New Jersey BF", name_zh: "新泽西 BF", tier: 10, ship_type: "Battleship", nation: "usa", icon_small: "", owned: !!opts.bfOwned },
+    },
+  } as unknown as FestiveSnapshotResponse;
+}
+
+const q = (mean: number, p10 = mean, p50 = mean, p90 = mean) => ({ mean, p10, p50, p90 });
+function sim(over: Partial<SimulationResult["summary"]> = {}): SimulationResult {
+  return {
+    trials: 5000, seed: 1, season_id: "x", box_counts: {} as never, reinvest_doubloons: false,
+    summary: {
+      total_ships: q(10), total_all_ships: q(11, 8, 11, 14), rare_ships: q(1), uncommon_ships: q(3), common_ships: q(6),
+      golden_gifts: q(4.2, 1, 4, 8), golden_ships: q(0.6), battle_forged_opened: q(0), battle_forged_ships: q(0),
+      doubloons: q(5000), doubloons_gross: q(5000), coal: q(20000), steel: q(3000), research_points: q(800),
+      credits: q(1_000_000), premium_days: q(30), reinvested_boxes: q(0), ...over,
+    },
+    wishlist: { unowned_target_count: 0, prob_at_least_one: 0, prob_at_least_one_ci95: [0, 0], prob_all: 0, prob_all_ci95: [0, 0] },
+  } as SimulationResult;
+}
+
+describe("GoldenPoolSection", () => {
+  const base = { lang: "zh" as const, wishlistIds: new Set<number>(), onToggleWishlist: vi.fn(), goldenPity: 0, query: "" };
+
+  it("lists the pool with odds, locks New Jersey BF until the pool is complete, and filters", () => {
+    const { rerender } = render(<GoldenPoolSection {...base} snapshot={snapshot()} statusFilter="all" />);
+    const sec = screen.getByTestId("golden-pool-section");
+    expect(sec.textContent).toContain("金色礼物补给箱");
+    expect(within(screen.getByTestId("golden-ship-1")).getByText("标准 99.99%")).toBeTruthy();
+    expect(screen.getByTestId("golden-ship-11").textContent).toContain("0.01%");
+    expect(within(screen.getByTestId("golden-ship-99")).getByLabelText("未解锁")).toBeTruthy();
+    expect(screen.getByTestId("new-jersey-calculator").textContent).toContain("预计还需金箱");
+
+    // Standard owned: golden variants become certain; whole pool owned unlocks New Jersey BF.
+    rerender(<GoldenPoolSection {...base} snapshot={snapshot({ stdOwned: true })} statusFilter="all" />);
+    expect(screen.getByTestId("golden-ship-11").textContent).toContain("每次出船必出");
+    rerender(<GoldenPoolSection {...base} snapshot={snapshot({ stdOwned: true, variantsOwned: true })} statusFilter="unowned" />);
+    expect(screen.queryByTestId("golden-ship-1")).toBeNull();
+    expect(within(screen.getByTestId("golden-ship-99")).queryByLabelText("未解锁")).toBeNull();
+
+    rerender(<GoldenPoolSection {...base} snapshot={snapshot({ bfOwned: true })} statusFilter="all" />);
+    expect(screen.getByTestId("new-jersey-calculator").textContent).toContain("已拥有新泽西 BF");
+  });
+
+  it("supports the wishlist star", () => {
+    const onToggleWishlist = vi.fn();
+    render(<GoldenPoolSection {...base} onToggleWishlist={onToggleWishlist} snapshot={snapshot()} statusFilter="all" />);
+    fireEvent.click(within(screen.getByTestId("golden-ship-99")).getByTitle("加入/移除心愿单"));
+    expect(onToggleWishlist).toHaveBeenCalledWith(99);
+  });
+});
+
+describe("plan cards", () => {
+  it("formats rare chances without rounding to zero", () => {
+    expect(formatChance(0.0004, 5000, false)).toBe("<0.1%");
+    expect(formatChance(0, 5000, false)).toBe("0% (none in 5,000 runs)");
+    expect(formatChance(0.1234, 5000, true)).toBe("12.3%");
+  });
+
+  it("shows Golden Gift drops, golden ships and the New Jersey BF chance", () => {
+    render(
+      <PlanGoldenOutlookCard lang="en" snapshot={snapshot()} planOwnedIds={new Set()} simResult={sim({ battle_forged_ships: q(0.0004) })} goldenPity={0} />
+    );
+    const card = screen.getByTestId("plan-golden-outlook");
+    expect(card.textContent).toContain("4.2");
+    expect(card.textContent).toContain("P10–P90 1–8");
+    expect(card.textContent).toContain("<0.1%");
+    expect(card.textContent).toContain("3 still obtainable");
+  });
+
+  it("adds crate drops to the plan's balances and uses wallet steel/credits when the plan left them out", () => {
+    const plan = {
+      scrubbed_ship_ids: [5, 6],
+      ledger: {
+        consumed: { doubloons: 0, coal: 0, steel: 0, credits: 0 },
+        ending_balances: { cash_formatted: "$12.00", doubloons: 1000, coal: 500, steel: 0, credits: 0, festive_tokens: 2 },
+      },
+    };
+    render(
+      <PlanEndResultCard
+        lang="en" plan={plan} simResult={sim()} festiveOwnedBefore={20} festiveTotal={80}
+        wallet={{ steel: 40_000, credits: 9_000_000, steelInPlan: false, creditsInPlan: false }}
+      />
+    );
+    const card = screen.getByTestId("plan-end-result");
+    expect(card.textContent).toContain("33 / 80"); // 20 + 2 bought + 11 crates
+    expect(card.textContent).toContain("P10–P90 30–36");
+    expect(card.textContent).toContain("6,000"); // 1,000 doubloons + 5,000 drops
+    expect(card.textContent).toContain("20,500"); // coal
+    expect(card.textContent).toContain("43,000"); // wallet steel 40,000 + 3,000
+    expect(card.textContent).toContain("10,000,000"); // wallet credits + 1,000,000
+    expect(card.textContent).toContain("+800");
+  });
+});

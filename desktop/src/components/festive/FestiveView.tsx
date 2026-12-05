@@ -656,6 +656,7 @@ export const FestiveView: React.FC<Props> = ({
                 <SantaPoolTab
                   lang={lang}
                   snapshot={snapshot}
+                  goldenPity={state.pityCounters.golden_gift ?? 0}
                   whatIfOwnedIds={state.whatIfOwnedIds}
                   wishlistIds={state.wishlistIds}
                   onToggleWhatIf={(sid) => {
