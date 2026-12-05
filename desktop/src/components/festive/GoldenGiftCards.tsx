@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { Check, Gift, Lock, Star } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Gift, Lock, Star } from "lucide-react";
 import { formatTier } from "../../lib/radarMath";
 import { computeGoldenGiftOutlook, goldenGiftRateByContainer } from "../../lib/festive/goldenGift";
 import type { Lang } from "../../types";
@@ -107,6 +107,8 @@ export function GoldenPoolSection({
   goldenPity,
   statusFilter,
   query,
+  expanded = true,
+  onToggleExpand,
 }: {
   lang: Lang;
   snapshot: FestiveSnapshotResponse;
@@ -115,6 +117,9 @@ export function GoldenPoolSection({
   goldenPity: number;
   statusFilter: "all" | "unowned" | "owned" | "wishlist";
   query: string;
+  /** Controlled expanded state (defaults to true when uncontrolled). */
+  expanded?: boolean;
+  onToggleExpand?: () => void;
 }) {
   const zh = lang === "zh";
   const golden = snapshot.season.nested_containers.golden_gift;
@@ -148,76 +153,102 @@ export function GoldenPoolSection({
   const variantBadge = () =>
     goldChip(stdLeft > 0 ? (zh ? "0.01% · 标准船集齐后必出" : "0.01% · certain after standard") : zh ? "每次出船必出" : "Every ship hit");
 
+  const headerContent = (
+    <>
+      <div className="flex items-center gap-2">
+        {onToggleExpand &&
+          (expanded ? (
+            <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+          ) : (
+            <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+          ))}
+        <Gift className="w-4 h-4 shrink-0" style={{ color: GOLD }} />
+        <span className="font-bold text-sm">{zh ? golden.name_zh : golden.name_en}</span>
+        <span className="text-xs text-[var(--text-muted)] tnum">
+          {outlook.standardTotal + outlook.goldenTotal - stdLeft - outlook.goldenRemaining} /{" "}
+          {outlook.standardTotal + outlook.goldenTotal}
+          {bf ? ` · ${zh ? "新泽西 BF" : "New Jersey BF"} ${bf.owned ? "✓" : "—"}` : ""}
+        </span>
+      </div>
+      <div className="text-[11px] text-[var(--text-muted)] tnum">
+        {zh
+          ? `开金箱 ${pct(outlook.shipChance)} 出船 · 第 ${outlook.pityLimit} 个必出 · 平均 ${fmt(outlook.giftsPerShip, 1)} 个金箱 1 艘`
+          : `${pct(outlook.shipChance)} ship per Golden Gift · guaranteed on #${outlook.pityLimit} · ~${fmt(outlook.giftsPerShip, 1)} gifts per ship`}
+        {" · "}
+        {zh
+          ? `金箱掉率：终极 ${pct(rates.santas_ultra_gift)} / 超级 ${pct(rates.santas_mega_gift)} / 普通 ${pct(rates.santas_gift)}`
+          : `Drop rate: Ultra ${pct(rates.santas_ultra_gift)} / Mega ${pct(rates.santas_mega_gift)} / Gift ${pct(rates.santas_gift)}`}
+      </div>
+    </>
+  );
+
   return (
     <section className="card p-4 space-y-3" data-testid="golden-pool-section">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Gift className="w-4 h-4" style={{ color: GOLD }} />
-          <span className="font-bold text-sm">{zh ? golden.name_zh : golden.name_en}</span>
-          <span className="text-xs text-[var(--text-muted)] tnum">
-            {outlook.standardTotal + outlook.goldenTotal - stdLeft - outlook.goldenRemaining} /{" "}
-            {outlook.standardTotal + outlook.goldenTotal}
-            {bf ? ` · ${zh ? "新泽西 BF" : "New Jersey BF"} ${bf.owned ? "✓" : "—"}` : ""}
-          </span>
-        </div>
-        <div className="text-[11px] text-[var(--text-muted)] tnum">
-          {zh
-            ? `开金箱 ${pct(outlook.shipChance)} 出船 · 第 ${outlook.pityLimit} 个必出 · 平均 ${fmt(outlook.giftsPerShip, 1)} 个金箱 1 艘`
-            : `${pct(outlook.shipChance)} ship per Golden Gift · guaranteed on #${outlook.pityLimit} · ~${fmt(outlook.giftsPerShip, 1)} gifts per ship`}
-          {" · "}
-          {zh
-            ? `金箱掉率：终极 ${pct(rates.santas_ultra_gift)} / 超级 ${pct(rates.santas_mega_gift)} / 普通 ${pct(rates.santas_gift)}`
-            : `Drop rate: Ultra ${pct(rates.santas_ultra_gift)} / Mega ${pct(rates.santas_mega_gift)} / Gift ${pct(rates.santas_gift)}`}
-        </div>
-      </div>
-
-      {visibleStd.length + visibleVar.length === 0 && !showBf ? (
-        <div className="text-xs text-[var(--text-muted)] py-3 text-center">
-          {zh ? "当前筛选条件下无匹配战舰。" : "No ships match the current filters."}
-        </div>
+      {onToggleExpand ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={onToggleExpand}
+          className="w-full text-left flex flex-wrap items-center justify-between gap-2 cursor-pointer"
+        >
+          {headerContent}
+        </button>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2">
-          {visibleStd.map((s) => (
-            <ShipTile
-              key={s.ship_id}
-              zh={zh}
-              ship={s}
-              owned={s.owned}
-              wish={wishlistIds.has(s.ship_id)}
-              onToggleWishlist={onToggleWishlist}
-              badge={goldChip(zh ? "标准 99.99%" : "Standard 99.99%")}
-            />
-          ))}
-          {visibleVar.map((s) => (
-            <ShipTile
-              key={s.ship_id}
-              zh={zh}
-              ship={s}
-              owned={s.owned}
-              wish={wishlistIds.has(s.ship_id)}
-              onToggleWishlist={onToggleWishlist}
-              badge={variantBadge()}
-            />
-          ))}
-          {showBf && bf && (
-            <ShipTile
-              zh={zh}
-              ship={bf as BfShip}
-              owned={bf.owned}
-              locked={!outlook.newJersey.unlocked}
-              wish={wishlistIds.has(bf.ship_id)}
-              onToggleWishlist={onToggleWishlist}
-              badge={goldChip(
-                zh
-                  ? `战火锻造 ${pct(outlook.newJersey.dropChance)} · 第 ${outlook.newJersey.pityLimit} 箱必出`
-                  : `Battle Forged ${pct(outlook.newJersey.dropChance)} · #${outlook.newJersey.pityLimit} guaranteed`
-              )}
-            />
-          )}
-        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">{headerContent}</div>
       )}
 
-      <NewJerseyCalculator zh={zh} outlook={outlook} goldenPity={goldenPity} />
+      {expanded && (
+        <>
+          {visibleStd.length + visibleVar.length === 0 && !showBf ? (
+            <div className="text-xs text-[var(--text-muted)] py-3 text-center">
+              {zh ? "当前筛选条件下无匹配战舰。" : "No ships match the current filters."}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2">
+              {visibleStd.map((s) => (
+                <ShipTile
+                  key={s.ship_id}
+                  zh={zh}
+                  ship={s}
+                  owned={s.owned}
+                  wish={wishlistIds.has(s.ship_id)}
+                  onToggleWishlist={onToggleWishlist}
+                  badge={goldChip(zh ? "标准 99.99%" : "Standard 99.99%")}
+                />
+              ))}
+              {visibleVar.map((s) => (
+                <ShipTile
+                  key={s.ship_id}
+                  zh={zh}
+                  ship={s}
+                  owned={s.owned}
+                  wish={wishlistIds.has(s.ship_id)}
+                  onToggleWishlist={onToggleWishlist}
+                  badge={variantBadge()}
+                />
+              ))}
+              {showBf && bf && (
+                <ShipTile
+                  key={bf.ship_id}
+                  zh={zh}
+                  ship={bf as BfShip}
+                  owned={bf.owned}
+                  locked={!outlook.newJersey.unlocked}
+                  wish={wishlistIds.has(bf.ship_id)}
+                  onToggleWishlist={onToggleWishlist}
+                  badge={goldChip(
+                    zh
+                      ? `战火锻造 ${pct(outlook.newJersey.dropChance)} · 第 ${outlook.newJersey.pityLimit} 箱必出`
+                      : `Battle Forged ${pct(outlook.newJersey.dropChance)} · #${outlook.newJersey.pityLimit} guaranteed`
+                  )}
+                />
+              )}
+            </div>
+          )}
+
+          <NewJerseyCalculator zh={zh} outlook={outlook} goldenPity={goldenPity} />
+        </>
+      )}
     </section>
   );
 }

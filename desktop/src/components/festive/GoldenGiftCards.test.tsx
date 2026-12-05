@@ -223,16 +223,103 @@ describe("plan cards", () => {
   });
 });
 
-describe("SantaPoolTab Golden section", () => {
-  it("is hidden by the coal / doubloons / crate-only purchase filters", () => {
+describe("SantaPoolTab collapsible tiers & Golden section", () => {
+  function makeTabSnapshot() {
     const snap = snapshot();
     (snap.season as any).rollover_rule = "proportional";
     for (const c of Object.values(snap.season.containers) as any[]) {
       c.guaranteed_ship_at = 15;
       c.duplicate_compensation = { resource: "steel", amount: 1250 };
     }
+    snap.santa_pool.pools.rare = [
+      {
+        ship_id: 501,
+        pool: "rare",
+        name_en: "Puerto Rico",
+        name_zh: "波多黎各",
+        tier: 10,
+        ship_type: "Cruiser",
+        nation: "usa",
+        icon_small: "",
+        icon_medium: "",
+        owned: false,
+        acquisition: {
+          armory_coal: null,
+          armory_doubloons: null,
+          armory_steel: null,
+          armory_free_xp: null,
+          armory_rb: null,
+          crate_only: true,
+          resource_coupon_eligible: false,
+          doubloon_coupon_eligible: false,
+        },
+      },
+    ];
+    snap.santa_pool.pools.common = [
+      {
+        ship_id: 502,
+        pool: "common",
+        name_en: "Atlanta",
+        name_zh: "亚特兰大",
+        tier: 7,
+        ship_type: "Cruiser",
+        nation: "usa",
+        icon_small: "",
+        icon_medium: "",
+        owned: true,
+        acquisition: {
+          armory_coal: null,
+          armory_doubloons: 9300,
+          armory_steel: null,
+          armory_free_xp: null,
+          armory_rb: null,
+          crate_only: false,
+          resource_coupon_eligible: false,
+          doubloon_coupon_eligible: true,
+        },
+      },
+    ];
+    return snap;
+  }
+
+  it("starts all tiers collapsed and reveals each tier's ships only on click", () => {
     render(
-      <SantaPoolTab lang="en" snapshot={snap} whatIfOwnedIds={[]} wishlistIds={[]} onToggleWhatIf={vi.fn()}
+      <SantaPoolTab lang="en" snapshot={makeTabSnapshot()} whatIfOwnedIds={[]} wishlistIds={[]} onToggleWhatIf={vi.fn()}
+        onToggleWishlist={vi.fn()} onResetWhatIf={vi.fn()} onClearWishlist={vi.fn()} goldenPity={0} />
+    );
+
+    // Every tier (Rare, Uncommon, Common, Golden) starts collapsed.
+    expect(screen.queryByText("Puerto Rico")).toBeNull();
+    expect(screen.queryByText("Atlanta")).toBeNull();
+    expect(screen.queryByTestId("golden-ship-1")).toBeNull();
+
+    // Clicking a Santa tier header expands only that tier.
+    const rareHeader = within(screen.getByTestId("santa-pool-rare")).getByRole("button");
+    expect(rareHeader.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(rareHeader);
+    expect(rareHeader.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Puerto Rico")).toBeTruthy();
+    expect(screen.queryByText("Atlanta")).toBeNull();
+    expect(screen.queryByTestId("golden-ship-1")).toBeNull();
+
+    // Clicking the Golden Gift header expands the Golden pool + calculator.
+    const goldenHeader = within(screen.getByTestId("golden-pool-section")).getByRole("button");
+    fireEvent.click(goldenHeader);
+    expect(screen.getByTestId("golden-ship-1")).toBeTruthy();
+    expect(screen.getByTestId("new-jersey-calculator")).toBeTruthy();
+
+    // Expand All / Collapse All works across all tiers.
+    fireEvent.click(screen.getByRole("button", { name: "Expand All" }));
+    expect(screen.getByText("Atlanta")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse All" }));
+    expect(screen.queryByText("Puerto Rico")).toBeNull();
+    expect(screen.queryByText("Atlanta")).toBeNull();
+    expect(screen.queryByTestId("golden-ship-1")).toBeNull();
+  });
+
+  it("is hidden by the coal / doubloons / crate-only purchase filters", () => {
+    render(
+      <SantaPoolTab lang="en" snapshot={makeTabSnapshot()} whatIfOwnedIds={[]} wishlistIds={[]} onToggleWhatIf={vi.fn()}
         onToggleWishlist={vi.fn()} onResetWhatIf={vi.fn()} onClearWishlist={vi.fn()} goldenPity={0} />
     );
     expect(screen.getByTestId("golden-pool-section")).toBeTruthy();

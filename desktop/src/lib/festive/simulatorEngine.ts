@@ -256,7 +256,7 @@ export function runSimulationLocal(input: SimulateInput): SimulationResult {
   const bfBranch = gCfg.exhaustion_branch;
   const bfPityLimit = bfBranch?.pity_threshold || 3;
   const bfCompSteel = bfBranch?.compensation_steel || 2500;
-  const bfShipId = bfBranch?.ship_id || 3539941073;
+  const bfShipId = bfBranch?.ship_id || 3298768880;
   const bfBaseOwned = ownedSet.has(bfShipId);
   const bfOutcomes: SlotOutcomeConfig[] = bfBranch?.slots?.[0]?.outcomes || [
     { type: "bf_ship", weight_bp: 5000 },
