@@ -1,8 +1,9 @@
 /** Time-window helpers for the 近期战绩 / Recent Stats view (`GET /api/v1/stats/recent`). */
 
-export const RECENT_PRESET_DAYS = [1, 3, 7, 14, 30, 60, 90, 180, 365] as const;
+export const RECENT_PRESET_DAYS = [1, 3, 7, 14, 30] as const;
 export const RECENT_MIN_DAYS = 1;
-export const RECENT_MAX_DAYS = 365;
+/** Custom days / custom date may reach back this far (daily snapshots are retained ~60 days). */
+export const RECENT_MAX_DAYS = 60;
 
 export type RecentRange =
   | { mode: "preset"; days: number }
@@ -17,14 +18,14 @@ export function todayIsoDate(now: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-/** Clamp any user input to an integer day count in 1..365, or null when it isn't a number. */
+/** Clamp any user input to an integer day count in 1..RECENT_MAX_DAYS, or null when it isn't a number. */
 export function clampRecentDays(raw: unknown): number | null {
   const n = typeof raw === "number" ? raw : Number(String(raw ?? "").trim());
   if (!Number.isFinite(n) || String(raw ?? "").trim() === "") return null;
   return Math.min(RECENT_MAX_DAYS, Math.max(RECENT_MIN_DAYS, Math.round(n)));
 }
 
-/** Whole days between `sinceDate` and today, or null for a malformed / future / >365-day-old date. */
+/** Whole days between `sinceDate` and today, or null for a malformed / future / >RECENT_MAX_DAYS-old date. */
 export function daysSinceDate(sinceDate: string, now: Date = new Date()): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(sinceDate);
   if (!m) return null;

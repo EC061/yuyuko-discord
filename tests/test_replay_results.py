@@ -2539,3 +2539,37 @@ def test_self_only_breakdown_requires_owner_bound_replay_account() -> None:
                          owner_exclusive_account_ids={uploader["account_db_id"]})
     me = next(p for p in doc["players"] if p["is_self"])
     assert "earned_breakdown" not in me
+
+
+def test_null_objective_columns_never_prove_a_capture_less_lobby() -> None:
+    from wows_bot.services.rating import compute_match_xp_context
+
+    consts = _constants()
+    idx = consts["CLIENT_PUBLIC_RESULTS_INDICES"]
+
+    def lobby_zero(mutate) -> bool | None:
+        raw = _raw()
+        for row in raw["playersPublicInfo"].values():
+            mutate(row)
+        out = normalize_results(raw, consts)
+        return compute_match_xp_context(out["players"], duration_sec=900)["lobby_objective_zero"]
+
+    def zero_all(row: list) -> None:
+        for f in ("cp_capture_points", "cp_dropped_points", "capture_points", "dropped_capture_points"):
+            if f in idx:
+                row[idx[f]] = 0
+
+    def null_cp(row: list) -> None:
+        zero_all(row)
+        row[idx["cp_capture_points"]] = None
+        row[idx["cp_dropped_points"]] = None
+
+    assert lobby_zero(zero_all) is True
+    assert lobby_zero(null_cp) is None
+    # Real data in the fixture has captures.
+    assert lobby_zero(lambda row: None) is False
+    # Nulls still normalise to 0.0, so stored public fingerprints are unchanged.
+    raw = _raw()
+    for row in raw["playersPublicInfo"].values():
+        null_cp(row)
+    assert all(p["cp_capture_points"] == 0.0 and p["cp_objectives_null"] for p in normalize_results(raw, consts)["players"])

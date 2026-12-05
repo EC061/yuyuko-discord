@@ -8,6 +8,7 @@ import statistics
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from wows_bot.config import Language, Realm
@@ -17,6 +18,8 @@ from wows_bot.services.pr import ExpectedShipValues
 
 # Retain the last fetched stats, while bounding how old a public cache response can be.
 PUBLIC_STATS_MAX_FALLBACK_AGE_SECONDS = 14 * 86400
+# Daily per-account snapshots older than this are pruned (per-battle data is kept forever).
+DAILY_SNAPSHOT_RETENTION_DAYS = 60
 
 
 
@@ -698,16 +701,25 @@ class Repository:
 
     @staticmethod
     def _read_daily_snapshot(
-        conn: Any, realm: str, account_id: int, target_date: str, *, month_start: str | None = None,
+        conn: Any,
+        realm: str,
+        account_id: int,
+        target_date: str,
+        *,
+        month_start: str | None = None,
+        min_date: str | None = None,
     ) -> dict[str, Any] | None:
         if month_start is None:
+            # Newest snapshot on/before the target, else the earliest one; never older than `min_date`.
             target = """
                 COALESCE(
-                    (SELECT MAX(snapshot_date) FROM daily_snapshots WHERE realm = ?1 AND account_id = ?2 AND snapshot_date <= ?3),
-                    (SELECT MIN(snapshot_date) FROM daily_snapshots WHERE realm = ?1 AND account_id = ?2)
+                    (SELECT MAX(snapshot_date) FROM daily_snapshots
+                     WHERE realm = ?1 AND account_id = ?2 AND snapshot_date <= ?3 AND snapshot_date >= ?4),
+                    (SELECT MIN(snapshot_date) FROM daily_snapshots
+                     WHERE realm = ?1 AND account_id = ?2 AND snapshot_date >= ?4)
                 )
             """
-            params = [realm, account_id, target_date]
+            params = [realm, account_id, target_date, min_date or ""]
         else:
             target = """
                 (SELECT MAX(snapshot_date) FROM daily_snapshots
@@ -747,12 +759,70 @@ class Repository:
         }
 
     def get_daily_snapshot_on_or_before(
-        self, realm: Realm, account_id: int, target_date: str
+        self, realm: Realm, account_id: int, target_date: str, *, min_date: str | None = None
     ) -> dict[str, Any] | None:
-        result = self._read_daily_snapshot(self.db, realm, account_id, target_date)
+        result = self._read_daily_snapshot(self.db, realm, account_id, target_date, min_date=min_date)
         if result is not None:
             result["ships"] = {int(k): v for k, v in result["ships"].items()}
         return result
+
+    def prune_daily_snapshots(
+        self,
+        *,
+        keep_days: int = DAILY_SNAPSHOT_RETENTION_DAYS,
+        today: str | None = None,
+        batch_accounts: int = 200,
+    ) -> int:
+        """Delete daily snapshots dated before `today - keep_days` (UTC). Returns rows deleted.
+
+        Snapshots are delta-chained within a UTC month, so every surviving row whose direct base is
+        about to be deleted is first rewritten as a full snapshot (ascending, so later deltas keep
+        resolving through it). Candidates are recomputed inside each short write transaction, so a
+        concurrent poll write or an interrupted run is safe; rerunning simply continues.
+        Per-battle tables are never pruned.
+        """
+        today_date = (
+            datetime.strptime(today, "%Y-%m-%d").date() if today else datetime.now(tz=UTC).date()
+        )
+        cutoff = (today_date - timedelta(days=max(1, int(keep_days)))).strftime("%Y-%m-%d")
+        deleted = 0
+        while True:
+            accounts = self.db.query(
+                """SELECT realm, account_id FROM daily_snapshots WHERE snapshot_date < ?
+                   GROUP BY realm, account_id LIMIT ?""",
+                [cutoff, max(1, int(batch_accounts))],
+            )
+            if not accounts:
+                return deleted
+            for acc in accounts:
+                deleted += self._prune_account_daily_snapshots(acc["realm"], int(acc["account_id"]), cutoff)
+
+    def _prune_account_daily_snapshots(self, realm: str, account_id: int, cutoff: str) -> int:
+        with self.db.transaction() as tx:
+            orphans = tx.query(
+                """SELECT rowid AS history_rowid, snapshot_date FROM daily_snapshots
+                   WHERE realm = ? AND account_id = ? AND snapshot_date >= ?
+                     AND base_snapshot_date IS NOT NULL AND base_snapshot_date < ?
+                   ORDER BY snapshot_date ASC""",
+                [realm, account_id, cutoff, cutoff],
+            )
+            for row in orphans:
+                full = self._read_daily_snapshot(tx, realm, account_id, row["snapshot_date"])
+                if full is None or full["snapshot_date"] != row["snapshot_date"]:
+                    raise ValueError("Daily snapshot chain could not be materialised")
+                tx.execute(
+                    "UPDATE daily_snapshots SET ships_json = ?, base_snapshot_date = NULL WHERE rowid = ?",
+                    [encode_history(full["ships"], compact=self.dbm.compact_history), row["history_rowid"]],
+                )
+            count = int(tx.query(
+                "SELECT COUNT(*) AS c FROM daily_snapshots WHERE realm = ? AND account_id = ? AND snapshot_date < ?",
+                [realm, account_id, cutoff],
+            )[0]["c"])
+            tx.execute(
+                "DELETE FROM daily_snapshots WHERE realm = ? AND account_id = ? AND snapshot_date < ?",
+                [realm, account_id, cutoff],
+            )
+            return count
 
     def compact_daily_snapshot(self, tx: Any, row: dict[str, Any]) -> None:
         if row["base_snapshot_date"] is not None or isinstance(row["ships_json"], bytes):

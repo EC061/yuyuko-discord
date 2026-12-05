@@ -1,3 +1,4 @@
+import type { AdminWindow } from "../../types";
 import React from "react";
 import { AlertCircle, RefreshCw } from "lucide-react";
 import type { ApiEnvelope } from "../../lib/bridge";
@@ -69,7 +70,28 @@ export function fmtBytes(n: number): string {
   return `${Math.round(n / 1024)} KB`;
 }
 
-export function utcDayLabel(day: number): string {
+export function utcDayLabel(day: number, withYear = false): string {
   const d = new Date(day * 1000);
-  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+  const md = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+  return withYear ? `${String(d.getUTCFullYear()).slice(2)}/${md}` : md;
+}
+
+/** Shared window switcher options for the admin overview / player pages. */
+export function adminWindowOptions(zh: boolean): Array<[AdminWindow, string]> {
+  return [
+    ["24h", "24h"],
+    ["7d", zh ? "7 天" : "7d"],
+    ["30d", zh ? "30 天" : "30d"],
+    ["90d", zh ? "90 天" : "90d"],
+    ["365d", zh ? "1 年" : "1y"],
+    ["all", zh ? "总计" : "All"],
+  ];
+}
+
+/** "per day" / "per week" wording for a series bucket width. */
+export function bucketWord(bucketSec: number | undefined, zh: boolean): { adj: string; per: string } {
+  const weeks = Math.round((bucketSec ?? 86400) / (7 * 86400));
+  if (!bucketSec || bucketSec < 7 * 86400) return { adj: zh ? "每日" : "per day", per: zh ? "UTC 日期" : "UTC days" };
+  if (weeks === 1) return { adj: zh ? "每周" : "per week", per: zh ? "按周汇总" : "weekly buckets" };
+  return { adj: zh ? `每 ${weeks} 周` : `per ${weeks} weeks`, per: zh ? `按 ${weeks} 周汇总` : `${weeks}-week buckets` };
 }

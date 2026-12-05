@@ -501,3 +501,39 @@ async def test_expired_forced_lease_is_not_revived(tmp_path: Path) -> None:
         await svc.aclose()
     finally:
         dbm.close()
+
+
+# ---------------------------------------------------------------- objectives with no lobby captures
+
+
+def test_lobby_objective_zero_requires_trustworthy_telemetry() -> None:
+    from wows_bot.services.rating import lobby_objective_zero
+
+    zero = {"cp_capture_points": 0.0, "cp_dropped_points": 0.0, "capture_points": 0, "dropped_capture_points": 0}
+    assert lobby_objective_zero([]) is None
+    assert lobby_objective_zero([zero, zero]) is True
+    # Legacy-only rows synthesise 0 when the build omits the field: unknown, not proven zero.
+    assert lobby_objective_zero([zero, {"capture_points": 0, "dropped_capture_points": 0}]) is None
+    # Any positive observation anywhere (including AFK rows or partial telemetry) wins.
+    assert lobby_objective_zero([zero, {"capture_points": 5, "is_afk": True}]) is False
+    assert lobby_objective_zero([zero, {**zero, "cp_dropped_points": 12.0}]) is False
+
+
+def test_objective_factor_neutral_when_nobody_captured() -> None:
+    def obj(r: dict[str, Any]) -> dict[str, Any] | None:
+        return next((f for f in r["breakdown"]["factors"] if f["key"] == "O"), None)
+
+    kw: dict[str, Any] = dict(ship_type="Destroyer", wins_delta=0, damage_delta=30_000, spotting_delta=20_000)
+    plain = _monmouth(**kw)
+    assert obj(plain)["ratio"] == 0.0 and "neutral_reason" not in obj(plain)
+    neutral = _monmouth(**kw, match_xp_context={"lobby_objective_zero": True})
+    assert obj(neutral)["ratio"] == 1.0 and obj(neutral)["neutral_reason"] == "no_lobby_objectives"
+    assert neutral["actual_rating"] > plain["actual_rating"]
+    # Unknown telemetry keeps the observed zero.
+    assert obj(_monmouth(**kw, match_xp_context={"lobby_objective_zero": None}))["ratio"] == 0.0
+
+    # Tier A (replay-verified) path as well.
+    ctx = {"lobby_median_raw_xp": 1500.0, "valid_xp_count": 20, "lobby_objective_zero": True}
+    tier_a = _monmouth(**kw, post_source="replay", raw_xp=1500, duration_sec=900, life_time_sec=600,
+                       match_xp_context=ctx)
+    assert tier_a["signal_tier"] == "replay_verified" and obj(tier_a)["ratio"] == 1.0

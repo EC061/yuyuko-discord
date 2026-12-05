@@ -725,6 +725,11 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
   const showEmpty = !data && !loading && !error && tab !== "feed" && tab !== "roll";
   const recentRange = currentRecentRange();
   const today = todayIsoDate();
+  const earliestRecentDate = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() - RECENT_MAX_DAYS);
+    return todayIsoDate(d);
+  })();
 
   const statBlock = (label: string, value: React.ReactNode, color?: string, big = false) => (
     <div className="text-center min-w-[64px]">
@@ -982,6 +987,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                     <span className="text-[var(--text-secondary)]">{zh ? "起始日期" : "Since"}</span>
                     <input
                       type="date"
+                      min={earliestRecentDate}
                       max={today}
                       value={sinceDate}
                       onChange={(e) => setSinceDate(e.target.value)}

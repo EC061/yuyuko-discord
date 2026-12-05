@@ -11,7 +11,7 @@ import type {
   AdminWindow,
   Lang,
 } from "../../types";
-import { errorText, fmtPct, PanelState, utcDayLabel, type AdminCall } from "./adminShared";
+import { adminWindowOptions, bucketWord, errorText, fmtPct, PanelState, utcDayLabel, type AdminCall } from "./adminShared";
 
 const CLASS_LABEL: Record<string, [string, string]> = {
   Destroyer: ["驱逐", "DD"],
@@ -199,10 +199,12 @@ export function AdminPlayers({
     const pts = stats?.rating_trend ?? [];
     if (!pts.length) return [];
     const byDay = new Map(pts.map((d) => [d.day, d]));
+    const step = stats?.bucket_sec && stats.bucket_sec > 0 ? stats.bucket_sec : 86400;
+    const withYear = pts[pts.length - 1].day - pts[0].day > 330 * 86400;
     const out: Array<{ label: string; rating: number | null; battles: number }> = [];
-    for (let d = pts[0].day; d <= pts[pts.length - 1].day; d += 86400) {
+    for (let d = pts[0].day; d <= pts[pts.length - 1].day; d += step) {
       const p = byDay.get(d);
-      out.push({ label: utcDayLabel(d), rating: p?.avg_rating ?? null, battles: p?.battles ?? 0 });
+      out.push({ label: utcDayLabel(d, withYear), rating: p?.avg_rating ?? null, battles: p?.battles ?? 0 });
     }
     return out;
   }, [stats]);
@@ -223,11 +225,8 @@ export function AdminPlayers({
     [stats, zh]
   );
 
-  const windows: Array<[AdminWindow, string]> = [
-    ["24h", "24h"],
-    ["7d", zh ? "7 天" : "7d"],
-    ["30d", zh ? "30 天" : "30d"],
-  ];
+  const windows = adminWindowOptions(zh);
+  const trendBucket = bucketWord(stats?.bucket_sec, zh);
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)] lg:grid-cols-[280px_minmax(0,1fr)] gap-3" data-testid="admin-players">
@@ -339,7 +338,7 @@ export function AdminPlayers({
                       type="button"
                       aria-pressed={win === id}
                       onClick={() => setWin(id)}
-                      className={`px-2.5 py-1 text-[12px] cursor-pointer ${win === id ? "bg-[var(--bg-subtle)] font-semibold" : "text-[var(--text-secondary)]"}`}
+                      className={`px-2.5 py-1 text-[12px] whitespace-nowrap cursor-pointer ${win === id ? "bg-[var(--bg-subtle)] font-semibold" : "text-[var(--text-secondary)]"}`}
                     >
                       {label}
                     </button>
@@ -382,7 +381,7 @@ export function AdminPlayers({
                 <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
                   <figure className="card p-3.5 min-w-0 m-0" aria-labelledby="admin-player-trend">
                     <figcaption id="admin-player-trend" className="text-[12px] font-semibold mb-2">
-                      {zh ? "每日平均评分" : "Average rating per day"}
+                      {zh ? `${trendBucket.adj}平均评分` : `Average rating ${trendBucket.adj}`}
                       <span className="sr-only">. {trendSummary}</span>
                     </figcaption>
                     {trendRows.length === 0 ? (

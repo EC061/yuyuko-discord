@@ -18,6 +18,16 @@ import { isReplaySourced } from "../lib/replayStats";
 import type { ReplayRegenState } from "../lib/replayAttach";
 import { computeMatchTags, tagsFor, type PlayerTag } from "../lib/postgameTags";
 import {
+  FOLDED_HISTORY_GROUPS,
+  computeHistoryBounds,
+  countsByGroup,
+  historyGroupLabel,
+  historyGroupOf,
+  mergeHistoryItems,
+  type HistoryGroupKey,
+} from "../lib/historyGroups";
+import type { HistoryArchive } from "../lib/useHistoryArchive";
+import {
   areAllRowsExpanded,
   computeTeamBaseXpRanks,
   damageBreakdownTitle,
@@ -54,6 +64,8 @@ interface Props {
   lang: Lang;
   match: LiveMatch | null;
   history: MatchSummaryItem[];
+  /** App-owned folded history groups (past week / month / year / older). Without it, groups use `history` only. */
+  archive?: HistoryArchive;
   onSelectMatch: (id: string) => void;
   onTriggerPoll: (id: string) => void;
   polling: boolean;
@@ -727,6 +739,7 @@ export const PostGameView: React.FC<Props> = ({
   lang,
   match,
   history,
+  archive,
   onSelectMatch,
   onTriggerPoll,
   polling,
@@ -836,6 +849,48 @@ export const PostGameView: React.FC<Props> = ({
   const activeWaitingNames = activeConcludedState.waitingNames;
   const activeWaitingCount = activeConcludedState.waitingCount;
 
+  const [localOpen, setLocalOpen] = useState<ReadonlySet<HistoryGroupKey>>(() => new Set());
+  const fallbackBounds = useMemo(() => computeHistoryBounds(), []);
+  const historyBounds = archive?.bounds ?? fallbackBounds;
+  const openGroups = archive?.open ?? localOpen;
+  const groupCounts = useMemo(() => countsByGroup(archive?.counts), [archive?.counts]);
+  const toggleGroup = (key: HistoryGroupKey) => {
+    if (archive) archive.toggle(key);
+    else
+      setLocalOpen((prev) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+  };
+  const groupedHistory = useMemo(() => {
+    const out = { today: [], week: [], month: [], year: [], older: [] } as Record<HistoryGroupKey, MatchSummaryItem[]>;
+    for (const key of Object.keys(out) as HistoryGroupKey[]) {
+      const live = history.filter((h) => historyGroupOf(h.started_at, historyBounds) === key);
+      const extra = (archive?.groups[key]?.items ?? []).filter(
+        (h) => historyGroupOf(h.started_at, historyBounds) === key
+      );
+      out[key] = mergeHistoryItems(live, extra);
+    }
+    return out;
+  }, [history, archive?.groups, historyBounds]);
+  const loadedCount = Object.values(groupedHistory).reduce((n, items) => n + items.length, 0);
+  const knownCounts = archive?.counts;
+  const totalCount =
+    Array.isArray(knownCounts) && knownCounts.length > 0
+      ? Math.max(loadedCount, knownCounts.reduce((a, b) => a + b, 0))
+      : loadedCount;
+
+  // Keep the selected match visible: unfold the group that holds it.
+  const selectedGroup = match ? historyGroupOf(match.started_at, historyBounds) : null;
+  const revealGroup = archive?.reveal;
+  useEffect(() => {
+    if (!selectedGroup || selectedGroup === "today") return;
+    if (revealGroup) revealGroup(selectedGroup);
+    else setLocalOpen((prev) => (prev.has(selectedGroup) ? prev : new Set([...prev, selectedGroup])));
+  }, [match?.id, selectedGroup, revealGroup]);
+
   function renderHistoryTitle(item: MatchSummaryItem) {
     const shipName =
       item.self_ship_tier && item.self_ship_tier > 0
@@ -856,18 +911,7 @@ export const PostGameView: React.FC<Props> = ({
     return <span className="truncate">{item.map_display_name || item.map_name || (zh ? "对局" : "Battle")}</span>;
   }
 
-  function renderHistoryList(onPicked?: () => void) {
-    return (
-      <>
-        {history.length === 0 && (
-          <div className="empty-state">
-            <div className="empty-state-icon">
-              <Inbox className="w-5 h-5" />
-            </div>
-            {zh ? "暂无对局" : "No matches"}
-          </div>
-        )}
-        {history.map((item) => {
+  function renderHistoryItem(item: MatchSummaryItem, onPicked?: () => void) {
           const active = match?.id === item.id;
           const om = outcomeMeta(item.outcome, item.status, zh);
           const itemScan = replayScanStates?.[item.id];
@@ -958,15 +1002,127 @@ export const PostGameView: React.FC<Props> = ({
               </div>
             </button>
           );
+  }
+
+  function renderHistoryList(onPicked?: () => void, listId = "history-rail") {
+    const todayCount = groupCounts.today;
+    const todayItems = groupedHistory.today;
+    const todayState = archive?.groups.today;
+    const showTodayMore =
+      !!archive &&
+      typeof todayCount === "number" &&
+      todayCount > todayItems.length &&
+      todayState?.hasMore !== false &&
+      !todayState?.error;
+    if (totalCount === 0) {
+      return (
+        <div className="empty-state">
+          <div className="empty-state-icon">
+            <Inbox className="w-5 h-5" />
+          </div>
+          {zh ? "暂无对局" : "No matches"}
+        </div>
+      );
+    }
+    return (
+      <>
+        <div className="px-2.5 pt-1 pb-0.5 flex items-center justify-between meta" data-testid="history-group-today">
+          <span className="font-semibold">{historyGroupLabel("today", zh)}</span>
+          <span className="num">{todayCount ?? todayItems.length}</span>
+        </div>
+        {todayItems.length === 0 && (
+          <div className="px-2.5 py-1.5 meta">{zh ? "今天暂无对局" : "No matches today"}</div>
+        )}
+        {todayItems.map((item) => renderHistoryItem(item, onPicked))}
+        {showTodayMore && renderLoadMore("today", todayItems[todayItems.length - 1] ?? null)}
+        {todayState?.error && !todayState.loading && (
+          <button
+            type="button"
+            className="w-full px-2.5 py-1.5 meta text-left text-[var(--danger)] hover:bg-[var(--bg-subtle)] rounded-md cursor-pointer"
+            onClick={() => archive?.loadMore("today", todayItems[todayItems.length - 1] ?? null)}
+          >
+            {zh ? "加载失败，点击重试" : "Failed to load · retry"}
+          </button>
+        )}
+        {(archive?.supported ?? true) && FOLDED_HISTORY_GROUPS.map((key) => {
+          const items = groupedHistory[key];
+          const known = groupCounts[key];
+          if (known === 0 && items.length === 0) return null;
+          if (known === undefined && !archive && items.length === 0) return null;
+          const isOpen = openGroups.has(key);
+          const g = archive?.groups[key];
+          return (
+            <div key={key} className="min-w-0" data-testid={`history-group-${key}`}>
+              <button
+                type="button"
+                onClick={() => toggleGroup(key)}
+                aria-expanded={isOpen}
+                aria-controls={`${listId}-${key}`}
+                data-testid={`history-group-toggle-${key}`}
+                className="sticky -top-1.5 z-10 w-full mt-1 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 meta bg-[var(--bg-app)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+              >
+                <span className="inline-flex items-center gap-1 font-semibold">
+                  <ChevronDown
+                    className={`w-3 h-3 transition-transform duration-150 ${isOpen ? "" : "-rotate-90"}`}
+                  />
+                  {historyGroupLabel(key, zh)}
+                </span>
+                <span className="num">{known ?? (g?.loaded || !archive ? items.length : "")}</span>
+              </button>
+              {isOpen && (
+                <div id={`${listId}-${key}`} className="space-y-0.5">
+                  {items.map((item) => renderHistoryItem(item, onPicked))}
+                  {g?.loading && (
+                    <div className="px-2.5 py-1.5 meta inline-flex items-center gap-1.5" role="status" aria-live="polite">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      {zh ? "加载中…" : "Loading…"}
+                    </div>
+                  )}
+                  {g?.error && !g.loading && (
+                    <button
+                      type="button"
+                      className="w-full px-2.5 py-1.5 meta text-left text-[var(--danger)] hover:bg-[var(--bg-subtle)] rounded-md cursor-pointer"
+                      onClick={() => archive?.loadMore(key)}
+                    >
+                      {zh ? "加载失败，点击重试" : "Failed to load · retry"}
+                    </button>
+                  )}
+                  {g?.loaded && !g.loading && !g.error && g.hasMore && renderLoadMore(key)}
+                  {!g?.loading && items.length === 0 && (g?.loaded || !archive) && (
+                    <div className="px-2.5 py-1.5 meta">{zh ? "暂无对局" : "No matches"}</div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
         })}
       </>
     );
   }
 
-  const activeHistoryItem = useMemo(
-    () => history.find((h) => h.id === match?.id) || null,
-    [history, match]
-  );
+  function renderLoadMore(key: HistoryGroupKey, cursor?: MatchSummaryItem | null) {
+    const loading = archive?.groups[key]?.loading;
+    return (
+      <button
+        type="button"
+        disabled={loading}
+        onClick={() => archive?.loadMore(key, cursor)}
+        data-testid={`history-load-more-${key}`}
+        className="w-full px-2.5 py-1.5 meta text-left rounded-md hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-60"
+      >
+        {loading ? (zh ? "加载中…" : "Loading…") : zh ? "加载更多" : "Load more"}
+      </button>
+    );
+  }
+
+  const activeHistoryItem = useMemo(() => {
+    if (!match) return null;
+    for (const items of Object.values(groupedHistory)) {
+      const hit = items.find((h) => h.id === match.id);
+      if (hit) return hit;
+    }
+    return null;
+  }, [groupedHistory, match]);
 
   return (
     <div className="@container h-full min-w-0 overflow-hidden">
@@ -984,7 +1140,7 @@ export const PostGameView: React.FC<Props> = ({
             <span className="flex items-center gap-2 min-w-0 text-[12px] font-semibold">
               <History className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
               <span className="shrink-0">{zh ? "对局记录" : "History"}</span>
-              <span className="meta num shrink-0">({history.length})</span>
+              <span className="meta num shrink-0">({totalCount})</span>
               {activeHistoryItem && (
                 <span className="inline-flex items-baseline gap-1 text-[12px] font-normal text-[var(--text-secondary)] min-w-0">
                   <span aria-hidden="true">·</span>
@@ -1001,9 +1157,9 @@ export const PostGameView: React.FC<Props> = ({
           {historyOpen && (
             <div
               id="postgame-history-drawer"
-              className="max-h-56 overflow-y-auto p-1.5 space-y-0.5 border-t border-[var(--border-color)] min-w-0"
+              className="max-h-[60vh] overflow-y-auto p-1.5 space-y-0.5 border-t border-[var(--border-color)] min-w-0"
             >
-              {renderHistoryList(() => setHistoryOpen(false))}
+              {renderHistoryList(() => setHistoryOpen(false), "history-drawer")}
             </div>
           )}
         </div>
@@ -1012,7 +1168,7 @@ export const PostGameView: React.FC<Props> = ({
         <div className="hidden @[820px]:flex w-52 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-app)] flex-col h-full min-h-0">
           <div className="px-3 py-2.5 border-b border-[var(--border-color)] flex items-center justify-between">
             <span className="section-label">{zh ? "对局记录" : "History"}</span>
-            <span className="meta num">{history.length}</span>
+            <span className="meta num">{totalCount}</span>
           </div>
           <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5 min-w-0">{renderHistoryList()}</div>
         </div>
@@ -1118,6 +1274,7 @@ export const PostGameView: React.FC<Props> = ({
         player={breakdownPlayer}
         mode="postgame"
         lang={lang}
+        lobbyPlayers={match?.players}
         onClose={() => setBreakdownKey(null)}
       />
     </div>

@@ -15,12 +15,22 @@ from typing import Any
 
 from wows_bot.db.history_codec import decode_history
 
-WINDOWS: dict[str, int] = {"24h": 86_400, "7d": 7 * 86_400, "30d": 30 * 86_400}
+WINDOWS: dict[str, int] = {
+    "24h": 86_400, "7d": 7 * 86_400, "30d": 30 * 86_400, "90d": 90 * 86_400, "365d": 365 * 86_400,
+}
+# "all": unbounded lower edge, no previous-period comparison.
+ALL_WINDOW = "all"
+WINDOW_PATTERN = "^(24h|7d|30d|90d|365d|all)$"
 DAY = 86_400
+WEEK = 7 * DAY
+MAX_SERIES_BUCKETS = 160
 # Owner-scoped AI attribution: summaries are generated shortly after a battle, but may be regenerated
 # later; battles that started up to this long before the window are considered.
 AI_ATTRIBUTION_LOOKBACK = 7 * DAY
-OWNER_MATCH_SCAN_CAP = 2000
+# Aggregates (KPIs, rating trend, AI attribution) walk the full requested history in keyset pages;
+# this ceiling only guards against pathological accounts and is reported as `truncated`.
+AGGREGATE_SCAN_CAP = 200_000
+AGGREGATE_PAGE = 500
 
 
 # ------------------------------------------------------------------ cache
@@ -76,6 +86,18 @@ def _ratio(num: int | float, den: int | float) -> float | None:
 
 def _day(ts: int) -> int:
     return int(ts) - int(ts) % DAY
+
+
+def bucket_seconds(span: int) -> int:
+    """Daily buckets up to ~90 days, then whole weeks sized so the series stays <= MAX_SERIES_BUCKETS."""
+    if span <= 92 * DAY:
+        return DAY
+    weeks = max(1, -(-span // (WEEK * MAX_SERIES_BUCKETS)))
+    return WEEK * weeks
+
+
+def _bucket(ts: int, width: int) -> int:
+    return int(ts) - int(ts) % width
 
 
 def owner_keys(acc: Any) -> list[str]:
@@ -136,23 +158,55 @@ def _canonical_battle_key(realm: str, corr: str, coverage: dict[str, Any], playe
     return f"corr:{realm}:{corr}"
 
 
+class _OwnerScan:
+    """Iterate an owner's matches in `[since, until)`, newest first, in bounded keyset pages."""
+
+    def __init__(self, db: Any, columns: str, account_id: str, since: int, until: int,
+                 cap: int | None = None) -> None:
+        self.db, self.columns, self.account_id = db, columns, account_id
+        self.since, self.until = since, until
+        self.cap = AGGREGATE_SCAN_CAP if cap is None else cap
+        self.truncated = False
+
+    def __iter__(self) -> Any:
+        seen = 0
+        cursor: tuple[int, str] | None = None
+        while True:
+            cur_sql, cur_args = "", []
+            if cursor is not None:
+                cur_sql = " AND (started_at, id) < (?, ?)"
+                cur_args = [cursor[0], cursor[1]]
+            rows = self.db.query(
+                f"""SELECT {self.columns} FROM live_matches
+                    WHERE owner_account_id = ? AND started_at >= ? AND started_at < ?{cur_sql}
+                    ORDER BY started_at DESC, id DESC LIMIT ?""",
+                [self.account_id, self.since, self.until, *cur_args, AGGREGATE_PAGE],
+            )
+            for r in rows:
+                if seen >= self.cap:
+                    self.truncated = True
+                    return
+                seen += 1
+                yield r
+            if len(rows) < AGGREGATE_PAGE:
+                return
+            cursor = (int(rows[-1]["started_at"]), str(rows[-1]["id"]))
+
+
 def owner_ai_keys(db: Any, account_id: str, since: int, until: int) -> tuple[list[tuple[str, int]], bool]:
     """Deduplicated (battle_key, self account) pairs for the owner's matches started in [since, until).
 
-    Returns `(pairs, truncated)`; at most OWNER_MATCH_SCAN_CAP matches are scanned (newest first).
+    Returns `(pairs, truncated)`; scans the whole range in pages (up to AGGREGATE_SCAN_CAP matches).
     """
-    rows = db.query(
-        """
-        SELECT id, realm, correlation_key, coverage_json, players_json, shared_players_key IS NOT NULL AS has_shared
-        FROM live_matches WHERE owner_account_id = ? AND started_at >= ? AND started_at < ?
-        ORDER BY started_at DESC, id DESC LIMIT ?
-        """,
-        [account_id, since, until, OWNER_MATCH_SCAN_CAP + 1],
+    scan = _OwnerScan(
+        db,
+        "id, realm, started_at, correlation_key, coverage_json, players_json, "
+        "shared_players_key IS NOT NULL AS has_shared",
+        account_id, since, until,
     )
-    truncated = len(rows) > OWNER_MATCH_SCAN_CAP
     seen: set[tuple[str, int]] = set()
     out: list[tuple[str, int]] = []
-    for r in rows[:OWNER_MATCH_SCAN_CAP]:
+    for r in scan:
         players = _local_players(r["players_json"], bool(r["has_shared"]))
         me = next((p for p in players if p.get("is_self")), None)
         if not me or not me.get("account_id"):
@@ -163,7 +217,7 @@ def owner_ai_keys(db: Any, account_id: str, since: int, until: int) -> tuple[lis
         if pair not in seen:
             seen.add(pair)
             out.append(pair)
-    return out, truncated
+    return out, scan.truncated
 
 
 def _ai_rows(
@@ -266,18 +320,23 @@ def _window_counts(
 
 
 def _series(
-    db: Any, since: int, until: int, scope: dict[str, Any] | None, ai_rows: list[dict[str, Any]]
+    db: Any,
+    since: int,
+    until: int,
+    scope: dict[str, Any] | None,
+    ai_rows: list[dict[str, Any]],
+    width: int = DAY,
 ) -> list[dict[str, Any]]:
     owner_sql = " AND owner_account_id = ?" if scope else ""
     owner_args: list[Any] = [scope["account_id"]] if scope else []
     days: dict[int, dict[str, Any]] = {}
-    d = _day(since)
+    d = _bucket(since, width)
     while d < until:
         days[d] = {"day": d, "by_realm": {}, "finished": 0, "replay": 0, "ai_ready": 0, "ai_failed": 0}
-        d += DAY
+        d += width
     for r in db.query(
         f"""
-        SELECT (started_at - started_at % 86400) AS day, realm, COUNT(*) AS c,
+        SELECT (started_at - started_at % {int(width)}) AS day, realm, COUNT(*) AS c,
                SUM(CASE WHEN status IN ('completed','partial') THEN 1 ELSE 0 END) AS finished,
                SUM(CASE WHEN status IN ('completed','partial')
                          AND json_extract(coverage_json, '$.result_source') = 'replay' THEN 1 ELSE 0 END) AS replay
@@ -293,7 +352,7 @@ def _series(
         bucket["finished"] += int(r["finished"] or 0)
         bucket["replay"] += int(r["replay"] or 0)
     for r in ai_rows:
-        bucket = days.get(int(r["day"]))
+        bucket = days.get(_bucket(int(r["day"]), width))
         b = _ai_bucket(r)
         if bucket is not None and b in ("ready", "failed"):
             bucket[f"ai_{b}"] += int(r["c"])
@@ -325,6 +384,26 @@ def _wg_auth_counts(db: Any, origin: str, now: int, scope: dict[str, Any] | None
     return {"active": int(r["active"] or 0), "expiring_7d": int(r["expiring"] or 0)}
 
 
+def _earliest_activity(db: Any, scope: dict[str, Any] | None, until: int) -> int:
+    """Start of the all-time series: the oldest match / account creation in scope (>= 1 day back)."""
+    if scope:
+        r = db.query(
+            """SELECT MIN(t) AS t FROM (
+                 SELECT MIN(started_at) AS t FROM live_matches WHERE owner_account_id = ?1
+                 UNION ALL SELECT MIN(created_at) FROM app_accounts WHERE id = ?1)""",
+            [scope["account_id"]],
+        )
+    else:
+        r = db.query(
+            """SELECT MIN(t) AS t FROM (
+                 SELECT MIN(started_at) AS t FROM live_matches
+                 UNION ALL SELECT MIN(created_at) FROM app_accounts)"""
+        )
+    t = r[0]["t"] if r else None
+    earliest = int(t) if t is not None and int(t) > 0 else until - DAY
+    return min(earliest, until - DAY)
+
+
 def compute_overview(
     accounts_repo: Any,
     *,
@@ -335,21 +414,29 @@ def compute_overview(
     now: int | None = None,
 ) -> dict[str, Any]:
     db = accounts_repo.db
-    span = WINDOWS[window]
     until = int(now if now is not None else time.time())
-    since = until - span
-    prev_since = since - span
+    is_all = window == ALL_WINDOW
+    if is_all:
+        since = 0  # no lower bound for KPIs: every source (matches, accounts, sessions, AI) counts
+        series_start = _earliest_activity(db, scope, until)
+        prev_since = None
+    else:
+        span = WINDOWS[window]
+        since = series_start = until - span
+        prev_since = since - span
+    width = bucket_seconds(until - series_start)
 
     truncated = False
     pairs: list[tuple[str, int]] | None = None
     if scope:
-        pairs, truncated = owner_ai_keys(db, scope["account_id"], prev_since - AI_ATTRIBUTION_LOOKBACK, until)
+        lower = 0 if prev_since is None else prev_since - AI_ATTRIBUTION_LOOKBACK
+        pairs, truncated = owner_ai_keys(db, scope["account_id"], lower, until)
     ai_cur = _ai_rows(db, ai_scope, since, until, pairs)
-    ai_prev = _ai_rows(db, ai_scope, prev_since, since, pairs)
-
     current = _window_counts(db, since, until, scope, ai_cur)
-    previous = _window_counts(db, prev_since, since, scope, ai_prev)
-    series = _series(db, since, until, scope, ai_cur)
+    previous = None
+    if prev_since is not None:
+        previous = _window_counts(db, prev_since, since, scope, _ai_rows(db, ai_scope, prev_since, since, pairs))
+    series = _series(db, series_start, until, scope, ai_cur, width)
 
     backlog_args: list[Any] = [until]
     backlog_sql = ""
@@ -368,8 +455,9 @@ def compute_overview(
     db_bytes = int(next(iter(dict(page).values()))) * int(next(iter(dict(size).values())))
     return {
         "window": window,
-        "since": since,
+        "since": series_start,
         "until": until,
+        "bucket_sec": width,
         "kpis": {"current": current, "previous": previous},
         "series": series,
         "ai_attribution": (
@@ -481,20 +569,6 @@ def search_players(accounts_repo: Any, q: str, limit: int = 25) -> list[dict[str
     ]
 
 
-def _owner_match_rows(db: Any, account_id: str, since: int, until: int, cap: int) -> tuple[list[Any], bool]:
-    rows = db.query(
-        """
-        SELECT id, realm, correlation_key, map_display_name, map_name, status, outcome, started_at, coverage_json,
-               players_json, shared_players_key IS NOT NULL AS has_shared,
-               (SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared
-        FROM live_matches WHERE owner_account_id = ? AND started_at >= ? AND started_at < ?
-        ORDER BY started_at DESC, id DESC LIMIT ?
-        """,
-        [account_id, since, until, cap + 1],
-    )
-    return list(rows[:cap]), len(rows) > cap
-
-
 def classify_ai_row(row: Any, now: int) -> str | None:
     """Status as the summary route would present it right now.
 
@@ -558,8 +632,23 @@ def player_stats(
     if acc is None:
         raise KeyError(account_id)
     until = int(now if now is not None else time.time())
-    since = until - WINDOWS[window]
-    rows, truncated = _owner_match_rows(db, account_id, since, until, OWNER_MATCH_SCAN_CAP)
+    since = 0 if window == ALL_WINDOW else until - WINDOWS[window]
+    if window == ALL_WINDOW:
+        first = db.query(
+            "SELECT MIN(started_at) AS t FROM live_matches WHERE owner_account_id = ? AND started_at < ?",
+            [account_id, until],
+        )[0]["t"]
+        oldest = int(first) if first is not None else until - DAY
+        width = bucket_seconds(until - min(oldest, until - DAY))
+    else:
+        width = bucket_seconds(until - since)
+    rows = _OwnerScan(
+        db,
+        "id, realm, correlation_key, started_at, coverage_json, players_json, "
+        "shared_players_key IS NOT NULL AS has_shared, "
+        "(SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared",
+        account_id, since, until,
+    )
 
     battles = wins = known = replay = 0
     ratings: list[float] = []
@@ -586,7 +675,7 @@ def player_stats(
         rating = _num(me.get("actual_rating"))
         if rating is not None:
             ratings.append(rating)
-            by_day.setdefault(_day(int(r["started_at"])), []).append(rating)
+            by_day.setdefault(_bucket(int(r["started_at"]), width), []).append(rating)
             by_class.setdefault(str(me.get("ship_type") or "Unknown"), []).append(rating)
         if (pr := _num(me.get("actual_impact_pr"))) is not None:
             prs.append(pr)
@@ -659,7 +748,8 @@ def player_stats(
         "window": window,
         "since": since,
         "until": until,
-        "truncated": truncated,
+        "bucket_sec": width,
+        "truncated": rows.truncated,
         "battles": battles,
         "wins": wins,
         "known_outcomes": known,

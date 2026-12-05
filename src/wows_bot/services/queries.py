@@ -15,7 +15,7 @@ from wows_bot.clients.wg_api import PRIORITY_DISCORD, PRIORITY_POLLER, WGApiClie
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Language, Realm
 from wows_bot.db.accounts_repo import AccountsRepository
-from wows_bot.db.repository import Repository, ShipMeta
+from wows_bot.db.repository import DAILY_SNAPSHOT_RETENTION_DAYS, Repository, ShipMeta
 from wows_bot.services.pr import calculate_pr_single_ship, classify_pr
 from wows_bot.services.rating import classify_rating, compute_career_impact_pr, pr_to_rating
 from wows_bot.services.stats_builder import (
@@ -32,6 +32,8 @@ from wows_bot.services.stats_builder import (
 ACCOUNT_STATS_CACHE_TTL_SECONDS = 300
 ACCOUNT_STATS_CACHE_MAX_AGE_SECONDS = 6 * 3600
 RECENT_LIVE_TTL_SECONDS = 300.0
+# Recent-stats lookback limit: baselines come from daily snapshots, which are kept this long.
+RECENT_MAX_DAYS = DAILY_SNAPSHOT_RETENTION_DAYS
 RECENT_LIVE_MAX_ENTRIES = 256
 REPLAY_RECORD_WINDOW_SECONDS = MATCH_SCORE_PAST_WINDOW_SECONDS
 REPLAY_RECORD_TIGHT_WINDOW_SECONDS = MATCH_SCORE_TIGHT_WINDOW_SECONDS
@@ -489,14 +491,16 @@ class QueryService:
                 raise ValueError("since_date_in_future")
             effective_date = min(parsed, today_utc)
             age_days = (today_utc - effective_date).days
-            if age_days > 365:
+            if age_days > RECENT_MAX_DAYS:
                 raise ValueError("since_date_too_old")
             target_date = effective_date.strftime("%Y-%m-%d")
             clamped_days = max(1, age_days)
         else:
-            clamped_days = max(1, min(365, days))
+            clamped_days = max(1, min(RECENT_MAX_DAYS, days))
             target_date = (today_utc - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
-        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, target_date)
+        # Retention floor: even before pruning catches up, never compare against a >60-day-old baseline.
+        floor_date = (today_utc - timedelta(days=RECENT_MAX_DAYS)).strftime("%Y-%m-%d")
+        baseline = self.repo.get_daily_snapshot_on_or_before(realm, account_id, target_date, min_date=floor_date)
         if baseline is None:
             return None
 
