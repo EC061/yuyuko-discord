@@ -8,7 +8,7 @@ import {
   startDiscordOAuth,
 } from "../lib/bridge";
 import type { AppAccount, Lang, ServerMeta } from "../types";
-import { ModeToggle, ThemeDots } from "./ThemeSwitcher";
+import { ModeToggle } from "./ThemeSwitcher";
 
 interface Props {
   lang: Lang;
@@ -17,15 +17,9 @@ interface Props {
   onLogout?: () => Promise<void>;
 }
 
-const BACKDROP: React.CSSProperties = {
-  backgroundImage:
-    "radial-gradient(circle at 15% 10%, var(--accent-soft), transparent 40%), radial-gradient(circle at 85% 90%, var(--enemy-soft), transparent 40%)",
-};
-
 function ThemeCorner({ lang }: { lang: Lang }) {
   return (
-    <div className="chrome-corner absolute top-4 right-4 flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)]/80 backdrop-blur">
-      <ThemeDots lang={lang} />
+    <div className="chrome-corner absolute top-4 right-4">
       <ModeToggle lang={lang} compact />
     </div>
   );
@@ -213,18 +207,15 @@ export const AuthScreen: React.FC<Props> = ({ lang, pendingAccount, onAuthentica
 
   if (pendingAccount && !pendingAccount.is_approved) {
     return (
-      <div data-tauri-drag-region className="relative min-h-full flex items-center justify-center p-6" style={BACKDROP}>
+      <div data-tauri-drag-region className="relative min-h-full flex items-center justify-center p-6 bg-[var(--bg-app)]">
         <ThemeCorner lang={lang} />
-        <div className="animate-in w-full max-w-md rounded-2xl border border-[var(--border-color)] bg-[var(--bg-card)] shadow-xl overflow-hidden">
-          <div className="top-stripe" />
+        <div className="animate-in w-full max-w-md card overflow-hidden">
           <div className="p-6 space-y-4">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0" style={{ background: "color-mix(in srgb, var(--warning) 14%, transparent)", color: "var(--warning)" }}>
-                <Shield className="w-6 h-6" />
-              </div>
+              <Shield className="w-5 h-5 text-[var(--warning)] shrink-0" />
               <div>
-                <h1 className="text-lg font-bold">{zh ? "账号等待审批" : "Account Pending Approval"}</h1>
-                <p className="text-xs text-[var(--text-muted)]">{pendingAccount.email || pendingAccount.discord_username}</p>
+                <h1 className="text-[17px] font-semibold">{zh ? "账号等待审批" : "Account Pending Approval"}</h1>
+                <p className="meta">{pendingAccount.email || pendingAccount.discord_username}</p>
               </div>
             </div>
             <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
@@ -272,36 +263,30 @@ export const AuthScreen: React.FC<Props> = ({ lang, pendingAccount, onAuthentica
   }
 
   return (
-    <div className="relative min-h-full flex items-center justify-center p-6" style={BACKDROP}>
+    <div className="relative min-h-full flex items-center justify-center p-6 bg-[var(--bg-app)]">
       <ThemeCorner lang={lang} />
-      <div className="animate-in w-full max-w-md rounded-2xl border border-[var(--border-color)] bg-[var(--bg-card)] shadow-xl overflow-hidden">
-        <div className="top-stripe" />
-        <div className="p-6 space-y-5">
+      <div className="animate-in w-full max-w-md card overflow-hidden">
+        <div className="p-6 space-y-4">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] border border-[color-mix(in_srgb,var(--accent)_25%,transparent)] flex items-center justify-center">
-                <Shield className="w-6 h-6 text-[var(--accent-text)]" />
-              </div>
-              <div>
-                <h1 className="text-[17px] font-bold tracking-tight">水表警察 · WoWS Stats Police</h1>
-                <p className="text-xs text-[var(--text-muted)]">
-                  {zh ? "实时雷达 • 0-10 评分预测 • 战后总结 • Discord 同步" : "Live Radar • 0-10 Ratings • Post-Game • Discord Sync"}
-                </p>
-              </div>
+            <div className="flex items-center gap-2.5">
+              <Shield className="w-5 h-5 text-[var(--accent)] shrink-0" />
+              <h1 className="text-[18px] font-semibold tracking-tight">水表警察</h1>
             </div>
             <button
               onClick={() => setShowServerConfig((v) => !v)}
-              className="p-2 rounded-lg border border-[var(--border-color)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              className="p-1.5 rounded-md border border-[var(--border-color)] hover:bg-[var(--bg-subtle)] cursor-pointer"
               title={zh ? "配置后端服务器地址" : "Configure Backend Server URL"}
             >
               <Server className="w-4 h-4 text-[var(--text-secondary)]" />
             </button>
           </div>
 
-          <div className="p-3 rounded-xl bg-[var(--accent-soft)] border border-[color-mix(in_srgb,var(--accent)_22%,transparent)] text-xs text-[var(--text-secondary)] leading-relaxed">
-            {zh
-              ? "提示：默认服务器仅限内部工会使用。外部用户请通过仓库中的 docker-compose.yml 自建后端，并在右上角图标处填入自己的服务器地址。"
-              : "Note: The default server is for internal guild use only. External users should deploy their own backend via docker-compose.yml and configure its Server URL above."}
+          <div className="alert alert-info text-[12px] leading-relaxed">
+            <span>
+              {zh
+                ? "默认服务器仅限内部工会使用；外部用户可通过 docker-compose.yml 自建后端并在右上角配置地址。"
+                : "Default server is for internal guild use; external users can self-host via docker-compose.yml and configure the URL above."}
+            </span>
           </div>
 
           {showServerConfig && (

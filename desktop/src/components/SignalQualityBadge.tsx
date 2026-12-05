@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { ShieldCheck } from "lucide-react";
 import type { ExpectedBaselineSource, Lang, PrFocusMode, RadarPlayer, SignalTier } from "../types";
 
 export const PR_FOCUS_STORAGE_KEY = "wsp.prFocus";
@@ -92,16 +93,16 @@ export function describeExpectedSource(
 ): string {
   const zh = lang === "zh";
   if (source === "wows_numbers_exact" && !fallbackFlag) {
-    return short ? "WoWS Numbers" : zh ? "WoWS Numbers 单船精确基准" : "WoWS Numbers Exact Ship Baseline";
+    return short ? "WoWS Numbers" : zh ? "WoWS Numbers 单船基准" : "WoWS Numbers Ship Baseline";
   }
   if (source === "prior_fallback") {
     return short
       ? zh
         ? "舰种先验估算"
-        : "Class Prior Est."
+        : "Class Prior"
       : zh
-        ? "内置同级舰种先验基准估算"
-        : "Built-in Tier-Class Prior Baseline";
+        ? "同级舰种先验估算"
+        : "Tier-Class Prior Baseline";
   }
   if (source === "tier_class_median" || fallbackFlag) {
     return short
@@ -109,10 +110,29 @@ export function describeExpectedSource(
         ? "同级基准估算"
         : "Tier-Class Est."
       : zh
-        ? "同级同舰种中位数基准估算"
-        : "Tier & Class Median Baseline Est.";
+        ? "同级同舰种中位数估算"
+        : "Tier & Class Median Baseline";
   }
-  return short ? "WoWS Numbers" : zh ? "WoWS Numbers 期望基准" : "WoWS Numbers Expected Baseline";
+  return short ? "WoWS Numbers" : zh ? "WoWS Numbers 期望基准" : "WoWS Numbers Baseline";
+}
+
+export function describeSignalSource(
+  signalTier: SignalTier | string | null | undefined,
+  battlesDelta: number | null | undefined,
+  lang: Lang
+): string {
+  const zh = lang === "zh";
+  if (signalTier === "replay_verified") return zh ? "录像" : "Replay";
+  if (signalTier === "api_exact") return zh ? "API 单局" : "API Single-Game";
+  if (signalTier === "api_diluted") {
+    const n = battlesDelta && battlesDelta > 1 ? battlesDelta : null;
+    if (n) return zh ? `${n} 局均值` : `${n}-Game Avg`;
+    return zh ? "多局稀释" : "Diluted Avg";
+  }
+  if (signalTier === "estimated_fallback") return zh ? "同级基准估算" : "Tier-Class Est.";
+  if (signalTier === "hidden") return zh ? "隐藏" : "Hidden";
+  if (signalTier === "pending") return zh ? "等待结算" : "Pending";
+  return "—";
 }
 
 export interface SignalQualityBadgeProps {
@@ -126,6 +146,10 @@ export interface SignalQualityBadgeProps {
   className?: string;
 }
 
+/**
+ * Restrained, emoji-free data-source tag. Normal sources render neutrally;
+ * only degraded/exception sources (diluted, estimated fallback) use warning text.
+ */
 export const SignalQualityBadge: React.FC<SignalQualityBadgeProps> = ({
   signalTier,
   battlesDelta,
@@ -141,48 +165,33 @@ export const SignalQualityBadge: React.FC<SignalQualityBadgeProps> = ({
     expectedFallback || (expectedSource && expectedSource !== "wows_numbers_exact")
   );
 
-  const sz = compact
-    ? "h-[17px] px-1.5 text-[10px] gap-0.5 rounded-md"
-    : "h-[21px] px-2 text-[11px] gap-1 rounded-full";
-
   let tierNode: React.ReactNode = null;
 
   if (signalTier === "replay_verified") {
     tierNode = (
       <span
-        className={`inline-flex items-center font-bold whitespace-nowrap leading-none ${sz} ${className}`}
-        style={{
-          color: "var(--success)",
-          background: "color-mix(in srgb, var(--success) 13%, transparent)",
-          border: "1px solid color-mix(in srgb, var(--success) 32%, transparent)",
-        }}
+        className={`chip chip-neutral ${className}`}
         title={
           zh
-            ? "录像精算：包含去胜裸经验、占点防御、承伤存活与完整勋带，不受高账经验加成影响"
-            : "Replay Verified: includes win-stripped Base XP, caps/defense, tanking & survival; Premium-invariant"
+            ? "录像：含去胜裸经验、占点防御、承伤存活与完整勋带"
+            : "Replay: includes win-stripped Base XP, caps/defense, tanking & ribbons"
         }
       >
-        <span aria-hidden="true">🎯</span>
-        {compact ? (zh ? "录像精算" : "Replay") : zh ? "录像精算" : "Replay Verified"}
+        <ShieldCheck className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+        {zh ? "录像" : "Replay"}
       </span>
     );
   } else if (signalTier === "api_exact") {
     tierNode = (
       <span
-        className={`inline-flex items-center font-bold whitespace-nowrap leading-none ${sz} ${className}`}
-        style={{
-          color: "var(--accent-text)",
-          background: "var(--accent-soft)",
-          border: "1px solid color-mix(in srgb, var(--accent) 28%, transparent)",
-        }}
+        className={`chip chip-neutral ${className}`}
         title={
           zh
-            ? "API 单局估算：来自 WG 官方单局差值（伤害/击杀/点亮/潜在/击落），不含单局裸经验与占点"
-            : "API Combat Est.: single-battle WG API delta (damage/frags/spotting/potential/planes); no raw Base XP or caps"
+            ? "API 单局差值：含伤害、击杀、点亮、潜在与防空"
+            : "WG API single-battle delta (damage, frags, spotting, potential, AA)"
         }
       >
-        <span aria-hidden="true">📡</span>
-        {compact ? (zh ? "API单局" : "API Est.") : zh ? "API单局估算" : "API Combat Est."}
+        {compact ? "API" : zh ? "API 单局" : "API"}
       </span>
     );
   } else if (signalTier === "api_diluted") {
@@ -190,43 +199,29 @@ export const SignalQualityBadge: React.FC<SignalQualityBadgeProps> = ({
     const label = n
       ? zh
         ? `${n}局均值`
-        : compact
-          ? `${n}g avg`
-          : `${n}-Game Avg`
+        : `${n}g avg`
       : zh
         ? "多局稀释"
-        : "Diluted Avg";
+        : "Diluted";
     tierNode = (
       <span
-        className={`inline-flex items-center font-bold whitespace-nowrap leading-none ${sz} ${className}`}
-        style={{
-          color: "var(--warning)",
-          background: "color-mix(in srgb, var(--warning) 14%, transparent)",
-          border: "1px solid color-mix(in srgb, var(--warning) 34%, transparent)",
-        }}
+        className={`chip chip-warn ${className}`}
         title={
           zh
-            ? "多局均值稀释：快照间隔内包含多场同船战斗，展示场均表现，不计算单局超常/失常 Δ"
-            : "Multi-battle average across snapshot interval; single-game Δ verdict suppressed"
+            ? "多局均值稀释：快照间隔内包含多场同船战斗"
+            : "Multi-battle average across snapshot interval"
         }
       >
-        <span aria-hidden="true">⚠️</span>
         {label}
       </span>
     );
   } else if (signalTier === "estimated_fallback") {
     tierNode = (
       <span
-        className={`inline-flex items-center font-bold whitespace-nowrap leading-none ${sz} ${className}`}
-        style={{
-          color: "var(--warning)",
-          background: "color-mix(in srgb, var(--warning) 12%, transparent)",
-          border: "1px solid color-mix(in srgb, var(--warning) 30%, transparent)",
-        }}
+        className={`chip chip-warn ${className}`}
         title={describeExpectedSource(expectedSource, true, lang)}
       >
-        <span aria-hidden="true">📐</span>
-        {compact ? (zh ? "基准估算" : "Tier Est.") : zh ? "同级基准估算" : "Tier-Class Est."}
+        {zh ? "基准估算" : "Est."}
       </span>
     );
   }
@@ -234,16 +229,10 @@ export const SignalQualityBadge: React.FC<SignalQualityBadgeProps> = ({
   const fallbackNode =
     showFallbackPill && hasFallback && signalTier !== "estimated_fallback" ? (
       <span
-        className={`inline-flex items-center font-bold whitespace-nowrap leading-none ${sz}`}
-        style={{
-          color: "var(--warning)",
-          background: "color-mix(in srgb, var(--warning) 12%, transparent)",
-          border: "1px solid color-mix(in srgb, var(--warning) 30%, transparent)",
-        }}
+        className="chip chip-warn"
         title={describeExpectedSource(expectedSource, true, lang)}
       >
-        <span aria-hidden="true">📐</span>
-        {compact ? (zh ? "同级基准" : "Tier Est.") : zh ? "同级基准估算" : "Tier-Class Est."}
+        {zh ? "同级基准" : "Tier Est."}
       </span>
     ) : null;
 

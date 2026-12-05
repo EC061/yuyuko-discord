@@ -13,7 +13,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from wows_bot.config import Realm
+from wows_bot.db.history_codec import decode_history, encode_history, split_radar_players
 from wows_bot.db.schema import DatabaseManager
+
+# Keep owner checks and the shared payload lookup in the same SQLite statement.
+_LIVE_MATCH_COLUMNS = """
+    live_matches.*,
+    (SELECT players_blob FROM radar_shared_players WHERE key = live_matches.shared_players_key) AS shared_players
+"""
 
 
 class AccountConflictError(ValueError):
@@ -161,6 +168,7 @@ class AccountsRepository:
         pending_only: bool = False,
         limit: int = 50,
         offset: int = 0,
+        account_id: str | None = None,
     ) -> tuple[list[AppAccount], int, dict[str, int]]:
         """Paginated admin listing with server-side search/filter and global COUNT stats."""
         now = int(time.time())
@@ -179,6 +187,10 @@ class AccountsRepository:
             clauses.append("discord_user_id IS NOT NULL")
         elif auth_type == "email":
             clauses.append("email IS NOT NULL AND password_hash IS NOT NULL")
+
+        if account_id:
+            clauses.append("id = ?")
+            params.append(account_id)
 
         q = search.strip()
         if q:
@@ -1086,6 +1098,12 @@ class AccountsRepository:
             )
             return True
 
+    def write_admin_audit(self, *, target_account_id: str, admin_id: str, action: str, detail: dict[str, Any]) -> None:
+        """Audit an admin action against its *target* account (actor in `detail.by`, existing convention)."""
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            self._write_audit_tx(tx, target_account_id, action, {**detail, "by": admin_id}, now)
+
     def list_audit_logs(
         self, *, limit: int = 100, offset: int = 0, account_id: str | None = None
     ) -> list[dict[str, Any]]:
@@ -1662,8 +1680,8 @@ class AccountsRepository:
     ) -> dict[str, Any] | None:
         conn = tx if tx is not None else self.db
         rows = conn.query(
-            """
-            SELECT * FROM live_matches
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
             WHERE owner_account_id = ? AND ingest_idempotency_key = ?
             """,
             [owner_account_id, ingest_idempotency_key],
@@ -1675,8 +1693,8 @@ class AccountsRepository:
     ) -> dict[str, Any] | None:
         cutoff = int(time.time()) - within_seconds
         rows = self.db.query(
-            """
-            SELECT * FROM live_matches
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
             WHERE correlation_key = ? AND started_at >= ?
             ORDER BY updated_at DESC LIMIT 1
             """,
@@ -1694,14 +1712,17 @@ class AccountsRepository:
             )
             if not owner_exists:
                 return
+            players_payload, shared_key = self._radar_players_payload(
+                cur_tx, match.get("players") or [], match["realm"], match.get("coverage") or {}
+            )
             cur_tx.execute(
                 """
                 INSERT INTO live_matches (
                     id, owner_account_id, ingest_idempotency_key, correlation_key, realm,
                     map_name, map_display_name, match_group, game_logic, started_at,
                     ended_at, deadline_at, status, outcome, rating_model_version,
-                    coverage_json, summary_json, players_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    coverage_json, summary_json, players_json, created_at, updated_at, shared_players_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     ended_at = excluded.ended_at,
                     deadline_at = excluded.deadline_at,
@@ -1711,6 +1732,7 @@ class AccountsRepository:
                     coverage_json = excluded.coverage_json,
                     summary_json = excluded.summary_json,
                     players_json = excluded.players_json,
+                    shared_players_key = excluded.shared_players_key,
                     updated_at = excluded.updated_at
                 """,
                 [
@@ -1731,9 +1753,10 @@ class AccountsRepository:
                     match.get("rating_model_version", "v1"),
                     json.dumps(match.get("coverage") or {}, separators=(",", ":")),
                     json.dumps(match.get("summary") or {}, separators=(",", ":")),
-                    json.dumps(match.get("players") or [], separators=(",", ":")),
+                    players_payload,
                     int(match.get("created_at") or now),
                     now,
+                    shared_key,
                 ],
             )
 
@@ -1742,6 +1765,34 @@ class AccountsRepository:
         else:
             with self.db.transaction() as new_tx:
                 _write(new_tx)
+
+    def _radar_players_payload(
+        self, tx: Any, players: list[dict[str, Any]], realm: str, coverage: dict[str, Any]
+    ) -> tuple[str | bytes, str | None]:
+        if not self.dbm.compact_history:
+            return encode_history(players, compact=False), None
+        arena_id = int(coverage.get("replay_arena_unique_id") or 0)
+        split = split_radar_players(players, realm, arena_id) if arena_id > 0 else None
+        if split is None:
+            return encode_history(players, compact=True), None
+
+        key, shared, local = split
+        tx.execute(
+            "INSERT INTO radar_shared_players (key, players_blob) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+            [key, encode_history(shared, compact=True)],
+        )
+        return encode_history(local, compact=True), key
+
+    def compact_live_match(self, tx: Any, row: dict[str, Any]) -> None:
+        if row["shared_players_key"] is not None or isinstance(row["players_json"], bytes):
+            return
+        players, key = self._radar_players_payload(
+            tx, decode_history(row["players_json"]), row["realm"], json.loads(row["coverage_json"])
+        )
+        tx.execute(
+            "UPDATE live_matches SET players_json = ?, shared_players_key = ? WHERE rowid = ?",
+            [players, key, row["history_rowid"]],
+        )
 
     def upsert_player_match_scores(self, rows: list[dict[str, Any]]) -> int:
         """Persist normalized public score fields for each player and match."""
@@ -1861,35 +1912,82 @@ class AccountsRepository:
     ) -> dict[str, Any] | None:
         conn = tx if tx is not None else self.db
         rows = conn.query(
-            "SELECT * FROM live_matches WHERE id = ? AND owner_account_id = ?",
+            f"SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches WHERE id = ? AND owner_account_id = ?",
             [match_id, owner_account_id],
         )
         return self._decode_live_match(rows[0]) if rows else None
 
     def get_live_match_internal(self, match_id: str, *, tx: Any | None = None) -> dict[str, Any] | None:
         conn = tx if tx is not None else self.db
-        rows = conn.query("SELECT * FROM live_matches WHERE id = ?", [match_id])
+        rows = conn.query(f"SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches WHERE id = ?", [match_id])
         return self._decode_live_match(rows[0]) if rows else None
 
-    def list_live_matches_for_owner(self, owner_account_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+    def list_live_matches_for_owner(
+        self,
+        owner_account_id: str,
+        *,
+        limit: int = 30,
+        since: int | None = None,
+        until: int | None = None,
+        before_started: int | None = None,
+        before_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Owner's matches, newest first. `since`/`until` bound `started_at` half-open `[since, until)`;
+        `(before_started, before_id)` is a keyset cursor (ordered by `started_at DESC, id DESC`)."""
+        lim = max(1, min(100, limit))
+        # One total order for every page (first or continued), so ties on started_at never skip rows.
+        where = ["owner_account_id = ?"]
+        args: list[Any] = [owner_account_id]
+        if since is not None:
+            where.append("started_at >= ?")
+            args.append(int(since))
+        if until is not None:
+            where.append("started_at < ?")
+            args.append(int(until))
+        if before_started is not None:
+            where.append("(started_at, id) < (?, ?)")
+            args.extend([int(before_started), str(before_id or "")])
         rows = self.db.query(
-            """
-            SELECT * FROM live_matches
-            WHERE owner_account_id = ?
-            ORDER BY started_at DESC, created_at DESC
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
+            WHERE {" AND ".join(where)}
+            ORDER BY started_at DESC, id DESC
             LIMIT ?
             """,
-            [owner_account_id, max(1, min(100, limit))],
+            [*args, lim],
         )
         return [self._decode_live_match(r) for r in rows]
+
+    def count_live_matches_for_owner(self, owner_account_id: str, bounds: list[int]) -> list[int]:
+        """Counts for the half-open `started_at` ranges split by ascending `bounds`:
+        `(-inf, b0), [b0, b1), ..., [bn, +inf)` (len(bounds) + 1 values)."""
+        edges = [int(b) for b in bounds]
+        cases = []
+        args: list[Any] = []
+        lo: int | None = None
+        for hi in [*edges, None]:
+            cond = []
+            if lo is not None:
+                cond.append("started_at >= ?")
+                args.append(lo)
+            if hi is not None:
+                cond.append("started_at < ?")
+                args.append(hi)
+            cases.append(f"SUM(CASE WHEN {' AND '.join(cond) or '1'} THEN 1 ELSE 0 END) AS c{len(cases)}")
+            lo = hi
+        row = self.db.query(
+            f"SELECT {', '.join(cases)} FROM live_matches WHERE owner_account_id = ?",
+            [*args, owner_account_id],
+        )[0]
+        return [int(row[f"c{i}"] or 0) for i in range(len(cases))]
 
     def list_recent_live_matches_for_owner(
         self, owner_account_id: str, realm: str, *, since: int, until: int, tx: Any | None = None
     ) -> list[dict[str, Any]]:
         conn = tx if tx is not None else self.db
         rows = conn.query(
-            """
-            SELECT * FROM live_matches
+            f"""
+            SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
             WHERE owner_account_id = ? AND realm = ? AND started_at >= ? AND started_at <= ?
             ORDER BY started_at DESC LIMIT 50
             """,
@@ -1939,8 +2037,8 @@ class AccountsRepository:
         """All owners' matches in a realm within `[since, until]` (for cross-squad replay sharing)."""
         if until is not None:
             rows = self.db.query(
-                """
-                SELECT * FROM live_matches
+                f"""
+                SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches
                 WHERE realm = ? AND started_at >= ? AND started_at <= ?
                 ORDER BY started_at DESC LIMIT 500
                 """,
@@ -1948,7 +2046,7 @@ class AccountsRepository:
             )
         else:
             rows = self.db.query(
-                "SELECT * FROM live_matches WHERE realm = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 500",
+                f"SELECT {_LIVE_MATCH_COLUMNS} FROM live_matches WHERE realm = ? AND started_at >= ? ORDER BY started_at DESC LIMIT 500",
                 [realm, since],
             )
         return [self._decode_live_match(r) for r in rows]
@@ -1975,7 +2073,7 @@ class AccountsRepository:
                 """,
                 [roster_key],
             )
-        return json.loads(rows[0]["results_json"]) if rows else None
+        return decode_history(rows[0]["results_json"]) if rows else None
 
     def list_replay_results_for_roster(
         self,
@@ -1994,7 +2092,7 @@ class AccountsRepository:
             """,
             [roster_key, int(started_at) - int(window_seconds), int(started_at) + int(window_seconds)],
         )
-        return [json.loads(r["results_json"]) for r in rows]
+        return [decode_history(r["results_json"]) for r in rows]
 
     def merge_and_save_replay_results(
         self,
@@ -2021,7 +2119,7 @@ class AccountsRepository:
                 """,
                 [roster_key, arena_id],
             )
-            existing = json.loads(rows[0]["results_json"]) if rows else None
+            existing = decode_history(rows[0]["results_json"]) if rows else None
             effective_started_at = (
                 int(rows[0]["match_started_at"])
                 if rows and int(rows[0]["match_started_at"]) > 0
@@ -2047,7 +2145,7 @@ class AccountsRepository:
                     effective_started_at,
                     int(game_build),
                     int(constants_build),
-                    json.dumps(merged, separators=(",", ":")),
+                    encode_history(merged, compact=self.dbm.compact_history),
                     now,
                     now,
                 ],
@@ -2090,15 +2188,13 @@ class AccountsRepository:
                     started,
                     int(game_build),
                     int(constants_build),
-                    json.dumps(results, separators=(",", ":")),
+                    encode_history(results, compact=self.dbm.compact_history),
                     now,
                     now,
                 ],
             )
 
-    def prune_account_tables(
-        self, *, live_match_days: int = 60, name_cache_days: int = 30, player_match_score_days: int = 180
-    ) -> None:
+    def prune_expired_credentials(self) -> None:
         now = int(time.time())
         with self.db.transaction() as tx:
             tx.execute(
@@ -2109,25 +2205,570 @@ class AccountsRepository:
                 "DELETE FROM email_action_tokens WHERE expires_at < ?",
                 [now - 86400],
             )
+
+    def upsert_replay_timeline(
+        self,
+        *,
+        roster_key: str,
+        arena_unique_id: int,
+        uploader_account_db_id: int,
+        owner_account_id: str,
+        timeline: dict[str, Any],
+        signal_flags: dict[str, Any],
+    ) -> None:
+        now = int(time.time())
+        with self.db.transaction() as tx:
             tx.execute(
-                "DELETE FROM player_name_cache WHERE updated_at < ?",
-                [now - name_cache_days * 86400],
+                """
+                INSERT INTO radar_replay_timelines (
+                    roster_key, arena_unique_id, uploader_account_db_id, owner_account_id,
+                    timeline_json, signal_flags_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(roster_key, arena_unique_id, uploader_account_db_id, owner_account_id)
+                DO UPDATE SET
+                    timeline_json = excluded.timeline_json,
+                    signal_flags_json = excluded.signal_flags_json,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    roster_key,
+                    int(arena_unique_id),
+                    int(uploader_account_db_id),
+                    owner_account_id,
+                    json.dumps(timeline, separators=(",", ":")),
+                    json.dumps(signal_flags, separators=(",", ":")),
+                    now,
+                    now,
+                ],
             )
+
+    def get_replay_timeline(
+        self,
+        *,
+        roster_key: str,
+        arena_unique_id: int,
+        uploader_account_db_id: int,
+        owner_account_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if owner_account_id is not None:
+            rows = self.db.query(
+                """
+                SELECT timeline_json, signal_flags_json, updated_at
+                FROM radar_replay_timelines
+                WHERE roster_key = ? AND arena_unique_id = ? AND uploader_account_db_id = ? AND owner_account_id = ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                [roster_key, int(arena_unique_id), int(uploader_account_db_id), owner_account_id],
+            )
+        else:
+            rows = self.db.query(
+                """
+                SELECT timeline_json, signal_flags_json, updated_at
+                FROM radar_replay_timelines
+                WHERE roster_key = ? AND arena_unique_id = ? AND uploader_account_db_id = ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                [roster_key, int(arena_unique_id), int(uploader_account_db_id)],
+            )
+        if not rows:
+            return None
+        r = rows[0]
+        return {
+            "timeline": json.loads(r["timeline_json"]),
+            "signal_flags": json.loads(r["signal_flags_json"]),
+            "updated_at": int(r["updated_at"]),
+        }
+
+    def get_ai_summary(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+    ) -> dict[str, Any] | None:
+        rows = self.db.query(
+            """
+            SELECT status, lease_token, lease_expires_at, generator_kind, summary_json, created_at, updated_at
+            FROM match_ai_summaries
+            WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+              AND lang = ? AND input_revision = ? AND model_id = ?
+              AND prompt_version = ? AND schema_version = ?
+            LIMIT 1
+            """,
+            [
+                deployment_scope,
+                battle_key,
+                int(subject_account_db_id),
+                lang,
+                input_revision,
+                model_id,
+                prompt_version,
+                int(schema_version),
+            ],
+        )
+        if not rows:
+            return None
+        r = rows[0]
+        return {
+            "status": str(r["status"]),
+            "lease_token": r["lease_token"],
+            "lease_expires_at": int(r["lease_expires_at"]) if r["lease_expires_at"] is not None else None,
+            "generator_kind": r["generator_kind"],
+            "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+            "created_at": int(r["created_at"]),
+            "updated_at": int(r["updated_at"]),
+        }
+
+    def get_latest_llm_summary(
+        self,
+        *,
+        deployment_scope: str,
+        battle_keys: list[str],
+        subject_account_db_id: int,
+        lang: str,
+    ) -> dict[str, Any] | None:
+        """Most recently saved LLM summary for a battle & player in any revision / prompt / model.
+
+        Saved reviews stay visible forever; only an admin regenerate replaces them (as the newest row).
+        """
+        keys = [k for k in dict.fromkeys(battle_keys) if k]
+        if not keys:
+            return None
+        rows = self.db.query(
+            f"""
+            SELECT battle_key, input_revision, model_id, prompt_version, summary_json, updated_at
+            FROM match_ai_summaries
+            WHERE deployment_scope = ? AND battle_key IN ({",".join("?" for _ in keys)})
+              AND subject_account_db_id = ? AND lang = ?
+              AND generator_kind = 'llm' AND summary_json IS NOT NULL AND status IN ('ready', 'pending')
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            [deployment_scope, *keys, int(subject_account_db_id), lang],
+        )
+        if not rows:
+            return None
+        r = rows[0]
+        try:
+            summary = json.loads(r["summary_json"])
+        except (TypeError, ValueError):
+            return None
+        return {
+            "battle_key": str(r["battle_key"]),
+            "input_revision": str(r["input_revision"]),
+            "model_id": str(r["model_id"]),
+            "prompt_version": str(r["prompt_version"]),
+            "summary": summary,
+            "updated_at": int(r["updated_at"]),
+        }
+
+    def claim_ai_summary_job(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+        lease_ttl_seconds: int = 120,
+        force: bool = False,
+        audit_account_id: str | None = None,
+        audit_detail: dict[str, Any] | None = None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically claim a battle-scoped summary generation job (1 per player per battle).
+
+        Returns `(claimed, existing_row)`. If `claimed` is False, another squadmate/client/worker
+        already owns an active lease, completed `'ready'`, or recorded a `'failed_cooldown'`.
+
+        `force=True` (admin regenerate) also reclaims `'ready'` / `'failed_cooldown'` rows, but never
+        steals a live pending lease. The previous `summary_json` is kept so a failed regenerate can
+        restore it via `restore_ai_summary_ready`.
+        """
+        now = int(time.time())
+        expires = now + max(15, int(lease_ttl_seconds))
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                """
+                SELECT status, lease_token, lease_expires_at, generator_kind, summary_json, created_at, updated_at
+                FROM match_ai_summaries
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                LIMIT 1
+                """,
+                [
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                ],
+            )
+            if rows:
+                r = rows[0]
+                st = str(r["status"])
+                exp = int(r["lease_expires_at"] or 0)
+                if st == "pending" and exp > now:
+                    return False, {
+                        "status": st,
+                        "generator_kind": r["generator_kind"],
+                        "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+                    }
+                kept_llm = r["generator_kind"] == "llm" and bool(r["summary_json"])
+                if not force and st == "pending" and kept_llm:
+                    tx.execute(
+                        """
+                        UPDATE match_ai_summaries
+                        SET status = 'ready', lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+                        WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                          AND lang = ? AND input_revision = ? AND model_id = ?
+                          AND prompt_version = ? AND schema_version = ?
+                        """,
+                        [
+                            now,
+                            deployment_scope,
+                            battle_key,
+                            int(subject_account_db_id),
+                            lang,
+                            input_revision,
+                            model_id,
+                            prompt_version,
+                            int(schema_version),
+                        ],
+                    )
+                    return False, {
+                        "status": "ready",
+                        "generator_kind": "llm",
+                        "summary": json.loads(r["summary_json"]),
+                    }
+                if not force and st == "ready" and r["generator_kind"] == "llm":
+                    return False, {
+                        "status": st,
+                        "generator_kind": r["generator_kind"],
+                        "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+                    }
+                if not force and st == "failed_cooldown" and exp > now:
+                    return False, {
+                        "status": st,
+                        "generator_kind": r["generator_kind"],
+                        "summary": json.loads(r["summary_json"]) if r["summary_json"] else None,
+                    }
+                tx.execute(
+                    """
+                    UPDATE match_ai_summaries
+                    SET status = 'pending', lease_token = ?, lease_expires_at = ?, updated_at = ?
+                    WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                      AND lang = ? AND input_revision = ? AND model_id = ?
+                      AND prompt_version = ? AND schema_version = ?
+                    """,
+                    [
+                        lease_token,
+                        expires,
+                        now,
+                        deployment_scope,
+                        battle_key,
+                        int(subject_account_db_id),
+                        lang,
+                        input_revision,
+                        model_id,
+                        prompt_version,
+                        int(schema_version),
+                    ],
+                )
+                if force and audit_account_id:
+                    self._write_audit_tx(tx, audit_account_id, "ai_summary_regenerated", audit_detail or {}, now)
+                return True, None
+
             tx.execute(
-                "DELETE FROM live_matches WHERE created_at < ?",
-                [now - live_match_days * 86400],
+                """
+                INSERT INTO match_ai_summaries (
+                    deployment_scope, battle_key, subject_account_db_id, lang, input_revision,
+                    model_id, prompt_version, schema_version, status, lease_token, lease_expires_at,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                """,
+                [
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                    expires,
+                    now,
+                    now,
+                ],
             )
+            if force and audit_account_id:
+                self._write_audit_tx(tx, audit_account_id, "ai_summary_regenerated", audit_detail or {}, now)
+            return True, None
+
+    def publish_ai_summary(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+        generator_kind: str,
+        summary: dict[str, Any],
+    ) -> bool:
+        """Compare-and-set publish on lease_token so stale workers never overwrite newer results."""
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            rows = tx.query(
+                """
+                SELECT lease_token FROM match_ai_summaries
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                LIMIT 1
+                """,
+                [
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                ],
+            )
+            if not rows or rows[0]["lease_token"] != lease_token:
+                return False
             tx.execute(
-                "DELETE FROM radar_replay_results WHERE created_at < ?",
-                [now - live_match_days * 86400],
+                """
+                UPDATE match_ai_summaries
+                SET status = 'ready', lease_token = NULL, lease_expires_at = NULL,
+                    generator_kind = ?, summary_json = ?, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                """,
+                [
+                    generator_kind,
+                    json.dumps(summary, ensure_ascii=False, separators=(",", ":")),
+                    now,
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                ],
             )
+            return True
+
+    def fail_ai_summary_cooldown(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+        cooldown_seconds: int = 60,
+    ) -> bool:
+        now = int(time.time())
+        with self.db.transaction() as tx:
             tx.execute(
-                "DELETE FROM radar_player_match_scores WHERE played_at < ?",
-                [now - player_match_score_days * 86400],
+                """
+                UPDATE match_ai_summaries
+                SET status = 'failed_cooldown', lease_token = NULL, lease_expires_at = ?, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ? AND lease_token = ?
+                """,
+                [
+                    now + max(10, int(cooldown_seconds)),
+                    now,
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                ],
             )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
+
+    def restore_ai_summary_ready(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+    ) -> bool:
+        """Undo a failed forced regenerate: flip back to the kept LLM summary if this lease still holds."""
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                UPDATE match_ai_summaries
+                SET status = 'ready', lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                  AND status = 'pending' AND lease_token = ?
+                  AND generator_kind = 'llm' AND summary_json IS NOT NULL
+                """,
+                [
+                    now,
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                ],
+            )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
+
+    def release_ai_summary_lease(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+    ) -> bool:
+        """Drop a pending job row if this worker still holds its lease (e.g. skipped due to open circuit).
+
+        A row still carrying a previous LLM summary (forced regenerate) is never deleted.
+        """
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                DELETE FROM match_ai_summaries
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                  AND status = 'pending' AND lease_token = ?
+                  AND NOT (generator_kind = 'llm' AND summary_json IS NOT NULL)
+                """,
+                [
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                ],
+            )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
+
+    def renew_ai_summary_lease(
+        self,
+        *,
+        deployment_scope: str,
+        battle_key: str,
+        subject_account_db_id: int,
+        lang: str,
+        input_revision: str,
+        model_id: str,
+        prompt_version: str,
+        schema_version: int,
+        lease_token: str,
+        lease_ttl_seconds: int,
+    ) -> bool:
+        """Extend a still-live pending lease this worker holds (called once LLM capacity is acquired).
+
+        An already-expired lease is not revived: clients were told the job ended, so the worker aborts.
+        """
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                UPDATE match_ai_summaries
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE deployment_scope = ? AND battle_key = ? AND subject_account_db_id = ?
+                  AND lang = ? AND input_revision = ? AND model_id = ?
+                  AND prompt_version = ? AND schema_version = ?
+                  AND status = 'pending' AND lease_token = ? AND lease_expires_at > ?
+                """,
+                [
+                    now + max(15, int(lease_ttl_seconds)),
+                    now,
+                    deployment_scope,
+                    battle_key,
+                    int(subject_account_db_id),
+                    lang,
+                    input_revision,
+                    model_id,
+                    prompt_version,
+                    int(schema_version),
+                    lease_token,
+                    now,
+                ],
+            )
+            return int(tx.query("SELECT changes() AS c")[0]["c"]) == 1
+
+    def list_owner_matches_by_correlation(self, realm: str, correlation_key: str) -> list[dict[str, str]]:
+        rows = self.db.query(
+            """
+            SELECT id, owner_account_id
+            FROM live_matches
+            WHERE realm = ? AND correlation_key = ?
+            """,
+            [realm, correlation_key],
+        )
+        return [{"match_id": str(r["id"]), "owner_account_id": str(r["owner_account_id"])} for r in rows]
 
     @staticmethod
     def _decode_live_match(r: dict[str, Any]) -> dict[str, Any]:
+        players = decode_history(r["players_json"])
+        if r["shared_players_key"] is not None:
+            shared = decode_history(r["shared_players"])
+            players = [({**shared[index], **local} if index >= 0 else local) for index, local in players]
         return {
             "id": str(r["id"]),
             "owner_account_id": str(r["owner_account_id"]),
@@ -2146,7 +2787,7 @@ class AccountsRepository:
             "rating_model_version": str(r["rating_model_version"]),
             "coverage": json.loads(r["coverage_json"]),
             "summary": json.loads(r["summary_json"]),
-            "players": json.loads(r["players_json"]),
+            "players": players,
             "created_at": int(r["created_at"]),
             "updated_at": int(r["updated_at"]),
         }

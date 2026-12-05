@@ -26,9 +26,11 @@ import {
   formatMinorCurrency,
   parseMajorToMinor,
   runSimulationLocal,
+  MAX_SIM_BOXES_PER_CONTAINER,
   type SimulateInput,
 } from "../../lib/festive/simulatorEngine";
 import { useTheme } from "../../lib/themes";
+import { PlanEndResultCard, PlanGoldenOutlookCard } from "./GoldenGiftCards";
 import type { CurrencyCode, Lang } from "../../types";
 import type {
   BirthdayCouponMode,
@@ -211,8 +213,36 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
     for (const s of snapshot.santa_pool.golden_pool || []) {
       if (s.owned) out.push(s.ship_id);
     }
+    // New Jersey BF (Battle Forged branch): owned means duplicate steel, not a new ship.
+    const bf = snapshot.santa_pool.battle_forged_ship;
+    if (bf?.owned) out.push(bf.ship_id);
     return out;
   }, [snapshot]);
+
+  const poolBreakdown = useMemo(() => {
+    const santaIds = new Set<number>();
+    let santaOwnedBefore = 0;
+    for (const pk of ["common", "uncommon", "rare"] as PoolKey[]) {
+      for (const s of snapshot.santa_pool.pools[pk]) {
+        santaIds.add(s.ship_id);
+        if (s.owned) santaOwnedBefore += 1;
+      }
+    }
+    const goldenPool = snapshot.santa_pool.golden_pool || [];
+    const goldenOwnedBefore = goldenPool.filter((s) => s.owned).length;
+    const bf = snapshot.santa_pool.battle_forged_ship ?? null;
+    const scrubbedIds: number[] = (plan?.scrubbed_ship_ids as number[] | undefined) || [];
+    const santaScrubbed = scrubbedIds.filter((id) => santaIds.has(id)).length;
+    return {
+      santaOwnedBefore,
+      santaTotal: santaIds.size,
+      santaScrubbed,
+      goldenOwnedBefore,
+      goldenTotal: goldenPool.length,
+      bfOwnedBefore: Boolean(bf?.owned),
+      hasBfShip: Boolean(bf),
+    };
+  }, [snapshot, plan]);
 
   const customSimOwnedIds = useMemo(() => {
     const s = new Set<number>(baseOwnedIds);
@@ -227,6 +257,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
     }
     return Array.from(s);
   }, [baseOwnedIds, plan]);
+  const planOwnedSet = useMemo(() => new Set<number>(planOwnedIds), [planOwnedIds]);
 
   const poolShipIds = useMemo<Record<PoolKey, number[]>>(
     () => ({
@@ -357,14 +388,28 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
     [state.paymentPath, state.boxCounts]
   );
 
+  const planReinvest = state.planReinvestDoubloons ?? true;
   const activeSimBoxes = mode === "plan" ? planBoxes : effectiveCustomBoxes;
   const activeSimOwned = mode === "plan" ? planOwnedIds : customSimOwnedIds;
-  const activeSimReinvest = mode === "plan" ? false : state.reinvestDoubloons;
+  const activeSimReinvest = mode === "plan" ? planReinvest : state.reinvestDoubloons;
+  const activeSimInitialDubs =
+    mode === "plan" && planReinvest
+      ? Math.max(0, Math.floor(Number(plan?.ledger?.ending_balances?.doubloons || 0)))
+      : 0;
   const activeTotalBoxes =
     activeSimBoxes.santas_ultra_gift + activeSimBoxes.santas_mega_gift + activeSimBoxes.santas_gift;
 
   // Only expose simResult matching the active mode so Plan/Sim never cross-contaminate
   const simResult = simState && simState.mode === mode ? simState.result : null;
+  // The plan cards must never pair a new plan's ledger with the previous plan's Monte Carlo.
+  const simMatchesPlan = Boolean(
+    simResult &&
+      simResult.reinvest_doubloons === planReinvest &&
+      (simResult.initial_doubloons ?? 0) === activeSimInitialDubs &&
+      (["santas_ultra_gift", "santas_mega_gift", "santas_gift"] as ContainerId[]).every(
+        (cid) => Number(simResult.box_counts?.[cid] ?? 0) === Math.min(MAX_SIM_BOXES_PER_CONTAINER, planBoxes[cid])
+      )
+  );
 
   useEffect(() => {
     if (activeTotalBoxes <= 0 || (mode === "plan" && !plan)) {
@@ -385,6 +430,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
       pityCounters: state.pityCounters,
       reinvestDoubloons: activeSimReinvest,
       reinvestContainer: "santas_mega_gift",
+      initialDoubloons: activeSimInitialDubs,
       trials: 5000,
       seed: 20261201,
       includeCurve: true,
@@ -410,6 +456,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
     activeSimBoxes,
     state.pityCounters,
     activeSimReinvest,
+    activeSimInitialDubs,
     activeTotalBoxes,
   ]);
 
@@ -536,6 +583,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
         santas_mega_gift: planBoxes.santas_mega_gift,
         santas_gift: planBoxes.santas_gift,
       },
+      reinvestDoubloons: planReinvest,
     };
     // Ensure Ultra crates from a cash plan aren't silently zeroed if user switched to Doubloons Only
     if (planBoxes.santas_ultra_gift > 0 && state.paymentPath === "doubloons") {
@@ -898,7 +946,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
         key: "done",
         render: (num) => (
           <div key="done" className="flex items-start gap-2.5">
-            <span className="w-5 h-5 rounded-full bg-[var(--friendly-soft)] text-[var(--friendly)] text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5 tnum">
+            <span className="w-5 h-5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-color)] text-[var(--friendly)] text-[11px] font-semibold flex items-center justify-center shrink-0 mt-0.5 num">
               {num}
             </span>
             <div>
@@ -1082,7 +1130,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
 
                 {/* Part C: Regular Cash Crates (NOT covered by Birthday Coupon) */}
                 {pb.regular_cash_crates.total_boxes > 0 && (
-                  <div className="rounded-xl border border-[var(--friendly)]/35 bg-[var(--friendly-soft)]/50 p-3 space-y-1.5 text-xs tnum">
+                  <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 space-y-1.5 text-[12px] num">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-bold">
                         💵 {num}
@@ -1115,7 +1163,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {pb.regular_cash_crates.packs.map((p, i) => (
-                        <span key={i} className="chip bg-[var(--friendly-soft)] text-[var(--friendly)]">
+                        <span key={i} className="chip chip-neutral text-[var(--friendly)]">
                           {formatPackLabel(p, zh)}
                         </span>
                       ))}
@@ -1308,7 +1356,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
               <span className="flex items-center gap-1.5">
                 <span>{zh ? "达布隆" : "Doubloons"}</span>
                 {snapshot.private_wallet && !isGoldOverridden ? (
-                  <span className="chip bg-[var(--friendly-soft)] text-[var(--friendly)]">
+                  <span className="chip chip-neutral text-[var(--friendly)]">
                     {zh ? "WG 已同步" : "WG Synced"}
                   </span>
                 ) : isGoldOverridden ? (
@@ -1885,7 +1933,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                     <div className="text-[11px] text-[var(--text-muted)]">
                       {zh ? "现金实付 / 预算上限" : "Cash Spend / Limit"}
                     </div>
-                    <div className="text-lg font-extrabold">{plan.ledger.upfront_cash_formatted}</div>
+                    <div className="text-[18px] font-bold">{plan.ledger.upfront_cash_formatted}</div>
                     <div className="text-[10.5px] text-[var(--text-muted)]">
                       {plan.payment_path === "doubloons"
                         ? zh
@@ -1901,7 +1949,7 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                           🎂 {zh ? "生日券" : "Bday"} {planView.pb.birthday_covered.cash_formatted}
                         </span>
                         {planView.pb.regular_cash_crates.cash_minor > 0 && (
-                          <span className="chip bg-[var(--friendly-soft)] text-[var(--friendly)]">
+                          <span className="chip chip-neutral text-[var(--friendly)]">
                             💵 {zh ? "常规" : "Cash"} {planView.pb.regular_cash_crates.cash_formatted}
                           </span>
                         )}
@@ -1910,88 +1958,149 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                   </div>
 
                   {/* Total Crates */}
-                  <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 space-y-1">
-                    <div className="text-[11px] text-[var(--text-muted)]">{zh ? "总计开启补给箱" : "Total Crates Opened"}</div>
-                    <div className="text-lg font-extrabold">
-                      {planView.totalBoxes} {zh ? "箱" : "crates"}
-                    </div>
-                    <div className="text-[10.5px] text-[var(--text-secondary)]">
-                      {formatBoxSummary(
-                        {
-                          santas_ultra_gift: planView.recUltra,
-                          santas_mega_gift: planView.recMega,
-                          santas_gift: planView.recGift,
-                        },
-                        zh
-                      )}
-                    </div>
-                    {planView.freeTotal > 0 && (
-                      <div className="text-[10.5px] text-[var(--text-muted)]">
-                        {zh
-                          ? `含 ${planView.purchasedBoxes} 购入 + ${planView.freeTotal} 扫雪免费`
-                          : `${planView.purchasedBoxes} bought + ${planView.freeTotal} free tokens`}
-                      </div>
-                    )}
-                  </div>
+                  {(() => {
+                    const livePlanSim =
+                      !isPlanStale && !simBusy && planView.totalBoxes > 0 && simResult && simMatchesPlan
+                        ? simResult
+                        : null;
+                    const reinvMean =
+                      livePlanSim && livePlanSim.reinvest_doubloons
+                        ? livePlanSim.summary.reinvested_boxes.mean
+                        : 0;
+                    const liveReg = livePlanSim ? livePlanSim.summary.total_ships.mean : planView.expRegular;
+                    const liveGold = livePlanSim
+                      ? livePlanSim.summary.golden_ships.mean + (livePlanSim.summary.battle_forged_ships?.mean ?? 0)
+                      : planView.expGolden;
+                    const liveCrateTotal = liveReg + liveGold;
+                    const liveTotalShips = planView.directScrubbedCount + liveCrateTotal;
+                    const liveShipParts = formatShipParts(liveReg, liveGold);
+                    const liveTotalDisplay =
+                      liveTotalShips > 0 && liveTotalShips < 1
+                        ? liveTotalShips.toFixed(2)
+                        : liveTotalShips.toFixed(1);
+                    const santaClearedProb = livePlanSim?.pool_completion?.santa_cleared_prob ?? null;
+                    const endDubsDisplay =
+                      livePlanSim && livePlanSim.reinvest_doubloons
+                        ? Math.round(
+                            livePlanSim.summary.doubloons.mean +
+                              Math.max(
+                                0,
+                                (plan.ledger.ending_balances.doubloons || 0) -
+                                  (livePlanSim.initial_doubloons ?? 0)
+                              )
+                          )
+                        : null;
+                    return (
+                      <>
+                        <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 space-y-1">
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            {zh ? "总计开启补给箱" : "Total Crates Opened"}
+                          </div>
+                          <div className="text-[18px] font-bold">
+                            {reinvMean > 0
+                              ? `${planView.totalBoxes} + ~${Math.round(reinvMean)} ${zh ? "箱" : "crates"}`
+                              : `${planView.totalBoxes} ${zh ? "箱" : "crates"}`}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-secondary)]">
+                            {formatBoxSummary(
+                              {
+                                santas_ultra_gift: planView.recUltra,
+                                santas_mega_gift: planView.recMega,
+                                santas_gift: planView.recGift,
+                              },
+                              zh
+                            )}
+                            {reinvMean > 0
+                              ? zh
+                                ? ` + ~${Math.round(reinvMean)} 滚存超级`
+                                : ` + ~${Math.round(reinvMean)} reinvested Mega`
+                              : ""}
+                          </div>
+                          {planView.freeTotal > 0 && (
+                            <div className="text-[10.5px] text-[var(--text-muted)]">
+                              {zh
+                                ? `含 ${planView.purchasedBoxes} 购入 + ${planView.freeTotal} 扫雪免费`
+                                : `${planView.purchasedBoxes} bought + ${planView.freeTotal} free tokens`}
+                            </div>
+                          )}
+                        </div>
 
-                  {/* Expected Ships */}
-                  <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 space-y-1">
-                    <div className="text-[11px] text-[var(--text-muted)]">{zh ? "预计总计获得战舰" : "Expected Total Ships"}</div>
-                    <div className="text-lg font-extrabold text-[var(--friendly)]">
-                      ~{planView.totalShipDisplay} {zh ? "艘" : "ships"}
-                    </div>
-                    <div className="text-[10.5px] text-[var(--text-secondary)]">
-                      {planView.directScrubbedCount > 0
-                        ? zh
-                          ? `直购 ${planView.directScrubbedCount} 艘 + 开箱 ${planView.crateShipDisplay.total} 艘`
-                          : `${planView.directScrubbedCount} direct + ${planView.crateShipDisplay.total} crates`
-                        : zh
-                          ? `常规 ${planView.crateShipDisplay.reg} + 金箱 ${planView.crateShipDisplay.gold}`
-                          : `${planView.crateShipDisplay.reg} reg + ${planView.crateShipDisplay.gold} golden`}
-                    </div>
-                    {planView.directScrubbedCount > 0 && planView.expCrateTotal > 0 && (
-                      <div className="text-[10.5px] text-[var(--text-muted)]">
-                        {zh
-                          ? `含常规 ${planView.crateShipDisplay.reg} + 金箱 ${planView.crateShipDisplay.gold}`
-                          : `${planView.crateShipDisplay.reg} reg + ${planView.crateShipDisplay.gold} golden`}
-                      </div>
-                    )}
-                  </div>
+                        {/* Expected Ships */}
+                        <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 space-y-1">
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            {zh ? "预计总计获得战舰" : "Expected Total Ships"}
+                          </div>
+                          <div className="text-[18px] font-bold text-[var(--friendly)]">
+                            ~{liveTotalDisplay} {zh ? "艘" : "ships"}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-secondary)]">
+                            {planView.directScrubbedCount > 0
+                              ? zh
+                                ? `直购 ${planView.directScrubbedCount} 艘 + 开箱 ${liveShipParts.total} 艘`
+                                : `${planView.directScrubbedCount} direct + ${liveShipParts.total} crates`
+                              : zh
+                                ? `常规 ${liveShipParts.reg} + 金箱 ${liveShipParts.gold}`
+                                : `${liveShipParts.reg} reg + ${liveShipParts.gold} golden`}
+                          </div>
+                          {planView.directScrubbedCount > 0 && liveCrateTotal > 0 && (
+                            <div className="text-[10.5px] text-[var(--text-muted)]">
+                              {zh
+                                ? `含常规 ${liveShipParts.reg} + 金箱 ${liveShipParts.gold}`
+                                : `${liveShipParts.reg} reg + ${liveShipParts.gold} golden`}
+                            </div>
+                          )}
+                          {santaClearedProb != null && santaClearedProb >= 0.999 && (
+                            <div className="text-[10.5px] font-semibold text-[var(--friendly)]">
+                              {zh ? "✓ 圣诞船池 100% 集齐" : "✓ Christmas pool cleared"}
+                            </div>
+                          )}
+                        </div>
 
-                  {/* Savings & Ending Balances */}
-                  <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 space-y-1">
-                    <div className="text-[11px] text-[var(--text-muted)]">{zh ? "清池节省 & 方案余量" : "Savings & Remaining"}</div>
-                    <div className="text-lg font-extrabold text-[var(--accent-text)]">
-                      {plan.savings.doubloons_saved > 0
-                        ? `${zh ? "省" : "Save"} ${Math.round(plan.savings.doubloons_saved).toLocaleString()} ${zh ? "金" : "Dub"}`
-                        : zh
-                          ? "无需清池"
-                          : "No Scrub"}
-                    </div>
-                    {plan.savings.doubloons_saved > 0 && (
-                      <div className="text-[10.5px] text-[var(--text-muted)]">
-                        ≈ {plan.savings.fiat_saved_formatted}
-                      </div>
-                    )}
-                    <div className="text-[10.5px] text-[var(--text-muted)]">
-                      {zh ? "余" : "Left"} {plan.ledger.ending_balances.doubloons.toLocaleString()} {zh ? "金" : "Dub"}
-                      {plan.ledger.ending_balances.coal > 0
-                        ? ` · ${plan.ledger.ending_balances.coal.toLocaleString()} ${zh ? "煤" : "Coal"}`
-                        : ""}
-                    </div>
-                  </div>
+                        {/* Savings & Ending Balances */}
+                        <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 space-y-1">
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            {zh ? "清池节省 & 方案余量" : "Savings & Remaining"}
+                          </div>
+                          <div className="text-[18px] font-bold text-[var(--accent-text)]">
+                            {plan.savings.doubloons_saved > 0
+                              ? `${zh ? "省" : "Save"} ${Math.round(plan.savings.doubloons_saved).toLocaleString()} ${zh ? "金" : "Dub"}`
+                              : zh
+                                ? "无需清池"
+                                : "No Scrub"}
+                          </div>
+                          {plan.savings.doubloons_saved > 0 && (
+                            <div className="text-[10.5px] text-[var(--text-muted)]">
+                              ≈ {plan.savings.fiat_saved_formatted}
+                            </div>
+                          )}
+                          <div className="text-[10.5px] text-[var(--text-muted)]">
+                            {endDubsDisplay != null
+                              ? zh
+                                ? `滚存后余 ~${endDubsDisplay.toLocaleString()} 金`
+                                : `~${endDubsDisplay.toLocaleString()} Dub left after reinvest`
+                              : `${zh ? "余" : "Left"} ${plan.ledger.ending_balances.doubloons.toLocaleString()} ${zh ? "金" : "Dub"}`}
+                            {plan.ledger.ending_balances.coal > 0
+                              ? ` · ${plan.ledger.ending_balances.coal.toLocaleString()} ${zh ? "煤" : "Coal"}`
+                              : ""}
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 
               {/* 2. Actionable Steps with Reasoning (Only non-empty steps!) */}
               <div className="card p-4 space-y-4">
-                <div>
-                  <div className="font-bold text-sm">{zh ? "执行步骤（按先后顺序操作）" : "Action Plan (Execute in Order)"}</div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    {zh
+                <div
+                  className="font-semibold text-[14px]"
+                  title={
+                    zh
                       ? "已自动隐藏无操作步骤，仅保留需要执行的动作与每步原因"
-                      : "Only steps with concrete actions are shown, each with its reasoning"}
-                  </div>
+                      : "Only steps with concrete actions are shown, each with its reasoning"
+                  }
+                >
+                  {zh ? "执行步骤（按先后顺序操作）" : "Action Plan (Execute in Order)"}
                 </div>
 
                 {planView.activeSteps.length === 0 ? (
@@ -2011,6 +2120,41 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                 )}
               </div>
 
+              {planStep5?.bf_only_remaining && (
+                <div className="card p-3 text-xs text-[var(--text-secondary)]" data-testid="plan-bf-only-note">
+                  {zh
+                    ? "圣诞船池与金箱池均已集齐，只剩新泽西 BF（战火锻造补给箱）。方案不会为它自动购买补给箱，请到「船池」查看新泽西 BF 计算器估算所需金箱。"
+                    : "Santa and Golden pools are complete; only New Jersey BF (Battle Forged) is left. The plan doesn't buy crates for it alone. See the New Jersey BF calculator in the Ship Pool tab."}
+                </div>
+              )}
+
+              {/* Golden Gift outlook + expected end result (hidden while the plan is stale or re-simulating) */}
+              {!isPlanStale && !simBusy && planView.totalBoxes > 0 && simResult && simMatchesPlan && (
+                <PlanGoldenOutlookCard
+                  lang={lang}
+                  snapshot={snapshot}
+                  planOwnedIds={planOwnedSet}
+                  simResult={simResult}
+                  goldenPity={state.pityCounters.golden_gift ?? 0}
+                />
+              )}
+              {!isPlanStale && !simBusy && (planView.totalBoxes === 0 || (simResult && simMatchesPlan)) && (
+                <PlanEndResultCard
+                  lang={lang}
+                  plan={plan}
+                  simResult={planView.totalBoxes > 0 ? simResult : null}
+                  pools={poolBreakdown}
+                  wallet={{
+                    steel: state.walletManual.steel,
+                    credits: effectiveCredits,
+                    steelInPlan: state.guardrails.allowSteelToCoal,
+                    creditsInPlan: state.guardrails.includeTechTreeRebuy,
+                  }}
+                  reinvestDoubloons={planReinvest}
+                  onToggleReinvestDoubloons={(next) => onUpdateState({ planReinvestDoubloons: next })}
+                />
+              )}
+
               {/* 3. Integrated Live Monte Carlo Preview for the Recommended Plan */}
               {planView.totalBoxes > 0 && (
                 <div className="card p-4 space-y-2.5 text-xs">
@@ -2028,10 +2172,11 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                     <div className="flex flex-wrap items-center gap-1.5 tnum">
                       {simResult && (
                         <>
-                          <span className="chip bg-[var(--friendly-soft)] text-[var(--friendly)]">
-                            {zh ? "出船 P10/P50/P90:" : "Ships P10/50/90:"}{" "}
-                            {simResult.summary.total_ships.p10} / {simResult.summary.total_ships.p50} /{" "}
-                            {simResult.summary.total_ships.p90}
+                          <span className="chip chip-neutral text-[var(--friendly)]">
+                            {zh ? "出船（含金箱）P10/P50/P90:" : "Ships incl. Golden P10/50/90:"}{" "}
+                            {(simResult.summary.total_all_ships ?? simResult.summary.total_ships).p10} /{" "}
+                            {(simResult.summary.total_all_ships ?? simResult.summary.total_ships).p50} /{" "}
+                            {(simResult.summary.total_all_ships ?? simResult.summary.total_ships).p90}
                           </span>
                           {simResult.wishlist.unowned_target_count > 0 && (
                             <span className="chip" style={WARNING_CHIP_STYLE}>
@@ -2039,8 +2184,19 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                             </span>
                           )}
                           <span className="chip bg-[var(--bg-subtle)] text-[var(--text-secondary)] border border-[var(--border-color)]">
-                            {zh ? "附赠 P50:" : "Bonus P50:"} +{simResult.summary.doubloons.p50.toLocaleString()}{" "}
-                            {zh ? "金" : "Dub"} · {zh ? "金箱" : "Gold"} {simResult.summary.golden_gifts.p50}
+                            {simResult.reinvest_doubloons ? (
+                              <>
+                                {zh ? "滚存 P50:" : "Reinv P50:"} +{simResult.summary.reinvested_boxes.p50}{" "}
+                                {zh ? "箱" : "Mega"} · {zh ? "余" : "Left"}{" "}
+                                {simResult.summary.doubloons.p50.toLocaleString()} {zh ? "金" : "Dub"} ·{" "}
+                                {zh ? "金箱" : "Gold"} {simResult.summary.golden_gifts.p50}
+                              </>
+                            ) : (
+                              <>
+                                {zh ? "附赠 P50:" : "Bonus P50:"} +{simResult.summary.doubloons.p50.toLocaleString()}{" "}
+                                {zh ? "金" : "Dub"} · {zh ? "金箱" : "Gold"} {simResult.summary.golden_gifts.p50}
+                              </>
+                            )}
                           </span>
                         </>
                       )}
@@ -2136,10 +2292,10 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                       planView.winnerRoute.expected_golden_ships ?? 0
                     );
                     return (
-                      <div className="rounded-xl border border-[var(--friendly)]/50 bg-[var(--friendly-soft)]/40 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 tnum">
+                      <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 num">
                         <div className="space-y-0.5">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="chip bg-[var(--friendly-soft)] text-[var(--friendly)]">
+                            <span className="chip chip-neutral text-[var(--friendly)]">
                               {zh ? "✓ 已选主方案" : "✓ Recommended"}
                             </span>
                             <span className="font-bold">
@@ -2348,7 +2504,11 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
                 </div>
                 <div className="text-[10.5px] text-[var(--text-muted)] tnum">
                   {simResult
-                    ? `${zh ? "均值" : "Mean"} ${simResult.summary.total_ships.mean} (${zh ? "稀有" : "Rare"} ${simResult.summary.rare_ships.mean})`
+                    ? `${zh ? "均值" : "Mean"} ${simResult.summary.total_ships.mean} (${zh ? "稀有" : "Rare"} ${simResult.summary.rare_ships.mean})${
+                        simResult.pool_completion && simResult.pool_completion.santa_cleared_prob > 0
+                          ? ` · ${zh ? "全清" : "Clear"} ${(simResult.pool_completion.santa_cleared_prob * 100).toFixed(0)}%`
+                          : ""
+                      }`
                     : "—"}
                 </div>
               </div>
@@ -2372,11 +2532,19 @@ export const PlanAndSimulateTab: React.FC<Props> = ({
               <div className="card p-3.5 space-y-1">
                 <div className="text-[11px] text-[var(--text-muted)]">{zh ? "附赠中位数 (P50)" : "Bonus Yields (P50)"}</div>
                 <div className="font-bold text-sm tnum">
-                  {simResult ? `+${simResult.summary.doubloons.p50.toLocaleString()} ${zh ? "金" : "Dub"}` : "—"}
+                  {simResult
+                    ? simResult.reinvest_doubloons
+                      ? `${simResult.summary.doubloons.p50.toLocaleString()} ${zh ? "金余" : "Dub left"}`
+                      : `+${simResult.summary.doubloons.p50.toLocaleString()} ${zh ? "金" : "Dub"}`
+                    : "—"}
                 </div>
                 <div className="text-[10.5px] text-[var(--text-muted)] tnum">
                   {simResult
-                    ? `${zh ? "金箱" : "Golden"} ${simResult.summary.golden_gifts.p50} · ${zh ? "煤" : "Coal"} +${simResult.summary.coal.p50.toLocaleString()}`
+                    ? `${
+                        simResult.reinvest_doubloons && simResult.summary.reinvested_boxes.p50 > 0
+                          ? `${zh ? "滚存" : "Reinv"} +${simResult.summary.reinvested_boxes.p50} · `
+                          : ""
+                      }${zh ? "金箱" : "Golden"} ${simResult.summary.golden_gifts.p50} · ${zh ? "煤" : "Coal"} +${simResult.summary.coal.p50.toLocaleString()}`
                     : "—"}
                 </div>
               </div>

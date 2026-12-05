@@ -18,6 +18,7 @@ from wows_bot.db.repository import Repository
 from wows_bot.db.schema import MIGRATIONS, DatabaseManager
 from wows_bot.services.poller import PollerService
 from wows_bot.services.pr import ExpectedShipValues
+from wows_bot.services.worker import WorkerRunner
 
 
 @pytest.fixture
@@ -216,15 +217,89 @@ def test_match_scores_and_rating_baselines(dbm: DatabaseManager) -> None:
     ) == [{"is_active": 0}]
 
 
-def test_score_retention_keeps_recent_matches(dbm: DatabaseManager) -> None:
+async def test_periodic_maintenance_retains_player_and_match_history(dbm: DatabaseManager) -> None:
+    repo = Repository(dbm)
     accounts = AccountsRepository(dbm)
     now = int(time.time())
+    old = now - 400 * 86400
+    owner = accounts.create_email_account(
+        email="captain@example.com", password_hash="unused", display_name="Captain", is_approved=True,
+    )
+    accounts.create_session(owner.id, device_name="expired")
+    accounts.create_session(owner.id, device_name="current")
+    accounts.save_live_match({
+        "id": "old-match", "owner_account_id": owner.id, "ingest_idempotency_key": "first",
+        "correlation_key": "roster", "realm": "na", "started_at": old, "created_at": old,
+        "status": "completed",
+    })
+    accounts.upsert_cached_names("na", [(1, "Captain")])
+    repo.upsert_account_stats_cache("na", 1, account_info={"nickname": "Captain"}, ships_stats=[], clan=None, fetched_at=old)
     accounts.upsert_player_match_scores([
-        _score(1, now - 181 * 86400, 800),
+        _score(1, old, 10_000_000),
         _score(2, now - 100 * 86400, 800),
     ])
-    accounts.prune_account_tables()
-    assert [row["arena_unique_id"] for row in accounts.get_player_match_scores("na", 1)] == [2]
+    with dbm.db.transaction() as tx:
+        tx.execute("UPDATE app_sessions SET expires_at = ? WHERE device_name = 'expired'", [old])
+        tx.execute("UPDATE player_name_cache SET updated_at = ?", [old])
+        tx.execute(
+            "INSERT INTO tracked_accounts (realm, account_id, nickname) VALUES ('na', 1, 'Captain')"
+        )
+        tx.execute(
+            "INSERT INTO daily_snapshots (realm, account_id, snapshot_date, summary_json, ships_json, created_at) VALUES ('na', 1, '2024-01-01', '{}', '{}', ?)", [old]
+        )
+        tx.execute(
+            """
+            INSERT INTO match_groups (id, realm, battle_type, battle_time, is_win, status, created_at)
+            VALUES (1, 'na', 'pvp', ?, 1, 'posted', ?)
+            """,
+            [old, old],
+        )
+        tx.execute(
+            """
+            INSERT INTO battle_records (match_group_id, realm, account_id, nickname, ship_id,
+                                        battle_type, battle_time, created_at)
+            VALUES (1, 'na', 1, 'Captain', 101, 'pvp', ?, ?)
+            """,
+            [old, old],
+        )
+        tx.execute(
+            """
+            INSERT INTO radar_replay_results (roster_key, arena_unique_id, realm, match_started_at,
+                                              game_build, constants_build, results_json, created_at, updated_at)
+            VALUES ('roster', 1, 'na', ?, 1, 1, '{}', ?, ?)
+            """,
+            [old, old, old],
+        )
+
+    worker = WorkerRunner(
+        Settings(), repo, SimpleNamespace(sync_reference_data=AsyncMock()),
+        None, AsyncMock(), accounts_repo=accounts,
+    )
+    recompute = repo.recompute_rating_baselines_from_scores
+    seen = []
+
+    def run_refresh(**kwargs):
+        seen.append(recompute(min_ship_samples=1, min_class_samples=1, **kwargs))
+
+    async def sync_once():
+        worker._stop.set()
+
+    worker.poller.sync_reference_data.side_effect = sync_once
+    repo.recompute_rating_baselines_from_scores = run_refresh
+    await worker._periodic_reference_sync()
+
+    assert seen[0]["sample_arenas"] == 1
+    assert dbm.db.query("SELECT device_name FROM app_sessions") == [{"device_name": "current"}]
+    assert dbm.db.query("SELECT nickname FROM player_name_cache") == [{"nickname": "Captain"}]
+    assert repo.get_tracked_account("na", 1) is not None
+    assert repo.get_account_stats_cache("na", 1) is None
+    assert dbm.db.query("SELECT fetched_at FROM wg_account_stats_cache") == [{"fetched_at": old}]
+    # Daily snapshots past the 60-day retention are pruned; per-battle history below is kept forever.
+    assert repo.get_daily_snapshot_on_or_before("na", 1, "2024-01-01") is None
+    assert len(repo.get_match_group_with_records(1)["records"]) == 1
+    assert accounts.get_live_match_for_owner("old-match", owner.id) is not None
+    assert accounts.get_replay_results("roster", 1) == {}
+    assert [row["arena_unique_id"] for row in accounts.get_player_match_scores("na", 1)] == [2, 1]
 
 
 def test_save_live_match_updates_rating_model_version(dbm: DatabaseManager) -> None:

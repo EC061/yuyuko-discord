@@ -311,6 +311,7 @@ def simulate_containers(
     pity_counters: dict[str, int] | None = None,
     reinvest_doubloons: bool = False,
     reinvest_container: str = "santas_mega_gift",
+    initial_doubloons: int = 0,
     trials: int = 5000,
     seed: int = 20261201,
 ) -> dict[str, Any]:
@@ -345,7 +346,7 @@ def simulate_containers(
     bf_branch = golden_cfg.get("exhaustion_branch") or {}
     bf_pity_limit = int(bf_branch.get("pity_threshold") or 3)
     bf_comp_steel = int(bf_branch.get("compensation_steel") or 2500)
-    bf_ship_id = int(bf_branch.get("ship_id") or 3539941073)
+    bf_ship_id = int(bf_branch.get("ship_id") or 3298768880)
     bf_base_owned = bf_ship_id in owned_ship_ids
     bf_outcomes = (bf_branch.get("slots") or [{}])[0].get("outcomes") or [
         {"type": "bf_ship", "weight_bp": 5000},
@@ -361,6 +362,7 @@ def simulate_containers(
     reinvest_unit_cost = 1250 if reinvest_container == "santas_mega_gift" else 250
     reinvest_5_cost = 5625 if reinvest_container == "santas_mega_gift" else 1125
     reinvest_20_cost = 18750 if reinvest_container == "santas_mega_gift" else 4500
+    init_dubs = max(0, int(initial_doubloons)) if reinvest_doubloons else 0
 
     # Metrics arrays
     total_ships_arr: list[int] = []
@@ -372,16 +374,21 @@ def simulate_containers(
     golden_ships_arr: list[int] = []
     bf_boxes_arr: list[int] = []
     bf_ships_arr: list[int] = []
+    dup_santa_ships_arr: list[int] = []
     dubs_arr: list[int] = []
     dubs_gross_arr: list[int] = []
     dubs_spent_arr: list[int] = []
     coal_arr: list[int] = []
     steel_arr: list[int] = []
+    dup_steel_arr: list[int] = []
     rp_arr: list[int] = []
     credits_arr: list[int] = []
     prem_days_arr: list[int] = []
     reinvested_boxes_arr: list[int] = []
 
+    santa_cleared_hits = 0
+    golden_cleared_hits = 0
+    bf_owned_hits = 0
     wishlist_any_hits = 0
     wishlist_all_hits = 0
     unowned_wishlist = wishlist - owned_ship_ids
@@ -412,11 +419,13 @@ def simulate_containers(
         got_g_ships = 0
         got_bf_boxes = 0
         got_bf_ships = 0
+        got_dup_santa_ships = 0
         got_dubs = 0
-        spendable_dubs = 0
+        spendable_dubs = init_dubs
         dubs_reinvest_spent = 0
         got_coal = 0
         got_steel = 0
+        got_dup_steel = 0
         got_rp = 0
         got_credits = 0
         got_prem = 0
@@ -424,10 +433,10 @@ def simulate_containers(
         acquired_ids: set[int] = set()
 
         queue = dict(counts)
-        max_extra_reinvest = 200
+        max_extra_reinvest = 500
 
         def _open_battle_forged(acquired_ids: set[int] = acquired_ids) -> None:
-            nonlocal bf_pity, bf_owned, got_bf_boxes, got_bf_ships, got_steel, got_rp
+            nonlocal bf_pity, bf_owned, got_bf_boxes, got_bf_ships, got_steel, got_dup_steel, got_rp
             got_bf_boxes += 1
             forced_bf = bf_pity >= bf_pity_limit - 1
             if forced_bf:
@@ -453,6 +462,7 @@ def simulate_containers(
                     got_bf_ships += 1
                 else:
                     got_steel += bf_comp_steel
+                    got_dup_steel += bf_comp_steel
 
         def _open_golden(
             g_std: list[int] = g_std,
@@ -519,6 +529,8 @@ def simulate_containers(
                         picked_pool = _pick_pool_proportional(c_weights, rem, rng)
                         if picked_pool is None:
                             got_steel += c_comp
+                            got_dup_steel += c_comp
+                            got_dup_santa_ships += 1
                         else:
                             pool_list = rem[picked_pool]
                             sid = pool_list.pop(rng.rand_int(len(pool_list)))
@@ -538,6 +550,8 @@ def simulate_containers(
                             picked_pool = _pick_pool_proportional(c_weights, rem, rng)
                             if picked_pool is None:
                                 got_steel += c_comp
+                                got_dup_steel += c_comp
+                                got_dup_santa_ships += 1
                             else:
                                 pool_list = rem[picked_pool]
                                 sid = pool_list.pop(rng.rand_int(len(pool_list)))
@@ -622,15 +636,24 @@ def simulate_containers(
         golden_ships_arr.append(got_g_ships)
         bf_boxes_arr.append(got_bf_boxes)
         bf_ships_arr.append(got_bf_ships)
+        dup_santa_ships_arr.append(got_dup_santa_ships)
         dubs_arr.append(spendable_dubs if reinvest_doubloons else got_dubs)
         dubs_gross_arr.append(got_dubs)
         dubs_spent_arr.append(dubs_reinvest_spent)
         coal_arr.append(got_coal)
         steel_arr.append(got_steel)
+        dup_steel_arr.append(got_dup_steel)
         rp_arr.append(got_rp)
         credits_arr.append(got_credits)
         prem_days_arr.append(got_prem)
         reinvested_boxes_arr.append(reinvested)
+
+        if not rem["common"] and not rem["uncommon"] and not rem["rare"]:
+            santa_cleared_hits += 1
+        if not g_std and not g_gold:
+            golden_cleared_hits += 1
+        if bf_owned:
+            bf_owned_hits += 1
 
         if unowned_wishlist:
             hit_w = len(unowned_wishlist & acquired_ids)
@@ -657,6 +680,7 @@ def simulate_containers(
         "season_id": catalog["season_id"],
         "box_counts": counts,
         "reinvest_doubloons": reinvest_doubloons,
+        "initial_doubloons": init_dubs,
         "summary": {
             "total_ships": _stats(total_ships_arr),
             "total_all_ships": _stats(total_all_ships_arr),
@@ -667,15 +691,22 @@ def simulate_containers(
             "golden_ships": _stats(golden_ships_arr),
             "battle_forged_opened": _stats(bf_boxes_arr),
             "battle_forged_ships": _stats(bf_ships_arr),
+            "duplicate_santa_ships": _stats(dup_santa_ships_arr),
             "doubloons": _stats(dubs_arr),
             "doubloons_gross": _stats(dubs_gross_arr),
             "doubloons_spent": _stats(dubs_spent_arr),
             "coal": _stats(coal_arr),
             "steel": _stats(steel_arr),
+            "steel_from_duplicates": _stats(dup_steel_arr),
             "research_points": _stats(rp_arr),
             "credits": _stats(credits_arr),
             "premium_days": _stats(prem_days_arr),
             "reinvested_boxes": _stats(reinvested_boxes_arr),
+        },
+        "pool_completion": {
+            "santa_cleared_prob": round(santa_cleared_hits / n_trials, 5),
+            "golden_cleared_prob": round(golden_cleared_hits / n_trials, 5),
+            "bf_owned_prob": round(bf_owned_hits / n_trials, 5),
         },
         "wishlist": {
             "unowned_target_count": len(unowned_wishlist),
@@ -1422,9 +1453,12 @@ def optimize_acquisition(
         for sid in grp["ship_ids"]
         if int(sid) not in working_owned
     )
-    bf_sid = int((golden_cfg.get("exhaustion_branch") or {}).get("ship_id") or 3539941073)
+    bf_sid = int((golden_cfg.get("exhaustion_branch") or {}).get("ship_id") or 3298768880)
     rem_bf_ships = 0 if bf_sid in working_owned else 1
     any_ships_remaining = total_rem_after_scrub > 0 or rem_golden_ships > 0
+    # Only New Jersey BF left: the route scorer can't value Battle Forged odds (Santa / Golden / BF pity),
+    # so the plan never buys crates for it alone; the desktop shows the New Jersey BF calculator instead.
+    bf_only_remaining = not any_ships_remaining and rem_bf_ships > 0
 
     def _cash_bundles_sorted(container_id: str) -> list[dict[str, Any]]:
         out = []
@@ -1576,6 +1610,20 @@ def optimize_acquisition(
         )
         return min(float(total_rem_after_scrub), u_exp + m_exp + g_exp)
 
+    g_pity_lim = int(golden_cfg.get("guaranteed_ship_at") or 10)
+    g_base_prob = (
+        sum(
+            int(o.get("weight_bp") or 0)
+            for o in (golden_cfg.get("slots") or [{}])[0].get("outcomes", [])
+            if o.get("type") == "nested_ship_group"
+        )
+        / 10000.0
+    ) or 0.10
+    golden_eff_ship_rate = 1.0 / expected_opens_per_ship(g_base_prob, g_pity_lim, 0)
+    ultra_non_pity_frac = 1.0 - (0.68**6) / expected_opens_per_ship(0.32, 7, 0)
+    mega_non_pity_frac = 1.0 - (0.84**14) / expected_opens_per_ship(0.16, 15, 0)
+    gift_non_pity_frac = 1.0 - (0.975**99) / expected_opens_per_ship(0.025, 100, 0)
+
     def _expected_golden_ships_route(n_ultra: int, n_mega: int, n_gift: int = 0) -> float:
         cap = float(rem_golden_ships + rem_bf_ships)
         if cap <= 0:
@@ -1585,7 +1633,12 @@ def optimize_acquisition(
         # A box guaranteed to trigger regular-ship pity cannot roll the Golden Gift slot
         eff_u = max(0, n_ultra - (1 if (total_rem_after_scrub > 0 and u_pity == 6 and n_ultra >= 1) else 0))
         eff_m = max(0, n_mega - (1 if (total_rem_after_scrub > 0 and m_pity == 14 and n_mega >= 1) else 0))
-        return min(cap, eff_u * 0.20 * 0.10 + eff_m * 0.10 * 0.10 + n_gift * 0.01 * 0.10)
+        exp_gifts = (
+            eff_u * ultra_non_pity_frac * 0.20
+            + eff_m * mega_non_pity_frac * 0.10
+            + n_gift * gift_non_pity_frac * 0.01
+        )
+        return min(cap, exp_gifts * golden_eff_ship_rate)
 
     ultra_bundles = _cash_bundles_sorted("santas_ultra_gift")
     mega_bundles = _cash_bundles_sorted("santas_mega_gift")
@@ -1986,6 +2039,7 @@ def optimize_acquisition(
             "expected_regular_ships": plan_exp_regular,
             "expected_golden_ships": plan_exp_golden,
             "expected_total_ships": plan_exp_total,
+            "bf_only_remaining": bf_only_remaining,
             "purchase_breakdown": winner_breakdown,
             "route_comparisons": route_comparisons,
         }

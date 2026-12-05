@@ -40,6 +40,23 @@ export const ACTIVE_BATTLE_WINDOW_SEC = 1500; // 25 min
 export const WATCHER_MATCH_WINDOW_SEC = 2 * 3600; // 2 h
 export const HISTORY_AUTO_SCAN_WINDOW_SEC = 24 * 3600; // 24 h
 const MANUAL_CLICK_COOLDOWN_MS = 5_000;
+/** Per-match cooldown after a completed regenerate, protecting the 20/h server replay upload quota. */
+export const REGENERATE_COOLDOWN_MS = 60_000;
+
+export type ReplayRegenFailureCode =
+  | ReplayScanErrorCode
+  | "replay_not_found"
+  | "replay_pending"
+  | "path_not_configured"
+  | "replays_disabled"
+  | "busy";
+
+/** Status of an explicit "re-parse local replay" request (kept apart from the auto-scan state machine). */
+export type ReplayRegenState =
+  | { status: "running" }
+  | { status: "updated"; at: number }
+  | { status: "unchanged"; at: number }
+  | { status: "failed"; at: number; code: ReplayRegenFailureCode };
 const SELECT_SCAN_COOLDOWN_MS = 60_000;
 const MAX_PARSE_RETRIES = 2;
 
@@ -239,6 +256,23 @@ export function mergeMatchPreferReplay(cur: LiveMatch | null, next: LiveMatch): 
   return { ...next, coverage: mergedCov };
 }
 
+/** Self player's displayable 0–10 rating for the history rail (null unless exact/diluted). */
+export function selfRatingSummary(
+  match: LiveMatch
+): Pick<MatchSummaryItem, "self_actual_rating" | "self_actual_color"> {
+  const self = match.players?.find((p) => p.is_self);
+  const rating = self?.actual_rating;
+  if (
+    !self ||
+    (self.post_status !== "exact" && self.post_status !== "diluted") ||
+    typeof rating !== "number" ||
+    !Number.isFinite(rating)
+  ) {
+    return { self_actual_rating: null, self_actual_color: null };
+  }
+  return { self_actual_rating: rating, self_actual_color: self.actual_color ?? null };
+}
+
 /** Atomically project updated post-game fields into the left sidebar match history rail. */
 export function projectMatchIntoHistory(
   history: MatchSummaryItem[],
@@ -258,6 +292,7 @@ export function projectMatchIntoHistory(
       outcome: updated.outcome,
       coverage: mergeConcludedCoverage(item.coverage, updated.coverage),
       summary: updated.summary,
+      ...selfRatingSummary(updated),
     };
   });
   return found ? next : history;
@@ -368,6 +403,8 @@ export function useReplayAttach({
   pushLog,
 }: UseReplayAttachOptions) {
   const [scanStates, setScanStates] = useState<Record<string, MatchReplayScanState>>({});
+  const [regenStates, setRegenStates] = useState<Record<string, ReplayRegenState>>({});
+  const regenStatesRef = useRef<Record<string, ReplayRegenState>>({});
   const [concludedUnavailableIds, setConcludedUnavailableIds] = useState<Set<string>>(() =>
     loadConcludedUnavailableMatches()
   );
@@ -1278,6 +1315,142 @@ export function useReplayAttach({
     [ensureTracked, runScanForEntry]
   );
 
+  const setRegenState = useCallback((matchId: string, next: ReplayRegenState) => {
+    regenStatesRef.current = { ...regenStatesRef.current, [matchId]: next };
+    setRegenStates(regenStatesRef.current);
+  }, []);
+
+  /**
+   * Re-parse the local `.wowsreplay` of a match that already has replay results and re-upload it so the
+   * server recomputes derived numbers (net credits, total XP, …) with its current logic.
+   * Deliberately bypasses the auto-scan state machine: never marks terminal/concluded state, never
+   * schedules retries, and never sets the "upgraded" phase.
+   */
+  const regenerateFromReplay = useCallback(
+    async (match: LiveMatch) => {
+      const gen = sessionGenRef.current;
+      const zh = langRef.current === "zh";
+      const cur = regenStatesRef.current[match.id];
+      if (cur?.status === "running") return;
+      if (
+        (cur?.status === "updated" || cur?.status === "unchanged") &&
+        Date.now() - cur.at < REGENERATE_COOLDOWN_MS
+      ) {
+        return;
+      }
+      const fail = (code: ReplayRegenFailureCode) => {
+        if (gen !== sessionGenRef.current) return;
+        setRegenState(match.id, { status: "failed", at: Date.now(), code });
+      };
+      if (!isTauriRuntime()) {
+        fail("path_not_configured");
+        return;
+      }
+      const entry = ensureTracked(match);
+      if (!entry) {
+        fail("replay_not_found");
+        return;
+      }
+      if (entry.inFlight) {
+        fail("busy");
+        return;
+      }
+      const ps = pathStatusRef.current;
+      if (!ps.valid || !ps.path) {
+        fail("path_not_configured");
+        return;
+      }
+      if (Date.now() < autoPausedUntilRef.current) {
+        fail("quota_exceeded");
+        return;
+      }
+
+      entry.inFlight = true;
+      // Replay-backed entries never hold a pending auto-scan timer; clearing is defensive.
+      clearTimer(entry);
+      setRegenState(match.id, { status: "running" });
+      try {
+        let outcome: ReplayScanOutcome;
+        try {
+          outcome = await scanReplayForMatch(ps.path, entry.query);
+        } catch {
+          fail("corrupt_replay");
+          return;
+        }
+        if (gen !== sessionGenRef.current) return;
+        if (outcome.status === "pending") {
+          fail("replay_pending");
+          return;
+        }
+        if (outcome.status === "failed") {
+          if (outcome.reason === "replay_parse_error") fail("corrupt_replay");
+          else if (outcome.reason === "ambiguous_candidates") fail("ambiguous_candidates");
+          else if (outcome.reason === "wows_path_missing" || outcome.reason === "unsupported_path")
+            fail("path_not_configured");
+          else if (outcome.reason === "replays_disabled") fail("replays_disabled");
+          else if (
+            outcome.reason === "replay_not_found" ||
+            outcome.reason === "replays_dir_missing" ||
+            outcome.reason === "replay_incomplete_no_results"
+          )
+            fail("replay_not_found");
+          else fail(mapScanReasonToErrorCode(outcome.reason));
+          return;
+        }
+
+        let res;
+        try {
+          res = await apiRequest<{ match: LiveMatch; attachment?: { state?: string } }>(
+            "POST",
+            `/api/v1/radar/matches/${entry.match.id}/replay-results`,
+            {
+              client_version: outcome.client_version,
+              results_json: outcome.results_json,
+              arena_unique_id: outcome.arena_unique_id,
+              source: "manual",
+              replay_header: outcome.replay_header,
+            }
+          );
+        } catch {
+          fail("network_or_server");
+          return;
+        }
+        if (gen !== sessionGenRef.current) return;
+        if (res.ok && res.body?.match) {
+          const updated = res.body.match;
+          const unchanged = res.body.attachment?.state === "already_applied";
+          entry.match = updated;
+          entry.uploadedFingerprints.add(outcome.fingerprint);
+          onMatchUpgradedRef.current(updated);
+          setRegenState(match.id, { status: unchanged ? "unchanged" : "updated", at: Date.now() });
+          pushLogRef.current(
+            unchanged
+              ? zh
+                ? `ℹ️ 已重新解析本地回放，结算数据无变化 (${outcome.file_name})。`
+                : `ℹ️ Re-parsed local replay; results unchanged (${outcome.file_name}).`
+              : zh
+                ? `✅ 已从本地回放重新计算战后数据 (${outcome.file_name})。`
+                : `✅ Post-game results recomputed from local replay (${outcome.file_name}).`
+          );
+          return;
+        }
+        const rawDetail = (res.body as any)?.detail;
+        const detail = typeof rawDetail === "string" && rawDetail.trim() ? rawDetail : `HTTP ${res.status}`;
+        const verdict = classifyServerReplayRejection(res.status, detail);
+        if (verdict.pauseAutoMs) {
+          autoPausedUntilRef.current = Date.now() + verdict.pauseAutoMs;
+        }
+        fail(verdict.code);
+        pushLogRef.current(
+          `⚠️ ${zh ? "重新解析回放失败" : "Replay re-parse rejected"} (${outcome.file_name}): ${detail}`
+        );
+      } finally {
+        entry.inFlight = false;
+      }
+    },
+    [clearTimer, ensureTracked, setRegenState]
+  );
+
   /** Lossless explicit `.wowsreplay` attachment used by both Post-Game file picker and Live Radar Open Replay. */
   const attachExplicitReplayFile = useCallback(
     async (filePath: string, match: LiveMatch) => {
@@ -1369,6 +1542,8 @@ export function useReplayAttach({
 
   const resetAll = useCallback(() => {
     sessionGenRef.current += 1;
+    regenStatesRef.current = {};
+    setRegenStates({});
     for (const entry of trackedRef.current.values()) {
       clearTimer(entry);
     }
@@ -1416,6 +1591,8 @@ export function useReplayAttach({
 
   return {
     scanStates,
+    regenStates,
+    regenerateFromReplay,
     concludedUnavailableIds,
     registerMatch,
     applyTeammateReplayStatus,

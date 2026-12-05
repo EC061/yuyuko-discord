@@ -100,7 +100,7 @@ When `WORKERS_ENABLED=true`, `WorkerRunner` supervises:
 
 - **Periodic loops**:
   - `heartbeat` (every 30 s): updates `metadata.heartbeat` for container healthchecks.
-  - `periodic-ref-sync` (every 6 h): refreshes WoWS Numbers PR expected values, WG ship encyclopedia (including `zh_sg` Vortex names), and prunes expired sessions/tokens/old records.
+  - `periodic-ref-sync` (every 6 h): refreshes WoWS Numbers PR expected values, WG ship encyclopedia (including `zh_sg` Vortex names), and prunes expired sessions and tokens. Player and match history has no age limit. Rating baseline refreshes still use the last 180 days of scores.
   - `periodic-realm-poll` (every `POLL_INTERVAL_SECONDS`, min 15 s): batch-polls WG `/account/info/` across `na`, `eu`, and `asia` for tracked accounts and enqueues `fetch_player_diff` jobs on `wows_poll`.
 - **Queue consumers**: `worker-poll`, `worker-match`, `worker-render`, and `worker-postgame`, each wrapped in a crash-restart supervisor (5 s backoff).
 

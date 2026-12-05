@@ -12,12 +12,13 @@ import httpx
 
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "resources" / "festive_catalogs"
 
-# Verified 15.11 Vortex container IDs
+# Verified 15.11 (NY2027) Vortex container IDs
 VORTEX_CONTAINERS_15_11 = {
-    "santas_gift": 4016231344,
-    "santas_mega_gift": 4015182768,
-    "santas_ultra_gift": 4014134192,
-    "golden_gift": 4275229616,
+    "santas_gift": 3994211248,
+    "santas_mega_gift": 3993162672,
+    "santas_ultra_gift": 3992114096,
+    "golden_gift": 3984774064,
+    "battle_forged": 3997356976,
     "veteran_recruiting": 4100117424,
 }
 
@@ -65,6 +66,8 @@ ARMORY_OFFERS_15_11: dict[int, dict[str, Any]] = {
     3761124656: {"armory_doubloons": 19300, "doubloon_coupon_eligible": True},  # Velos
     3762206672: {"armory_doubloons": 11300, "doubloon_coupon_eligible": True},  # Cheshire
     3761190352: {"armory_doubloons": 19300, "doubloon_coupon_eligible": True},  # Navarin
+    3761125136: {"armory_coal": 228000, "armory_doubloons": 19300, "resource_coupon_eligible": True, "doubloon_coupon_eligible": True},  # Groningen
+    3761190640: {"armory_coal": 228000, "armory_doubloons": 19300, "resource_coupon_eligible": True, "doubloon_coupon_eligible": True},  # Marco Polo
     # Common pool (T5-T8 Coal & Cheap Doubloons)
     3765319664: {"armory_coal": 38000, "armory_doubloons": 3800, "resource_coupon_eligible": True, "doubloon_coupon_eligible": True},  # Hill
     3765351888: {"armory_coal": 53000, "armory_doubloons": 4300, "resource_coupon_eligible": True, "doubloon_coupon_eligible": True},  # Krasny Krym
@@ -107,6 +110,10 @@ ARMORY_OFFERS_15_11: dict[int, dict[str, Any]] = {
     3543087056: {"armory_doubloons": 9800, "doubloon_coupon_eligible": True},  # Rodney
     3720296272: {"armory_doubloons": 12800, "doubloon_coupon_eligible": True},  # Picardie
     3542071248: {"armory_doubloons": 14300, "doubloon_coupon_eligible": True},  # Theseus
+    4264441840: {"armory_doubloons": 5300, "doubloon_coupon_eligible": True},  # Sims
+    3763222224: {"armory_doubloons": 6800, "doubloon_coupon_eligible": True},  # Yūdachi
+    3763255280: {"armory_doubloons": 7800, "doubloon_coupon_eligible": True},  # Indianapolis
+    4288591856: {"armory_doubloons": 9300, "doubloon_coupon_eligible": True},  # Atlanta
 }
 
 _SHIP_TYPE_TAGS = ("Battleship", "Cruiser", "Destroyer", "AirCarrier", "Submarine")
@@ -142,6 +149,7 @@ def build_15_11_from_vortex() -> dict[str, Any]:
         lb_mega = client.get(f"https://vortex.worldofwarships.com/api/get_lootbox/en/{VORTEX_CONTAINERS_15_11['santas_mega_gift']}/").json()["data"]
         lb_ultra = client.get(f"https://vortex.worldofwarships.com/api/get_lootbox/en/{VORTEX_CONTAINERS_15_11['santas_ultra_gift']}/").json()["data"]
         lb_golden = client.get(f"https://vortex.worldofwarships.com/api/get_lootbox/en/{VORTEX_CONTAINERS_15_11['golden_gift']}/").json()["data"]
+        lb_bf = client.get(f"https://vortex.worldofwarships.com/api/get_lootbox/en/{VORTEX_CONTAINERS_15_11['battle_forged']}/").json()["data"]
         lb_vet = client.get(f"https://vortex.worldofwarships.com/api/get_lootbox/en/{VORTEX_CONTAINERS_15_11['veteran_recruiting']}/").json()["data"]
 
     fallback_ships: dict[str, dict[str, Any]] = {}
@@ -188,6 +196,19 @@ def build_15_11_from_vortex() -> dict[str, Any]:
             fallback_ships[str(sid)] = _extract_vortex_ship_meta(sid, veh, title)
             target.append(sid)
 
+    bf_ship_id = 3298768880
+    bf_ship_title = "New Jersey BF"
+    for slot in lb_bf.get("slots") or []:
+        for lv in (slot.get("valuableRewards") or {}).values():
+            for rw in lv.get("rewards") or []:
+                bf_ship_id = int(rw["id"])
+                bf_ship_title = str((rw.get("additionalData") or {}).get("title") or bf_ship_title)
+                break
+    fallback_ships[str(bf_ship_id)] = _extract_vortex_ship_meta(bf_ship_id, veh, bf_ship_title)
+    bf_comp_steel = int((lb_bf.get("filler") or {}).get("amount") or 2500)
+    golden_filler = lb_golden.get("filler") or {}
+    golden_dup_steel = int(golden_filler["amount"]) if golden_filler.get("type") == "steel" else 1250
+
     vet_ids: list[int] = []
     for rw in (lb_vet["slots"][0]["valuableRewards"].get("list1") or {}).get("rewards", []):
         sid = int(rw["id"])
@@ -209,6 +230,7 @@ def build_15_11_from_vortex() -> dict[str, Any]:
             "vortex_santas_mega_gift": VORTEX_CONTAINERS_15_11["santas_mega_gift"],
             "vortex_santas_ultra_gift": VORTEX_CONTAINERS_15_11["santas_ultra_gift"],
             "vortex_golden_gift": VORTEX_CONTAINERS_15_11["golden_gift"],
+            "vortex_battle_forged": VORTEX_CONTAINERS_15_11["battle_forged"],
             "vortex_veteran_recruiting": VORTEX_CONTAINERS_15_11["veteran_recruiting"],
         },
         "currencies": {
@@ -449,15 +471,16 @@ def build_15_11_from_vortex() -> dict[str, Any]:
                 "name_zh": "金色礼物补给箱",
                 "name_en": "Golden Gift",
                 "guaranteed_ship_at": int(lb_golden["savePoint"]),
-                "duplicate_compensation": {"resource": "steel", "amount": int(lb_golden["filler"]["amount"])},
+                "duplicate_compensation": {"resource": "steel", "amount": golden_dup_steel},
                 "exhaustion_branch": {
+                    "vortex_id": VORTEX_CONTAINERS_15_11["battle_forged"],
                     "name_en": "Battle Forged",
                     "name_zh": "战火锻造补给箱",
-                    "ship_name_en": "New Jersey BF",
-                    "ship_id": 3539941073,
-                    "pity_threshold": 3,
+                    "ship_name_en": bf_ship_title,
+                    "ship_id": bf_ship_id,
+                    "pity_threshold": int(lb_bf.get("savePoint") or 3),
                     "ship_drop_bp": 5000,
-                    "compensation_steel": 2500,
+                    "compensation_steel": bf_comp_steel,
                     "slots": [
                         {
                             "slot_index": 0,

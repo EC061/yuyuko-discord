@@ -57,6 +57,24 @@ def test_catalog_validation_and_reference_snowflakes() -> None:
     assert len(pools["common"]) == 48
     assert len(pools["rare"]) + len(pools["uncommon"]) + len(pools["common"]) == 143
 
+    # Verify live 15.11 (NY2027) Golden Gift pool & real New Jersey BF ship ID
+    gg = catalog["nested_containers"]["golden_gift"]
+    fb = catalog["fallback_ships"]
+    assert {fb[str(sid)]["name_en"] for sid in gg["ship_groups"]["standard"]["ship_ids"]} == {
+        "Tōgasa",
+        "Latouche-Tréville",
+        "Rodina",
+    }
+    assert {fb[str(sid)]["name_en"] for sid in gg["ship_groups"]["golden"]["ship_ids"]} == {
+        "Somers G",
+        "Tōgasa G",
+        "Rodina G",
+        "Tywysog Cymru",
+    }
+    assert gg["exhaustion_branch"]["ship_id"] == 3298768880
+    assert fb["3298768880"]["name_en"] == "New Jersey BF"
+    assert fb["3298768880"]["name_zh"] == "新泽西·战铸"
+
     # Exact reference screenshot totals:
     # T5=24, T6=38, T7=44, T8=60, T9=34, T10=36, T11=6 => 242 ships
     # Coal = 24*700 + 38*750 + 44*800 = 16,800 + 28,500 + 35,200 = 80,500
@@ -130,6 +148,32 @@ def test_proportional_rollover_currency_and_deterministic_simulation() -> None:
     assert sim_a["summary"]["total_ships"]["mean"] == 6.744
     assert sim_a["summary"]["golden_gifts"]["mean"] == 3.718
 
+    # Reinvestment with initial_doubloons, pool_completion, and duplicate-ship steel parity with TS
+    all_santa_only = sorted(
+        int(s["ship_id"]) for pk in ("common", "uncommon", "rare") for s in catalog["santa_pools"][pk]
+    )
+    sim_reinv = simulate_containers(
+        catalog,
+        owned_ship_ids=set(all_santa_only[:120]),
+        box_counts={"santas_mega_gift": 120},
+        reinvest_doubloons=True,
+        initial_doubloons=1100,
+        trials=300,
+        seed=77,
+    )
+    assert sim_reinv["initial_doubloons"] == 1100
+    assert sim_reinv["summary"]["total_ships"]["mean"] == 21.61
+    assert sim_reinv["summary"]["duplicate_santa_ships"]["mean"] == 1.3
+    assert sim_reinv["summary"]["steel_from_duplicates"]["mean"] == 1625.0
+    assert sim_reinv["summary"]["doubloons"]["mean"] == 808.333
+    assert sim_reinv["summary"]["reinvested_boxes"]["mean"] == 15.423
+    assert sim_reinv["pool_completion"]["santa_cleared_prob"] == 0.52
+    # Conservation identity: initial + gross - spent == net remaining
+    assert abs(
+        1100 + sim_reinv["summary"]["doubloons_gross"]["mean"] - sim_reinv["summary"]["doubloons_spent"]["mean"]
+        - sim_reinv["summary"]["doubloons"]["mean"]
+    ) < 0.01
+
     # Exhausting all Golden Gift ships awards Battle Forged containers (50% New Jersey BF, pity 3, 2500 Steel dup comp)
     golden_cfg = catalog["nested_containers"]["golden_gift"]
     all_golden_ids = set()
@@ -146,17 +190,32 @@ def test_proportional_rollover_currency_and_deterministic_simulation() -> None:
     assert sim_bf["summary"]["battle_forged_ships"]["mean"] > 0.3
 
     # Zero remaining ships optimizer guard: spends $0 and recommends 0 boxes when pools complete
+    bf_id = int(catalog["nested_containers"]["golden_gift"]["exhaustion_branch"]["ship_id"])
     all_santa_ids = {
         int(s["ship_id"]) for pk in ("common", "uncommon", "rare") for s in catalog["santa_pools"][pk]
     } | all_golden_ids
-    opt_done = optimize_acquisition(
+    # Only New Jersey BF left: the plan buys nothing for it alone (scorer can't value Battle Forged
+    # odds) and flags it, so the desktop points to the New Jersey BF calculator.
+    opt_bf_only = optimize_acquisition(
         catalog,
         owned_ship_ids=all_santa_ids,
         wallet={"cash_budget_minor": 10000, "doubloons": 18750, "coal": 0, "steel": 0},
         currency="USD",
         payment_path="real_money",
     )
+    assert opt_bf_only["ledger"]["upfront_cash_minor"] == 0
+    assert opt_bf_only["steps"][4]["bf_only_remaining"] is True
+    assert opt_bf_only["steps"][4]["recommended_boxes"]["santas_mega_gift"] == 0
+
+    opt_done = optimize_acquisition(
+        catalog,
+        owned_ship_ids=all_santa_ids | {bf_id},
+        wallet={"cash_budget_minor": 10000, "doubloons": 18750, "coal": 0, "steel": 0},
+        currency="USD",
+        payment_path="real_money",
+    )
     assert opt_done["ledger"]["upfront_cash_minor"] == 0
+    assert opt_done["steps"][4]["bf_only_remaining"] is False
     assert opt_done["steps"][4]["recommended_boxes"]["santas_mega_gift"] == 0
     assert opt_done["steps"][4]["recommended_boxes"]["santas_ultra_gift"] == 0
 
@@ -435,5 +494,39 @@ def test_festive_and_currency_api_routes(tmp_path: Path) -> None:
         assert opt.json()["currency"] == "EUR"
         assert len(opt.json()["steps"]) == 5
         assert "purchase_breakdown" in opt.json()["steps"][4]
+    finally:
+        dbm.close()
+
+
+def test_snapshot_battle_forged_ship_ownership_and_fallback_name(tmp_path: Path) -> None:
+    from wows_bot.services.festive.port_resolver import ResolvedPort
+
+    dbm = DatabaseManager(tmp_path / "bf.db").open()
+    try:
+        festive = FestiveService(Repository(dbm), AsyncMock(), None)
+        catalog = _load_catalog()
+        bf = catalog["nested_containers"]["golden_gift"]["exhaustion_branch"]
+
+        def port(excluded: list[dict]) -> ResolvedPort:
+            return ResolvedPort(
+                realm="na", account_id=1, nickname="Cap", clan_tag=None, mode="authorized", auth_status="active",
+                stale=False, fetched_at=0, cache_ttl_s=0, ship_ids=[], excluded=excluded, sold_tech_tree_ids=[],
+                currencies=None,
+            )
+
+        def bf_card(excluded: list[dict]) -> dict:
+            snap = festive._hydrate_snapshot(
+                catalog=catalog, port=port(excluded), clan_coal_pct=None, clan_steel_pct=None, clan_rp_pct=None
+            )
+            return snap["santa_pool"]["battle_forged_ship"]
+
+        # Catalog fallback_ships provides official metadata, and an "unknown" port id still counts as owned.
+        unowned = bf_card([])
+        assert unowned["ship_id"] == bf["ship_id"] == 3298768880
+        assert unowned["name_en"] == bf["ship_name_en"] == "New Jersey BF"
+        assert unowned["owned"] is False
+        assert bf_card([{"ship_id": bf["ship_id"], "reason": "unknown"}])["owned"] is True
+        # Rentals or other exclusions never count as owned.
+        assert bf_card([{"ship_id": bf["ship_id"], "reason": "rental"}])["owned"] is False
     finally:
         dbm.close()

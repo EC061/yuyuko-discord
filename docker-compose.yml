@@ -72,6 +72,7 @@ services:
       DATA_DIR: /data
       DB_PATH: /data/wows_bot.db
       HONKER_WATCH_INTERVAL_MS: ${HONKER_WATCH_INTERVAL_MS:-25}
+      COMPACT_HISTORY: ${COMPACT_HISTORY:-false}
       # Polling & squad coalescing
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
       SQUAD_RECHECK_DELAY_SECONDS: ${SQUAD_RECHECK_DELAY_SECONDS:-12}
@@ -85,6 +86,19 @@ services:
       ENABLE_YUYUKO_SHIP_RANK: ${ENABLE_YUYUKO_SHIP_RANK:-true}
       YUYUKO_API_BASE: ${YUYUKO_API_BASE:-https://v3-api.wows.shinoaki.com}
       WOWS_NUMBERS_PR_URL: ${WOWS_NUMBERS_PR_URL:-https://api.wows-numbers.com/personal/rating/expected/json/}
+      # Post-Game LLM Summary (OpenAI-compatible / LiteLLM)
+      LLM_SUMMARY_ENABLED: ${LLM_SUMMARY_ENABLED:-false}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://llm.edwardcheng.net/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-qwen3.8-flash-next}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-180.0}
+      LLM_JOB_MAX_AGE_SECONDS: ${LLM_JOB_MAX_AGE_SECONDS:-300}
+      LLM_MAX_CONCURRENCY: ${LLM_MAX_CONCURRENCY:-1}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.6}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-default}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1800}
+      LLM_AUTO_GENERATE_SELF: ${LLM_AUTO_GENERATE_SELF:-true}
+      LLM_DISCORD_BLURB_ENABLED: ${LLM_DISCORD_BLURB_ENABLED:-false}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./data:/data

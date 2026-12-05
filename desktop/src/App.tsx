@@ -13,20 +13,21 @@ import {
   Settings,
   Shield,
   ShieldCheck,
-  Wifi,
   WifiOff,
+  Loader2,
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
 import { FestiveView } from "./components/festive/FestiveView";
 import { PostGameView } from "./components/PostGameView";
+import type { SummaryReadySignal } from "./components/PostGameSpotlight";
 import { SettingsView } from "./components/SettingsView";
 import { AdminView } from "./components/AdminView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TopDragStrip, WindowControls, useFramelessChrome } from "./components/WindowControls";
 import { UpdatePopup, SidebarUpdateControl } from "./components/UpdatePopup";
-import { ModeToggle, ThemeDots } from "./components/ThemeSwitcher";
+import { ModeIconButton } from "./components/ThemeSwitcher";
 import {
   ThemeContext,
   applyTheme,
@@ -37,6 +38,7 @@ import {
   type ThemePrefs,
 } from "./lib/themes";
 import { useAppUpdater } from "./lib/updater";
+import { useHistoryArchive } from "./lib/useHistoryArchive";
 import {
   bumpViewCacheSessionGen,
   clearAccountViewCache,
@@ -64,6 +66,7 @@ import {
   startWowsWatcher,
   stopWowsWatcher,
   validateWowsPath,
+  isTauriRuntime,
 } from "./lib/bridge";
 import type {
   AppAccount,
@@ -164,6 +167,14 @@ function nowClock(): string {
   return d.toISOString().slice(0, 19).replace("T", " ");
 }
 
+/**
+ * Results are in: the battle on the radar is definitely over. Status alone can't say "still playing":
+ * the server marks a match `post_pending` seconds into the battle once Stage 2 finishes.
+ */
+function isFinishedMatch(m: LiveMatch): boolean {
+  return m.status === "completed" || m.status === "partial" || m.coverage?.result_source === "replay";
+}
+
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
   const [account, setAccount] = useState<AppAccount | null>(null);
@@ -184,12 +195,37 @@ export const App: React.FC = () => {
   const [pathBusy, setPathBusy] = useState(false);
   useFramelessChrome();
 
+  /** Post-game selection: only history clicks, opened replays and battles that just ended land here. */
   const [activeMatch, setActiveMatch] = useState<LiveMatch | null>(null);
+  /** The battle in progress right now; the live radar shows only this, never a past match. */
+  const [liveMatch, setLiveMatch] = useState<LiveMatch | null>(null);
   const [matchHistory, setMatchHistory] = useState<MatchSummaryItem[]>([]);
+  const archiveRequest = useCallback(
+    <T,>(path: string) => apiRequest<T>("GET", path) as Promise<{ ok: boolean; body: T; status?: number }>,
+    []
+  );
+  const historyArchive = useHistoryArchive({
+    enabled: Boolean(account?.is_approved),
+    request: archiveRequest,
+    headKey: `${matchHistory[0]?.id ?? ""}:${matchHistory.length}`,
+  });
+  const archiveApplyRef = useRef(historyArchive.apply);
+  archiveApplyRef.current = historyArchive.apply;
+  /** Apply one list transform to the recent list and to loaded archive pages alike. */
+  const updateHistories = useCallback((fn: (items: MatchSummaryItem[]) => MatchSummaryItem[]) => {
+    setMatchHistory(fn);
+    archiveApplyRef.current(fn);
+  }, []);
+  const archiveResetRef = useRef(historyArchive.reset);
+  archiveResetRef.current = historyArchive.reset;
+  useEffect(() => {
+    archiveResetRef.current();
+  }, [account?.id]);
   const [lastArena, setLastArena] = useState<ParsedArenaInfo | null>(null);
   const [radarBusy, setRadarBusy] = useState(false);
   const [postPolling, setPostPolling] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
+  const [summaryReadySignal, setSummaryReadySignal] = useState<SummaryReadySignal | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [autoScanReplay, setAutoScanReplay] = useState<boolean>(() => loadAutoScanReplayPref());
 
@@ -202,14 +238,27 @@ export const App: React.FC = () => {
     setLogs((prev) => [{ time: nowClock(), message }, ...prev].slice(0, 80));
   }, []);
 
+  /** Take the battle off the radar (it's over) and make it the post-game selection. */
+  const retireLiveMatch = useCallback((m: LiveMatch) => {
+    endedLiveIdsRef.current.add(m.id);
+    setLiveMatch((cur) => (cur && cur.id === m.id ? null : cur));
+    setActiveMatch((cur) => mergeMatchPreferReplay(cur && cur.id === m.id ? cur : null, m));
+  }, []);
+
   const handleReplayMatchUpgraded = useCallback((updated: LiveMatch) => {
     setActiveMatch((cur) => (cur && cur.id === updated.id ? mergeMatchPreferReplay(cur, updated) : cur));
-    setMatchHistory((prev) => projectMatchIntoHistory(prev, updated));
+    const live = liveMatchRef.current;
+    if (live && live.id === updated.id && isFinishedMatch(updated)) {
+      retireLiveMatch(mergeMatchPreferReplay(live, updated));
+    } else {
+      setLiveMatch((cur) => (cur && cur.id === updated.id ? mergeMatchPreferReplay(cur, updated) : cur));
+    }
+    updateHistories((prev) => projectMatchIntoHistory(prev, updated));
   }, []);
 
   const isAnotherBattleLive = useCallback((matchId: string) => {
-    const cur = activeMatchRef.current;
-    return Boolean(cur && cur.status === "live" && cur.id !== matchId);
+    const cur = liveMatchRef.current;
+    return Boolean(cur && cur.id !== matchId);
   }, []);
 
   const replayAttach = useReplayAttach({
@@ -366,11 +415,22 @@ export const App: React.FC = () => {
       setRadarBusy(false);
       if (res.ok && res.body?.match) {
         ingested = res.body.match;
-        if (!skipPostgame) {
-          liveMatchIdRef.current = res.body.match.id;
+        const m = res.body.match;
+        replayAttachRef.current.registerMatch(m);
+        if (skipPostgame) {
+          // An opened replay file is never a live battle, even though the server marks it unsupported_mode.
+          endedLiveIdsRef.current.add(m.id);
         }
-        replayAttachRef.current.registerMatch(res.body.match);
-        setActiveMatch((cur) => mergeMatchPreferReplay(cur, res.body.match));
+        if (!skipPostgame && !isFinishedMatch(m) && !endedLiveIdsRef.current.has(m.id)) {
+          // A battle in progress: radar only. The post-game selection is left alone.
+          liveMatchIdRef.current = m.id;
+          setLiveMatch((cur) => mergeMatchPreferReplay(cur, m));
+          setActiveMatch((cur) => (cur && cur.id === m.id ? mergeMatchPreferReplay(cur, m) : cur));
+        } else {
+          // Opened replay file or an already-finished battle: post-game only.
+          setActiveMatch((cur) => mergeMatchPreferReplay(cur, m));
+          setLiveMatch((cur) => (cur && cur.id === m.id ? null : cur));
+        }
         pushLog(lang === "zh" ? "阶段一阵容已载入，正在流式补全单船与 0-10 预测评分..." : "Stage-1 roster loaded; streaming ship stats & 0-10 predictions...");
         const mRes = await apiRequest<{ matches: MatchSummaryItem[] }>("GET", "/api/v1/radar/matches?limit=25");
         if (mRes.ok) setMatchHistory(mRes.body.matches || []);
@@ -400,6 +460,8 @@ export const App: React.FC = () => {
     setCurrency("USD");
     setAccount(null);
     setActiveMatch(null);
+    setLiveMatch(null);
+    endedLiveIdsRef.current.clear();
     setMatchHistory([]);
     setLogs([]);
     setWatcherActive(false);
@@ -425,6 +487,10 @@ export const App: React.FC = () => {
   activeTabRef.current = tab;
   const activeMatchRef = useRef(activeMatch);
   activeMatchRef.current = activeMatch;
+  const liveMatchRef = useRef(liveMatch);
+  liveMatchRef.current = liveMatch;
+  /** Battles whose end was observed: late live events must not put them back on the radar. */
+  const endedLiveIdsRef = useRef(new Set<string>());
   const liveMatchIdRef = useRef<string | null>(null);
   const autoSwitchedPostgameMatchIdRef = useRef<string | null>(null);
   const lastFinalizeRef = useRef<{ matchId: string; at: number } | null>(null);
@@ -468,7 +534,7 @@ export const App: React.FC = () => {
               : pendingNames.length;
           const waitUntil: number | null =
             typeof ev.teammate_wait_until === "number" ? ev.teammate_wait_until : null;
-          setActiveMatch((cur) => {
+          const patchTeammates = (cur: LiveMatch | null): LiveMatch | null => {
             if (!cur || cur.id !== ev.match_id || cur.coverage?.result_source === "replay") return cur;
             return {
               ...cur,
@@ -479,8 +545,10 @@ export const App: React.FC = () => {
                 teammate_wait_until: waitUntil,
               },
             };
-          });
-          setMatchHistory((prev) =>
+          };
+          setActiveMatch(patchTeammates);
+          setLiveMatch(patchTeammates);
+          updateHistories((prev) =>
             prev.map((item) =>
               item.id === ev.match_id && item.coverage?.result_source !== "replay"
                 ? {
@@ -503,20 +571,44 @@ export const App: React.FC = () => {
           );
           return;
         }
+        if (ev.type === "radar.summary_ready") {
+          if (ev.match_id && ev.account_db_id && ev.lang) {
+            setSummaryReadySignal((prev) => ({
+              match_id: String(ev.match_id),
+              account_db_id: Number(ev.account_db_id),
+              lang: String(ev.lang),
+              status: String(ev.status || "ready"),
+              nonce: (prev?.nonce ?? 0) + 1,
+            }));
+          }
+          return;
+        }
         if (ev.type === "radar.stage1" || ev.type === "radar.completed" || ev.type === "postgame.updated") {
           if (ev.type === "postgame.updated" && ev.match.status !== "live") {
             removeViewCacheByPrefix(accountIdRef.current, "feed:items:");
             removeViewCacheByPrefix(accountIdRef.current, "overview:");
             removeViewCacheByPrefix(accountIdRef.current, "recent:");
           }
+          const prevLive =
+            liveMatchRef.current && liveMatchRef.current.id === ev.match.id ? liveMatchRef.current : null;
           const prevMatchForId =
-            activeMatchRef.current && activeMatchRef.current.id === ev.match.id ? activeMatchRef.current : null;
-          setActiveMatch((cur) => {
-            if (cur) return cur.id === ev.match.id ? mergeMatchPreferReplay(cur, ev.match) : cur;
-            if (ev.type === "postgame.updated" && ev.match.status !== "live") return cur;
-            return ev.match;
-          });
-          setMatchHistory((prev) => projectMatchIntoHistory(prev, ev.match));
+            activeMatchRef.current && activeMatchRef.current.id === ev.match.id ? activeMatchRef.current : prevLive;
+          if (prevLive && isFinishedMatch(ev.match)) {
+            // Results for the battle on the radar: it's over, so it moves to post-game and the radar clears.
+            retireLiveMatch(mergeMatchPreferReplay(prevLive, ev.match));
+          } else {
+            const adoptable =
+              ev.match.id === liveMatchIdRef.current &&
+              !endedLiveIdsRef.current.has(ev.match.id) &&
+              !isFinishedMatch(ev.match);
+            setLiveMatch((cur) => {
+              if (cur) return cur.id === ev.match.id ? mergeMatchPreferReplay(cur, ev.match) : cur;
+              // Only the battle this client ingested as live may (re)appear on the radar.
+              return adoptable ? ev.match : cur;
+            });
+            setActiveMatch((cur) => (cur && cur.id === ev.match.id ? mergeMatchPreferReplay(cur, ev.match) : cur));
+          }
+          updateHistories((prev) => projectMatchIntoHistory(prev, ev.match));
           replayAttachRef.current.registerMatch(ev.match);
           if (ev.type === "radar.completed") {
             pushLog(curLang === "zh" ? "数据获取成功，已开启后台 30 分钟战后追踪。" : "Match data ready; 30-min post-game tracker active.");
@@ -534,7 +626,9 @@ export const App: React.FC = () => {
             }
             // Auto-switch from Live Radar to Post-Game once per match only when the match actually
             // finished (completed/partial or our own player resolved), never on 1 stray lagged opponent.
-            const curMatch = activeMatchRef.current;
+            // Never pull the user off the radar while a different battle is being played.
+            const otherBattleLive = Boolean(liveMatchRef.current && liveMatchRef.current.id !== ev.match.id);
+            const curMatch = otherBattleLive ? null : (prevLive ?? activeMatchRef.current);
             const selfResolved = (ev.match.players || []).some(
               (p: any) => p.is_self && (p.post_status === "exact" || p.post_status === "diluted")
             );
@@ -550,6 +644,7 @@ export const App: React.FC = () => {
               autoSwitchedPostgameMatchIdRef.current !== ev.match.id
             ) {
               autoSwitchedPostgameMatchIdRef.current = ev.match.id;
+              setActiveMatch((cur) => mergeMatchPreferReplay(cur && cur.id === ev.match.id ? cur : prevLive, ev.match));
               setTab("postgame");
             }
           }
@@ -557,7 +652,7 @@ export const App: React.FC = () => {
             if (r.ok) setMatchHistory(r.body.matches || []);
           });
         } else if (ev.type === "radar.player_resolved") {
-          setActiveMatch((cur) => {
+          const applyResolved = (cur: LiveMatch | null): LiveMatch | null => {
             if (!cur || cur.id !== ev.match_id) return cur;
             const evNickLow = ev.player.nickname.toLowerCase();
             const nextPlayers = cur.players.map((p) => {
@@ -597,7 +692,9 @@ export const App: React.FC = () => {
               return ev.player;
             });
             return { ...cur, players: nextPlayers };
-          });
+          };
+          setLiveMatch(applyResolved);
+          setActiveMatch(applyResolved);
         }
       }, setWsConnected);
       if (cancelled) {
@@ -630,9 +727,17 @@ export const App: React.FC = () => {
           void latestIngestRef.current(arena, false, false);
         },
         (_source) => {
-          const cur = activeMatchRef.current;
-          if (!cur) return;
-          if (cur.status === "completed" || cur.status === "partial" || cur.status === "unsupported_mode") {
+          const cur = liveMatchRef.current;
+          // Already retired (e.g. results arrived over WS in the same tick): don't overwrite with a stale copy.
+          if (!cur || endedLiveIdsRef.current.has(cur.id)) return;
+          if (cur.status === "unsupported_mode") {
+            // No post-game for unsupported modes, but the battle is over: clear the radar.
+            endedLiveIdsRef.current.add(cur.id);
+            setLiveMatch((m) => (m && m.id === cur.id ? null : m));
+            return;
+          }
+          if (isFinishedMatch(cur)) {
+            retireLiveMatch(cur);
             return;
           }
           const nowMs = Date.now();
@@ -650,6 +755,8 @@ export const App: React.FC = () => {
               ? "检测到对局结束，已切换至战后总结并检查战后数据..."
               : "Battle ended; switched to Post-Game and checking stats..."
           );
+          // The battle is over: it leaves the radar and becomes the post-game selection.
+          retireLiveMatch(cur);
           if (autoSwitchedPostgameMatchIdRef.current !== cur.id) {
             autoSwitchedPostgameMatchIdRef.current = cur.id;
             setTab("postgame");
@@ -774,7 +881,7 @@ export const App: React.FC = () => {
     if (res.ok && res.body?.match) {
       const loaded = res.body.match;
       setActiveMatch((cur) => mergeMatchPreferReplay(cur, loaded));
-      setMatchHistory((prev) => projectMatchIntoHistory(prev, loaded));
+      updateHistories((prev) => projectMatchIntoHistory(prev, loaded));
       replayAttachRef.current.registerMatch(loaded);
       replayAttachRef.current.notifyMatchSelected(loaded);
     }
@@ -850,19 +957,12 @@ export const App: React.FC = () => {
   if (booting) {
     return (
       <ThemeContext.Provider value={themeCtx}>
-        <div className="h-screen flex flex-col">
-          <div className="top-stripe shrink-0" />
+        <div className="h-screen flex flex-col bg-[var(--bg-app)]">
           <TopDragStrip />
           <WindowControls lang={lang} />
-          <div data-tauri-drag-region className="flex-1 flex flex-col items-center justify-center gap-3 text-sm text-[var(--text-muted)]">
-            <div className="relative w-12 h-12 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] overflow-hidden">
-              <div
-                className="absolute inset-0 radar-sweep"
-                style={{ background: "conic-gradient(from 0deg, transparent 0 75%, var(--accent-soft) 85%, var(--accent) 100%)" }}
-              />
-              <Shield className="absolute inset-0 m-auto w-5 h-5 text-[var(--accent-text)]" />
-            </div>
-            <span className="font-semibold tracking-wide">水表警察 · Loading…</span>
+          <div data-tauri-drag-region className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[13px] text-[var(--text-muted)]">
+            <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
+            <span className="font-medium text-[var(--text-secondary)]">水表警察</span>
           </div>
         </div>
       </ThemeContext.Provider>
@@ -911,85 +1011,63 @@ export const App: React.FC = () => {
   return (
     <ThemeContext.Provider value={themeCtx}>
     <div className="h-screen flex flex-col overflow-hidden bg-[var(--bg-app)]">
-      <div className="top-stripe shrink-0" />
       <TopDragStrip />
       <WindowControls lang={lang} />
       <UpdatePopup lang={lang} updater={updater} withSidebar />
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Navigation Rail */}
-        <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)] flex flex-col">
-          <div data-tauri-drag-region className="px-3.5 pt-4 pb-3.5 flex items-center gap-2.5 select-none">
-            <div
-              data-tauri-drag-region
-              className="w-8 h-8 rounded-xl bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center shadow-sm shrink-0"
-            >
-              <Shield className="w-4.5 h-4.5 pointer-events-none" />
-            </div>
-            <div data-tauri-drag-region className="min-w-0">
-              <div data-tauri-drag-region className="text-[13.5px] font-bold tracking-tight truncate">
-                水表警察
-              </div>
-              <div data-tauri-drag-region className="text-[10.5px] font-medium text-[var(--text-muted)] truncate">
-                WoWS Stats Police
-              </div>
+        <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-app)] flex flex-col">
+          <div data-tauri-drag-region className="px-3.5 pt-4 pb-3 flex items-center gap-2 select-none">
+            <Shield className="w-4 h-4 text-[var(--accent)] shrink-0 pointer-events-none" />
+            <div data-tauri-drag-region className="text-[14px] font-semibold tracking-tight truncate">
+              水表警察
             </div>
           </div>
           <nav className="flex-1 px-2 pb-2 space-y-0.5 overflow-y-auto">
             {navItems.map((item, i) => {
               const active = tab === item.id;
-              const groupBreak = i === 2 || i === settingsIndex;
+              const groupBreak = i === 3 || i === settingsIndex;
               return (
                 <React.Fragment key={item.id}>
                   {groupBreak && <div className="my-2 mx-2 border-t border-[var(--border-color)]" />}
                   <button
                     onClick={() => setTab(item.id)}
                     aria-current={active ? "page" : undefined}
-                    className={`relative w-full px-3 py-2 rounded-lg text-[12.5px] font-medium flex items-center gap-2.5 cursor-pointer transition-colors ${
+                    className={`w-full px-2.5 py-1.5 rounded-md text-[13px] flex items-center gap-2.5 cursor-pointer transition-colors ${
                       active
-                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                        ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] font-semibold"
+                        : "text-[var(--text-secondary)] font-medium hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {active && <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-full bg-[var(--accent)]" />}
-                    {item.icon}
+                    <span className={active ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}>{item.icon}</span>
                     <span>{item.label}</span>
                   </button>
                 </React.Fragment>
               );
             })}
           </nav>
-          <div className="p-3 border-t border-[var(--border-color)] space-y-2.5">
+          <div className="p-2.5 border-t border-[var(--border-color)] space-y-2">
             <SidebarUpdateControl lang={lang} updater={updater} onOpenSettings={() => setTab("settings")} />
-            <div className="flex items-center justify-between gap-2">
-              <ThemeDots lang={lang} />
-              <ModeToggle lang={lang} compact />
-            </div>
-            <div className="flex items-center gap-2 min-w-0">
-              {account.avatar_url ? (
-                <img src={account.avatar_url} alt="" className="w-7 h-7 rounded-full border border-[var(--border-color)] shrink-0" />
-              ) : (
-                <div className="w-7 h-7 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-xs font-bold flex items-center justify-center shrink-0">
-                  {(account.display_name || "?").slice(0, 1).toUpperCase()}
-                </div>
-              )}
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold truncate">{account.display_name}</div>
-                <div className="flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                  {wsConnected ? (
-                    <>
-                      <span className="relative flex w-1.5 h-1.5">
-                        <span className="absolute inset-0 rounded-full bg-[var(--success)] opacity-60 animate-ping" />
-                        <span className="relative w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
-                      </span>
-                      <Wifi className="w-3 h-3 text-[var(--success)]" /> {zh ? "实时同步在线" : "Live Sync Online"}
-                    </>
-                  ) : (
-                    <>
-                      <WifiOff className="w-3 h-3 text-[var(--warning)]" /> {zh ? "重连中..." : "Reconnecting..."}
-                    </>
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2 min-w-0">
+                {account.avatar_url ? (
+                  <img src={account.avatar_url} alt="" className="w-6 h-6 rounded-full border border-[var(--border-color)] shrink-0" />
+                ) : (
+                  <div className="w-6 h-6 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-color)] text-[var(--text-secondary)] text-[11px] font-semibold flex items-center justify-center shrink-0">
+                    {(account.display_name || "?").slice(0, 1).toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium truncate text-[var(--text-primary)]">{account.display_name}</div>
+                  {!wsConnected && (
+                    <div className="flex items-center gap-1 text-[11px] text-[var(--warning)]">
+                      <WifiOff className="w-3 h-3 shrink-0" />
+                      <span>{zh ? "重连中" : "Reconnecting"}</span>
+                    </div>
                   )}
                 </div>
               </div>
+              <ModeIconButton lang={lang} />
             </div>
           </div>
         </aside>
@@ -1005,7 +1083,7 @@ export const App: React.FC = () => {
           {tab === "radar" && (
             <LiveRadarView
               lang={lang}
-              match={activeMatch}
+              match={liveMatch}
               pathStatus={pathStatus}
               pathNotice={pathNotice}
               watcherActive={watcherActive}
@@ -1019,8 +1097,6 @@ export const App: React.FC = () => {
               onChangeRealm={setRealm}
               onRefresh={handleRefreshRadar}
               onOpenReplay={handleOpenReplay}
-              onOpenSettings={() => setTab("settings")}
-              onOpenPostGame={() => setTab("postgame")}
             />
           )}
           {tab === "postgame" && (
@@ -1028,6 +1104,7 @@ export const App: React.FC = () => {
               lang={lang}
               match={activeMatch}
               history={matchHistory}
+              archive={historyArchive}
               onSelectMatch={handleSelectHistoryMatch}
               onTriggerPoll={handleTriggerPostPoll}
               polling={postPolling}
@@ -1036,8 +1113,13 @@ export const App: React.FC = () => {
               onScanReplay={(m) => void replayAttach.triggerManualScan(m)}
               onPickReplayFile={(m) => void replayAttach.pickReplayFileForMatch(m)}
               onCancelAutoScan={replayAttach.cancelAutoScan}
-              onDismissUpgrade={replayAttach.dismissUpgradeBanner}
               onOpenSettings={() => setTab("settings")}
+              summaryReadySignal={summaryReadySignal}
+              isAdmin={account.is_admin}
+              onRegenerateFromReplay={
+                isTauriRuntime() ? (m) => void replayAttach.regenerateFromReplay(m) : undefined
+              }
+              replayRegenStates={replayAttach.regenStates}
             />
           )}
           {tab === "festive" && (
@@ -1086,6 +1168,7 @@ export const App: React.FC = () => {
           )}
           {tab === "admin" && account.is_admin && (
             <AdminView
+              key={account.id}
               lang={lang}
               account={account}
               onRefreshAccount={loadAccountAndHistory}

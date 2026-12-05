@@ -186,12 +186,12 @@ function ratingTierColor(score: number | null | undefined, explicitColor?: strin
   return "#dc2626";
 }
 
-const SHIP_CLASS_DISPLAY: Record<string, { zh: string; en: string; dot: string }> = {
-  Battleship: { zh: "战列舰 (BB)", en: "Battleship (BB)", dot: "#dc2626" },
-  Cruiser: { zh: "巡洋舰 (CA/CL)", en: "Cruiser (CA/CL)", dot: "#d97706" },
-  Destroyer: { zh: "驱逐舰 (DD)", en: "Destroyer (DD)", dot: "#059669" },
-  AirCarrier: { zh: "航空母舰 (CV)", en: "Aircraft Carrier (CV)", dot: "#7c3aed" },
-  Submarine: { zh: "潜艇 (SS)", en: "Submarine (SS)", dot: "#0284c7" },
+const SHIP_CLASS_DISPLAY: Record<string, { zh: string; en: string }> = {
+  Battleship: { zh: "战列舰 (BB)", en: "Battleship (BB)" },
+  Cruiser: { zh: "巡洋舰 (CA/CL)", en: "Cruiser (CA/CL)" },
+  Destroyer: { zh: "驱逐舰 (DD)", en: "Destroyer (DD)" },
+  AirCarrier: { zh: "航空母舰 (CV)", en: "Aircraft Carrier (CV)" },
+  Submarine: { zh: "潜艇 (SS)", en: "Submarine (SS)" },
 };
 
 function PrProvenanceBar({
@@ -226,18 +226,18 @@ function PrProvenanceBar({
         : "WoWS Numbers";
 
   return (
-    <div className="space-y-2 pt-3 border-t border-[var(--border-color)] text-xs">
+    <div className="space-y-2 pt-3 border-t border-[var(--border-color)] text-[12px]">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-3 meta num">
           <span
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] tnum"
+            className="inline-flex items-center gap-1"
             title={
               provenance?.fetched_at
                 ? `${zh ? "期望表同步时间" : "Expected table synced"}: ${provenance.fetched_at}`
                 : undefined
             }
           >
-            <ShieldCheck className="w-3 h-3 text-[var(--success)] shrink-0" />
+            <ShieldCheck className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
             {provLabel}
           </span>
 
@@ -253,12 +253,7 @@ function PrProvenanceBar({
 
           {replayImpact && typeof replayImpact.impact_pr === "number" && replayImpact.impact_pr > 0 && (
             <span
-              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border tnum"
-              style={{
-                color: replayImpact.impact_color || prColor(replayImpact.impact_pr),
-                borderColor: `color-mix(in srgb, ${replayImpact.impact_color || prColor(replayImpact.impact_pr)} 35%, transparent)`,
-                background: `color-mix(in srgb, ${replayImpact.impact_color || prColor(replayImpact.impact_pr)} 10%, transparent)`,
-              }}
+              className="inline-flex items-center gap-1.5 text-[12px] num"
               title={
                 zh
                   ? `录像追踪融合贡献 PR（录像 ${replayImpact.replay_battles ?? 0} 场 · API ${replayImpact.api_battles ?? 0} 场）`
@@ -266,15 +261,15 @@ function PrProvenanceBar({
               }
               data-testid="replay-impact-chip"
             >
-              <span>🎯 {zh ? "生涯贡献PR" : "Replay Impact PR"}</span>
-              <span>{Math.round(replayImpact.impact_pr).toLocaleString()}</span>
+              <span className="text-[var(--text-muted)]">{zh ? "生涯贡献 PR" : "Replay Impact PR"}</span>
+              <span className="font-semibold" style={{ color: replayImpact.impact_color || prColor(replayImpact.impact_pr) }}>
+                {Math.round(replayImpact.impact_pr).toLocaleString()}
+              </span>
               {typeof replayImpact.impact_rating === "number" && (
-                <span className="opacity-85">({replayImpact.impact_rating.toFixed(1)}/10)</span>
+                <span className="text-[var(--text-muted)]">({replayImpact.impact_rating.toFixed(1)})</span>
               )}
               {replayImpact.provisional && (
-                <span className="text-[9.5px] font-semibold opacity-75">
-                  {zh ? "暂定" : "Prov."}
-                </span>
+                <span className="text-[11px] text-[var(--text-muted)]">{zh ? "暂定" : "Prov."}</span>
               )}
             </span>
           )}
@@ -285,10 +280,10 @@ function PrProvenanceBar({
           onClick={() => setExplainerOpen((v) => !v)}
           aria-expanded={explainerOpen}
           data-testid="why-prs-differ-btn"
-          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer"
+          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
         >
           <HelpCircle className="w-3.5 h-3.5 shrink-0" />
-          {zh ? "为什么不同网站 PR 不同？" : "Why PRs Differ?"}
+          {zh ? "PR 口径说明" : "Why PRs Differ?"}
         </button>
       </div>
 
@@ -730,12 +725,17 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
   const showEmpty = !data && !loading && !error && tab !== "feed" && tab !== "roll";
   const recentRange = currentRecentRange();
   const today = todayIsoDate();
+  const earliestRecentDate = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() - RECENT_MAX_DAYS);
+    return todayIsoDate(d);
+  })();
 
   const statBlock = (label: string, value: React.ReactNode, color?: string, big = false) => (
     <div className="text-center min-w-[64px]">
-      <div className="section-label !normal-case !tracking-normal !font-medium">{label}</div>
+      <div className="meta">{label}</div>
       <div
-        className={`${big ? "text-2xl font-extrabold" : "text-xl font-bold"} tnum leading-tight mt-0.5`}
+        className={`${big ? "text-[22px] font-bold" : "text-[18px] font-semibold"} num leading-tight mt-0.5`}
         style={color ? { color } : undefined}
       >
         {value}
@@ -744,8 +744,8 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
   );
 
   const shipTable = (rows: any[]) => (
-    <table className="w-full text-xs">
-      <thead className="text-[10.5px] text-[var(--text-muted)] border-b border-[var(--border-color)] bg-[var(--bg-subtle)]">
+    <table className="w-full text-[12px]">
+      <thead className="text-[11px] text-[var(--text-muted)] border-b border-[var(--border-color)]">
         <tr>
           <th className="text-left font-semibold px-3 py-2">{zh ? "战舰" : "Ship"}</th>
           <th className="text-right font-semibold px-3 py-2">{zh ? "场次" : "Battles"}</th>
@@ -820,17 +820,9 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
   );
 
   return (
-    <div className="h-full overflow-y-auto p-5 space-y-4" key={tab}>
+    <div className="chrome-safe-t h-full overflow-y-auto p-5 space-y-4" key={tab}>
       <div className="flex items-center justify-between gap-3 animate-in" data-tauri-drag-region>
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
-            {meta.icon}
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-[17px] font-bold tracking-tight leading-tight">{meta.title}</h1>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5">{meta.hint}</p>
-          </div>
-        </div>
+        <h1 className="text-[20px] font-semibold tracking-tight leading-tight">{meta.title}</h1>
         {(tab === "overview" || tab === "ship" || tab === "recent" || tab === "feed") && (
           <button
             type="button"
@@ -841,11 +833,11 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
               else if (tab === "recent") void fetchRecent(currentRecentRange(), true);
               else if (tab === "feed") void loadFeedAndFollows(undefined, true);
             }}
-            className="btn text-xs flex items-center gap-1.5 shrink-0"
-            title={zh ? "立即刷新最新数据" : "Refresh latest data"}
+            className="btn shrink-0"
+            title={zh ? "刷新" : "Refresh"}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
-            {refreshing ? (zh ? "更新中..." : "Updating...") : zh ? "刷新" : "Refresh"}
+            {refreshing ? (zh ? "更新中…" : "Updating…") : zh ? "刷新" : "Refresh"}
           </button>
         )}
       </div>
@@ -965,7 +957,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
               )}
 
               {recentMode === "custom_days" && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-[12px]">
                   <label className="flex items-center gap-2">
                     <span className="text-[var(--text-secondary)]">{zh ? "最近" : "Last"}</span>
                     <input
@@ -975,38 +967,34 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                       step={1}
                       inputMode="numeric"
                       value={customDaysInput}
+                      placeholder={`${RECENT_MIN_DAYS}–${RECENT_MAX_DAYS}`}
                       onChange={(e) => setCustomDaysInput(e.target.value)}
                       onBlur={() => {
                         const c = clampRecentDays(customDaysInput);
                         if (c !== null) setCustomDaysInput(String(c));
                       }}
-                      className="field w-24 text-center tnum"
+                      className="field w-24 text-center num"
                       aria-label={zh ? "自定义天数" : "Custom days"}
                     />
                     <span className="text-[var(--text-secondary)]">{zh ? "天" : "days"}</span>
                   </label>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    {zh ? `范围 ${RECENT_MIN_DAYS}–${RECENT_MAX_DAYS}，按回车或点击查询` : `${RECENT_MIN_DAYS}–${RECENT_MAX_DAYS}; press Enter or Search`}
-                  </span>
                 </div>
               )}
 
               {recentMode === "custom_date" && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-[12px]">
                   <label className="flex items-center gap-2">
                     <span className="text-[var(--text-secondary)]">{zh ? "起始日期" : "Since"}</span>
                     <input
                       type="date"
+                      min={earliestRecentDate}
                       max={today}
                       value={sinceDate}
                       onChange={(e) => setSinceDate(e.target.value)}
-                      className="field tnum"
+                      className="field num"
                       aria-label={zh ? "自定义起始日期" : "Custom start date"}
                     />
                   </label>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    {zh ? `最早可追溯 ${RECENT_MAX_DAYS} 天，按回车或点击查询` : `Up to ${RECENT_MAX_DAYS} days back; press Enter or Search`}
-                  </span>
                 </div>
               )}
             </div>
@@ -1043,7 +1031,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
       {/* Player Overview */}
       {tab === "overview" && data && (
         <div className="space-y-4" data-testid="overview-result">
-          <div className="card rounded-2xl p-5 space-y-3">
+          <div className="card p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <div className="text-xl font-bold tracking-tight">
@@ -1118,11 +1106,8 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                   <div className="flex items-center justify-between">
                     <span className="section-label">{m.replace("_", " ")}</span>
                     {mRating !== null && (
-                      <span
-                        className="px-1.5 py-0.5 rounded text-[10.5px] font-bold text-white tnum"
-                        style={{ background: mRatingCol }}
-                      >
-                        {mRating.toFixed(1)}/10
+                      <span className="text-[13px] font-semibold num" style={{ color: mRatingCol }}>
+                        {mRating.toFixed(1)}
                       </span>
                     )}
                   </div>
@@ -1160,17 +1145,17 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
           {/* Class Summary Table (BB / CA / DD / CV / SS) */}
           {Array.isArray(data.class_summary) && data.class_summary.length > 0 && (
             <div className="card overflow-hidden" data-testid="class-summary-card">
-              <div className="card-header text-xs font-bold">{zh ? "舰种表现总览" : "Ship Class Breakdown"}</div>
-              <table className="w-full text-xs">
-                <thead className="text-[10.5px] text-[var(--text-muted)] border-b border-[var(--border-color)] bg-[var(--bg-subtle)]">
+              <div className="card-header text-[12px] font-semibold">{zh ? "舰种表现" : "Ship Classes"}</div>
+              <table className="w-full text-[12px]">
+                <thead className="text-[11px] text-[var(--text-muted)] border-b border-[var(--border-color)]">
                   <tr>
-                    <th className="text-left font-semibold px-3 py-2">{zh ? "舰种" : "Class"}</th>
-                    <th className="text-right font-semibold px-3 py-2">{zh ? "场次" : "Battles"}</th>
-                    <th className="text-right font-semibold px-3 py-2">{zh ? "胜率" : "WR"}</th>
-                    <th className="text-right font-semibold px-3 py-2">{zh ? "场均伤害" : "Avg DMG"}</th>
-                    <th className="text-right font-semibold px-3 py-2">{zh ? "评分 (0–10)" : "Impact 0–10"}</th>
-                    <th className="text-right font-semibold px-3 py-2">{zh ? "均权 PR" : "Ship-Norm PR"}</th>
-                    <th className="text-right font-semibold px-3 py-2">{zh ? "经典 PR (WN)" : "Classic PR (WN)"}</th>
+                    <th className="text-left font-medium px-3 py-2">{zh ? "舰种" : "Class"}</th>
+                    <th className="text-right font-medium px-3 py-2">{zh ? "场次" : "Battles"}</th>
+                    <th className="text-right font-medium px-3 py-2">{zh ? "胜率" : "WR"}</th>
+                    <th className="text-right font-medium px-3 py-2">{zh ? "场均" : "Avg DMG"}</th>
+                    <th className="text-right font-medium px-3 py-2">{zh ? "评分" : "Impact"}</th>
+                    <th className="text-right font-medium px-3 py-2">{zh ? "均权 PR" : "Ship-Norm"}</th>
+                    <th className="text-right font-medium px-3 py-2">{zh ? "经典 PR" : "Classic"}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-color)]">
@@ -1178,7 +1163,6 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                     const clsMeta = SHIP_CLASS_DISPLAY[c?.ship_type] ?? {
                       zh: fmt(c?.ship_type),
                       en: fmt(c?.ship_type),
-                      dot: "#64748b",
                     };
                     const cShipNorm =
                       typeof c?.ship_norm_pr === "number" && c.ship_norm_pr > 0 ? Math.round(c.ship_norm_pr) : null;
@@ -1187,40 +1171,26 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                     const cRatingCol = ratingTierColor(cRating, c?.impact_rating_color);
                     return (
                       <tr key={c?.ship_type ?? idx} className="row-hover">
-                        <td className="px-3 py-2 font-semibold">
-                          <span className="inline-flex items-center gap-1.5">
-                            <span className="w-2 h-2 rounded-sm shrink-0" style={{ background: clsMeta.dot }} />
-                            {zh ? clsMeta.zh : clsMeta.en}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 text-right tnum">{fmtNum(c?.battles)}</td>
+                        <td className="px-3 py-2 font-medium">{zh ? clsMeta.zh : clsMeta.en}</td>
+                        <td className="px-3 py-2 text-right num">{fmtNum(c?.battles)}</td>
                         <td
-                          className="px-3 py-2 text-right font-bold tnum"
+                          className="px-3 py-2 text-right font-semibold num"
                           style={{ color: c?.win_rate_color || winRateColor(c?.win_rate) }}
                         >
                           {pct(c?.win_rate)}
                         </td>
-                        <td className="px-3 py-2 text-right tnum">{fmtNum(c?.avg_damage)}</td>
-                        <td className="px-3 py-2 text-right tnum">
-                          {cRating !== null ? (
-                            <span
-                              className="inline-block min-w-[38px] px-1.5 py-0.5 rounded-md text-center text-[11px] font-bold text-white"
-                              style={{ background: cRatingCol }}
-                            >
-                              {cRating.toFixed(1)}
-                            </span>
-                          ) : (
-                            DASH
-                          )}
+                        <td className="px-3 py-2 text-right num">{fmtNum(c?.avg_damage)}</td>
+                        <td className="px-3 py-2 text-right font-semibold num" style={{ color: cRatingCol }}>
+                          {cRating !== null ? cRating.toFixed(1) : DASH}
                         </td>
                         <td
-                          className="px-3 py-2 text-right font-bold tnum"
+                          className="px-3 py-2 text-right font-semibold num"
                           style={{ color: c?.ship_norm_pr_color || prColor(cShipNorm ?? cClassic) }}
                         >
                           {cShipNorm !== null ? fmtNum(cShipNorm) : fmt(c?.pr)}
                         </td>
                         <td
-                          className="px-3 py-2 text-right font-bold tnum"
+                          className="px-3 py-2 text-right font-semibold num"
                           style={{ color: c?.pr_color || prColor(cClassic) }}
                         >
                           {fmt(c?.pr)}
@@ -1242,7 +1212,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
 
       {/* Single Ship */}
       {tab === "ship" && data && (
-        <div className="card rounded-2xl p-5 space-y-4" data-testid="ship-result">
+        <div className="card p-4 space-y-4" data-testid="ship-result">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <div className="text-lg font-bold tracking-tight flex items-center gap-2">
@@ -1281,7 +1251,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                   )}
                   <div className="text-right">
                     <div
-                      className="text-2xl font-extrabold"
+                      className="text-[22px] font-bold"
                       style={{ color: data.pvp?.pr_color || prColor(sClassicPr) }}
                     >
                       {fmt(sClassicPr)} {sImpactPr !== null ? (zh ? "经典PR" : "WN PR") : "PR"}
@@ -1531,8 +1501,8 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                           )}
                           {rRating !== null && (
                             <span
-                              className="inline-block min-w-[36px] px-1.5 py-0.5 rounded-md text-center text-[11px] font-bold text-white"
-                              style={{ background: rRatingCol }}
+                              className="font-semibold num"
+                              style={{ color: rRatingCol }}
                               title={zh ? "实战评分 (0–10)" : "Impact Rating (0–10)"}
                             >
                               {rRating.toFixed(1)}

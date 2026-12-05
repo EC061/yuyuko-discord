@@ -46,6 +46,35 @@ describe("Festive math & cross-language parity with Python engine.py", () => {
     expect(res.summary.golden_gifts.p50).toBe(4);
   });
 
+  it("matches Python simulate_containers bit-for-bit with initialDoubloons, reinvestment, pool completion & duplicate steel", () => {
+    const allSantaSorted = [...POOL_SHIP_IDS.common, ...POOL_SHIP_IDS.uncommon, ...POOL_SHIP_IDS.rare].sort((a, b) => a - b);
+    const res = runSimulationLocal({
+      seasonId: "15.11",
+      containers: CONTAINERS,
+      goldenContainer: GOLDEN,
+      poolShipIds: POOL_SHIP_IDS,
+      ownedShipIds: allSantaSorted.slice(0, 120),
+      wishlistShipIds: [],
+      boxCounts: { santas_ultra_gift: 0, santas_mega_gift: 120, santas_gift: 0 },
+      pityCounters: {},
+      reinvestDoubloons: true,
+      reinvestContainer: "santas_mega_gift",
+      initialDoubloons: 1100,
+      trials: 300,
+      seed: 77,
+    });
+    expect(res.initial_doubloons).toBe(1100);
+    expect(res.summary.total_ships.mean).toBe(21.61);
+    expect(res.summary.duplicate_santa_ships?.mean).toBe(1.3);
+    expect(res.summary.steel.mean).toBe(5455);
+    expect(res.summary.steel_from_duplicates?.mean).toBe(1625);
+    expect(res.summary.doubloons.mean).toBe(808.333);
+    expect(res.summary.doubloons_gross?.mean).toBe(16516.667);
+    expect(res.summary.doubloons_spent?.mean).toBe(16808.333);
+    expect(res.summary.reinvested_boxes.mean).toBe(15.423);
+    expect(res.pool_completion).toEqual({ santa_cleared_prob: 0.52, golden_cleared_prob: 0.00333, bf_owned_prob: 0 });
+  });
+
   it("matches Python quantile rounding & trial-budget clamping on edge cases", () => {
     const qRes = runSimulationLocal({
       seasonId: "15.11",

@@ -28,6 +28,7 @@ from wows_bot.db.repository import Repository
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
 from wows_bot.services.festive.service import FestiveService
+from wows_bot.services.llm_summary import LLMSummaryService
 from wows_bot.services.queries import QueryService
 from wows_bot.services.radar import RadarService
 from wows_bot.services.renderer import CardRenderer
@@ -48,6 +49,7 @@ class ApiContainer:
     health_provider: Any = None
     wg_auth: WgAuthService | None = None
     festive: FestiveService | None = None
+    llm_summary: LLMSummaryService | None = None
 
 
 def get_container(request: Request) -> ApiContainer:
@@ -109,8 +111,10 @@ def get_admin_account(
 
 
 DEFAULT_MAX_BODY_BYTES = 64 * 1024
+REPLAY_TIMELINE_MAX_BODY_BYTES = 128 * 1024
 REPLAY_RESULTS_MAX_BODY_BYTES = 4 * 1024 * 1024
 _REPLAY_RESULTS_PATH_RE = re.compile(r"^/api/v1/radar/matches/[^/]+/replay-results/?$")
+_REPLAY_TIMELINE_PATH_RE = re.compile(r"^/api/v1/radar/matches/[^/]+/replay-timeline/?$")
 
 
 class _RequestBodyTooLarge(HTTPException):
@@ -139,6 +143,8 @@ class RequestBodyLimitMiddleware:
         path = str(scope.get("path", ""))
         if method == "POST" and _REPLAY_RESULTS_PATH_RE.match(path):
             return self.replay_results_max_bytes
+        if method == "POST" and _REPLAY_TIMELINE_PATH_RE.match(path):
+            return REPLAY_TIMELINE_MAX_BODY_BYTES
         return self.default_max_bytes
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -209,6 +215,7 @@ def create_api_app(container: ApiContainer) -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
+    from wows_bot.api.routes_admin import router as admin_router
     from wows_bot.api.routes_auth import router as auth_router
     from wows_bot.api.routes_festive import router as festive_router
     from wows_bot.api.routes_parity import router as parity_router
@@ -216,6 +223,7 @@ def create_api_app(container: ApiContainer) -> FastAPI:
     from wows_bot.api.routes_wg_auth import router as wg_auth_router
 
     app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(admin_router, prefix="/api/v1")
     app.include_router(parity_router, prefix="/api/v1")
     app.include_router(radar_router, prefix="/api/v1")
     app.include_router(wg_auth_router, prefix="/api/v1")

@@ -71,6 +71,7 @@ const DEFAULT_PERSISTED_STATE: PersistedFestiveState = {
     santas_gift: 0,
   },
   reinvestDoubloons: false,
+  planReinvestDoubloons: true,
   pityCounters: {
     santas_ultra_gift: 0,
     santas_mega_gift: 0,
@@ -656,6 +657,7 @@ export const FestiveView: React.FC<Props> = ({
                 <SantaPoolTab
                   lang={lang}
                   snapshot={snapshot}
+                  goldenPity={state.pityCounters.golden_gift ?? 0}
                   whatIfOwnedIds={state.whatIfOwnedIds}
                   wishlistIds={state.wishlistIds}
                   onToggleWhatIf={(sid) => {

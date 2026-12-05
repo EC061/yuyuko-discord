@@ -42,6 +42,7 @@ from wows_bot.services.replay_results import (
     BUNDLED_DIR,
     MAX_CONSTANTS_BYTES,
     MAX_FAILED_CACHE_ENTRIES,
+    MAX_PLAYER_HEALTH,
     NORMALIZATION_VERSION,
     V2_PLAYER_BACKFILL_FIELDS,
     ReplayConflictError,
@@ -191,7 +192,7 @@ async def test_constants_store_fetches_and_caches_new_build(tmp_path: Path) -> N
         data, used = await store.get(new_build)
         assert route.called
     assert used == new_build and "EXTRA" not in data
-    assert (tmp_path / f"{new_build}.json").exists()
+    assert (tmp_path / "v2" / f"{new_build}.json").exists()
 
 
 def _player_doc(row: dict[str, Any], *, team: str, is_self: bool, hidden: bool) -> dict[str, Any]:
@@ -265,8 +266,8 @@ def _match_doc(
     }
 
 
-def _build_api(tmp_path: Path) -> tuple[TestClient, ApiContainer, DatabaseManager]:
-    dbm = DatabaseManager(tmp_path / "replay_api.db").open()
+def _build_api(tmp_path: Path, *, compact_history: bool = False) -> tuple[TestClient, ApiContainer, DatabaseManager]:
+    dbm = DatabaseManager(tmp_path / "replay_api.db", compact_history=compact_history).open()
     repo = Repository(dbm)
     accounts = AccountsRepository(dbm)
     settings = Settings(
@@ -874,8 +875,9 @@ async def test_stage2_and_postgame_poll_preserve_replay_data(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> None:
-    client, container, dbm = _build_api(tmp_path)
+@pytest.mark.parametrize("compact_history", [False, True])
+async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path, compact_history: bool) -> None:
+    client, container, dbm = _build_api(tmp_path, compact_history=compact_history)
     try:
         raw = _raw()
         const = _constants()
@@ -984,8 +986,9 @@ async def test_enemy_owner_gets_no_earnings_in_http_and_ws(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_concurrent_squadmate_uploads_preserve_all_earnings(tmp_path: Path) -> None:
-    dbm = DatabaseManager(tmp_path / "concurrent.db").open()
+@pytest.mark.parametrize("compact_history", [False, True])
+async def test_concurrent_squadmate_uploads_preserve_all_earnings(tmp_path: Path, compact_history: bool) -> None:
+    dbm = DatabaseManager(tmp_path / "concurrent.db", compact_history=compact_history).open()
     repo = Repository(dbm)
     accounts = AccountsRepository(dbm)
     radar = RadarService(
@@ -1459,7 +1462,7 @@ def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
 
 def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
     out = normalize_results(_raw(), _constants())
-    assert out["normalization_version"] == NORMALIZATION_VERSION == 4
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 5
     by_id = {p["account_db_id"]: p for p in out["players"]}
 
     me = by_id[out["uploader_account_db_id"]]
@@ -1494,6 +1497,7 @@ def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
         "pve_operation_id": 0,
         "event_operation_id": 0,
         "win_type_id": 13,
+        "finish_reason": "TIMEOUT",
         "team_objectives": team_obj,
     }
 
@@ -1567,18 +1571,182 @@ def test_v2_bounds_reject_forged_values(field: str, value: Any, error: str) -> N
         normalize_results(raw, _constants())
 
 
-def test_remained_hp_above_max_health_is_rejected() -> None:
-    raw = _raw()
+def test_remained_hp_buffed_overkill_and_strict_bounds() -> None:
     idx = _constants()["CLIENT_PUBLIC_RESULTS_INDICES"]
-    row = raw["playersPublicInfo"][_row_key(raw, 1008)]
-    row[idx["remained_hp"]] = row[idx["max_health"]] + 1
-    with pytest.raises(ReplayResultsError, match="value_out_of_bounds:remained_hp"):
-        normalize_results(raw, _constants())
+
+    # 1. Above max_health (e.g. Arms Race HP buffs) is accepted and suppresses healed_hp_min
+    raw_buff = _raw()
+    row_buff = raw_buff["playersPublicInfo"][_row_key(raw_buff, 1008)]
+    buffed_hp = int(row_buff[idx["max_health"]]) + 15_000
+    row_buff[idx["remained_hp"]] = buffed_hp
+    out_buff = normalize_results(raw_buff, _constants())
+    p_buff = next(p for p in out_buff["players"] if p["account_db_id"] == 1008)
+    assert p_buff["remained_hp"] == buffed_hp
+    assert p_buff["healed_hp_min"] is None
+
+    # Exact MAX_PLAYER_HEALTH boundary is accepted (healed_hp_min suppressed since > max_health)
+    raw_max = _raw()
+    raw_max["playersPublicInfo"][_row_key(raw_max, 1008)][idx["remained_hp"]] = MAX_PLAYER_HEALTH
+    out_max = normalize_results(raw_max, _constants())
+    p_max = next(p for p in out_max["players"] if p["account_db_id"] == 1008)
+    assert p_max["remained_hp"] == MAX_PLAYER_HEALTH
+    assert p_max["healed_hp_min"] is None
+
+    # Fractional HP slightly above max_health (rounds down to max_health) still suppresses healed_hp_min
+    raw_frac = _raw()
+    row_frac = raw_frac["playersPublicInfo"][_row_key(raw_frac, 1008)]
+    max_hp_val = int(row_frac[idx["max_health"]])
+    row_frac[idx["remained_hp"]] = max_hp_val + 0.25
+    out_frac = normalize_results(raw_frac, _constants())
+    p_frac = next(p for p in out_frac["players"] if p["account_db_id"] == 1008)
+    assert p_frac["remained_hp"] == max_hp_val
+    assert p_frac["healed_hp_min"] is None
+
+    # 2. Negative overkill remained_hp is clamped to 0 and suppresses healed_hp_min
+    for neg_val in (-1, -1500, -0.4, -MAX_PLAYER_HEALTH):
+        raw_neg = _raw()
+        raw_neg["playersPublicInfo"][_row_key(raw_neg, 1008)][idx["remained_hp"]] = neg_val
+        out_neg = normalize_results(raw_neg, _constants())
+        p_neg = next(p for p in out_neg["players"] if p["account_db_id"] == 1008)
+        assert p_neg["remained_hp"] == 0
+        assert p_neg["healed_hp_min"] is None
+
+    # 3. Published null normalizes to 0 and preserves ordinary healing estimate
+    raw_null = _raw()
+    raw_null["playersPublicInfo"][_row_key(raw_null, 1008)][idx["remained_hp"]] = None
+    out_null = normalize_results(raw_null, _constants())
+    p_null = next(p for p in out_null["players"] if p["account_db_id"] == 1008)
+    assert p_null["remained_hp"] == 0
+    assert p_null["healed_hp_min"] is not None
+
+    # 4. Strict pre-rounding bounds & type checks reject out-of-range / malformed values
+    for bad_val, err in (
+        (MAX_PLAYER_HEALTH + 0.4, "value_out_of_bounds:remained_hp"),
+        (-MAX_PLAYER_HEALTH - 0.4, "value_out_of_bounds:remained_hp"),
+        (MAX_PLAYER_HEALTH + 1, "value_out_of_bounds:remained_hp"),
+        (-MAX_PLAYER_HEALTH - 1, "value_out_of_bounds:remained_hp"),
+        (True, "invalid_number:remained_hp"),
+        ("100", "invalid_number:remained_hp"),
+        (float("nan"), "non_finite_number:remained_hp"),
+        (float("inf"), "non_finite_number:remained_hp"),
+        (float("-inf"), "non_finite_number:remained_hp"),
+    ):
+        raw_bad = _raw()
+        raw_bad["playersPublicInfo"][_row_key(raw_bad, 1008)][idx["remained_hp"]] = bad_val
+        with pytest.raises(ReplayResultsError, match=err):
+            normalize_results(raw_bad, _constants())
+
+    # 5. Fingerprint & merge semantics: clamped negative matches genuine 0, preserves healed_hp_min=None in both orders
+    raw_zero = _raw()
+    raw_zero["playersPublicInfo"][_row_key(raw_zero, 1008)][idx["remained_hp"]] = 0
+    raw_neg_match = _raw()
+    raw_neg_match["accountDBID"] = 1021
+    raw_neg_match["playersPublicInfo"][_row_key(raw_neg_match, 1008)][idx["remained_hp"]] = -250
+    norm_zero = normalize_results(raw_zero, _constants())
+    norm_neg = normalize_results(raw_neg_match, _constants())
+    assert next(p for p in norm_zero["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is not None
+    assert next(p for p in norm_neg["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    merged_ok = merge_results(norm_zero, norm_neg)
+    assert merged_ok["uploader_account_db_ids"] == [1015, 1021]
+    assert next(p for p in merged_ok["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    merged_rev = merge_results(norm_neg, norm_zero)
+    assert merged_rev["uploader_account_db_ids"] == [1015, 1021]
+    assert next(p for p in merged_rev["players"] if p["account_db_id"] == 1008)["healed_hp_min"] is None
+
+    # Same-version v5 merge still backfills other v5 fields (e.g. killer_weapon, received_module_crits)
+    sparse_v5 = copy.deepcopy(norm_neg)
+    rich_v5 = copy.deepcopy(norm_zero)
+    p_sparse = next(p for p in sparse_v5["players"] if p["account_db_id"] == 1008)
+    p_rich = next(p for p in rich_v5["players"] if p["account_db_id"] == 1008)
+    p_sparse["killer_weapon"] = None
+    p_sparse["received_module_crits"] = {}
+    p_rich["killer_weapon"] = "AP_SHELL"
+    p_rich["received_module_crits"] = {"crits_engine": 2}
+    merged_v5 = merge_results(sparse_v5, rich_v5)
+    p_merged = next(p for p in merged_v5["players"] if p["account_db_id"] == 1008)
+    assert p_merged["killer_weapon"] == "AP_SHELL"
+    assert p_merged["received_module_crits"] == {"crits_engine": 2}
+    assert p_merged["healed_hp_min"] is None
+
+    raw_diff_hp = _raw()
+    raw_diff_hp["accountDBID"] = 1021
+    raw_diff_hp["playersPublicInfo"][_row_key(raw_diff_hp, 1008)][idx["remained_hp"]] = buffed_hp
+    with pytest.raises(ReplayConflictError, match="replay_public_results_conflict"):
+        merge_results(
+            normalize_results(raw_zero, _constants()),
+            normalize_results(raw_diff_hp, _constants()),
+        )
+
     # Within rounding slack raw_xp may sit marginally above xp; exactly equal is always fine.
     ok = _raw()
     ok_row = ok["playersPublicInfo"][_row_key(ok, 1000)]
     ok_row[idx["raw_exp"]] = ok_row[idx["exp"]] + 2
     normalize_results(ok, _constants())
+
+
+def test_private_earnings_computes_net_credits_and_total_ship_xp() -> None:
+    const = _constants()
+    pidx = const["PLAYER_PRIVATE_RESULTS_INDICES"]
+    iidx = const["INIT_ECONOMICS_INDICES"]
+    cidx = const["COMMON_ECONOMICS_INDICES"]
+    sidx = const["SUBTOTAL_ECONOMICS_INDICES"]
+
+    def _build_raw(premium_type: int, base_credits: int = 308_582, repair: int = 54_000, ammo: int = 50_955) -> dict[str, Any]:
+        raw = _raw()
+        pdl: list[Any] = [None] * (max(pidx.values()) + 1)
+        pdl[pidx["premium_type"]] = premium_type
+
+        init = [0] * (max(iidx.values()) + 1)
+        init[iidx["credits"]] = base_credits
+        init[iidx["exp"]] = 1_876
+        pdl[pidx["init_economics"]] = init
+
+        com: list[Any] = [0] * (max(cidx.values()) + 1)
+        com[cidx["credits_enabled"]] = True
+        com[cidx["exp_enabled"]] = True
+        com[cidx["ship_service_enabled"]] = True
+        com[cidx["wows_premium_credits_factor"]] = 1.5
+        com[cidx["premium_credits_factor"]] = 1.5
+        com[cidx["wows_premium_exp_factor"]] = 1.65
+        com[cidx["premium_exp_factor"]] = 1.5
+        com[cidx["auto_repair_credits"]] = repair
+        com[cidx["auto_repair_factor"]] = 0.9
+        com[cidx["auto_load_credits"]] = ammo
+        pdl[pidx["common_economics"]] = com
+
+        sub: list[Any] = [{"base": [], "mod": [], "sse": []} for _ in range(max(sidx.values()) + 1)]
+        sub[sidx["credits"]] = {
+            "base": [["ECON_PACK", 0.1, True, 0]],
+            "mod": [["BOOSTER_320", 3.2, True, 0], ["UNAPPLIED", 1.0, False, 0]],
+            "sse": [],
+        }
+        sub[sidx["ship_exp"]] = {
+            "base": [["FIRST_WIN", 0.5, True, 0], ["CLAN_SUPPLY_BONUS", 0.03, True, 0]],
+            "mod": [["XP_BOOST", 2.0, True, 0]],
+            "sse": [],
+        }
+        pdl[pidx["subtotal_economics"]] = sub
+        raw["privateDataList"] = pdl
+        return raw
+
+    # WoWS Premium (type 2): 308,582 * 1.5 = 462,873; +320% (1,481,194) +10% (46,288) - 104,955 = 1,885,400
+    out_prem = normalize_results(_build_raw(premium_type=2), const)
+    priv_prem = out_prem["private"][str(out_prem["uploader_account_db_id"])]
+    assert priv_prem["credits"] == 1_885_400
+    # Ship XP: round(1876 * 1.65) = 3095; +50% (1548) +3% (93) +200% (6190) = 10,926
+    assert priv_prem["xp"] == 10_926
+
+    # Standard account (type 0): 308,582 + 987,463 + 30,859 - 104,955 = 1,221,949
+    out_std = normalize_results(_build_raw(premium_type=0), const)
+    priv_std = out_std["private"][str(out_std["uploader_account_db_id"])]
+    assert priv_std["credits"] == 1_221_949
+
+    # Net negative credits (high service costs with low earnings) are preserved without error
+    out_neg = normalize_results(_build_raw(premium_type=0, base_credits=10_000, repair=135_000, ammo=25_000), const)
+    priv_neg = out_neg["private"][str(out_neg["uploader_account_db_id"])]
+    assert priv_neg["credits"] < 0
 
 
 def _as_v1(results: dict[str, Any]) -> dict[str, Any]:
@@ -1807,6 +1975,136 @@ def test_late_replay_attachment_upgrades_completed_wg_summary_and_is_idempotent(
         )
         assert r_map.status_code == 422
         assert r_map.json()["detail"] == "replay_results_rejected:map_mismatch"
+    finally:
+        dbm.close()
+
+
+def test_reupload_same_replay_regenerates_stale_private_earnings(tmp_path: Path) -> None:
+    """Explicit re-parse: re-POSTing the same replay recomputes stale (pre-fix) net credits / total XP."""
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        raw["arenaUniqueID"] = 777001
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        hidden_name = next(r["name"] for r in rows if r["team_id"] != uploader["team_id"])
+        acc = container.accounts.create_email_account(
+            email="regen@example.com",
+            password_hash="h",
+            display_name="Regen",
+            is_approved=True,
+            email_verified=True,
+        )
+        container.repo.bind_account(
+            discord_user_id=acc.binding_owner_id,
+            realm="na",
+            account_id=uploader["account_db_id"],
+            nickname=uploader["name"],
+        )
+        token = container.auth.issue_access_token(acc)
+        doc = _match_doc(acc.id, "m_regen", uploader, rows, hidden_name, status="completed")
+        container.accounts.save_live_match(doc)
+        headers = {"Authorization": f"Bearer {token}"}
+        payload = {
+            "client_version": CLIENT_VERSION,
+            "results_json": json.dumps(raw),
+            "arena_unique_id": str(raw["arenaUniqueID"]),
+            "source": "manual",
+        }
+        r1 = client.post("/api/v1/radar/matches/m_regen/replay-results", json=payload, headers=headers)
+        assert r1.status_code == 200, r1.text
+        self1 = next(p for p in r1.json()["match"]["players"] if p.get("is_self"))
+        fresh_credits, fresh_xp = self1["earned_credits"], self1["earned_xp"]
+        assert fresh_credits is not None and fresh_xp is not None
+
+        # Simulate values stored by an older (pre-fix) server: stale shared cache + stale owner match.
+        stale_credits, stale_xp = 123, 45
+        rkey = match_roster_key(container.accounts.get_live_match_for_owner("m_regen", acc.id))
+        stored = container.accounts.get_replay_results(rkey, arena_unique_id=777001)
+        upl_key = str(uploader["account_db_id"])
+        assert stored and upl_key in stored.get("private", {})
+        stored["private"][upl_key] = {"credits": stale_credits, "xp": stale_xp}
+        container.accounts.save_replay_results(
+            rkey,
+            realm="na",
+            arena_unique_id=777001,
+            game_build=0,
+            constants_build=0,
+            results=stored,
+            match_started_at=doc["started_at"],
+        )
+        live = container.accounts.get_live_match_for_owner("m_regen", acc.id)
+        for p in live["players"]:
+            if p.get("is_self"):
+                p["earned_credits"], p["earned_xp"] = stale_credits, stale_xp
+        container.accounts.save_live_match(live)
+        seeded = container.accounts.get_replay_results(rkey, arena_unique_id=777001)["private"][upl_key]
+        assert (seeded["credits"], seeded["xp"]) == (stale_credits, stale_xp)
+
+        r2 = client.post("/api/v1/radar/matches/m_regen/replay-results", json=payload, headers=headers)
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["attachment"]["state"] == "applied"
+        self2 = next(p for p in r2.json()["match"]["players"] if p.get("is_self"))
+        assert (self2["earned_credits"], self2["earned_xp"]) == (fresh_credits, fresh_xp)
+        persisted = next(
+            p for p in container.accounts.get_live_match_for_owner("m_regen", acc.id)["players"] if p.get("is_self")
+        )
+        assert (persisted["earned_credits"], persisted["earned_xp"]) == (fresh_credits, fresh_xp)
+        cache = container.accounts.get_replay_results(rkey, arena_unique_id=777001)
+        upl_cache = cache["private"][upl_key]
+        assert (upl_cache["credits"], upl_cache["xp"]) == (fresh_credits, fresh_xp)
+
+        r3 = client.post("/api/v1/radar/matches/m_regen/replay-results", json=payload, headers=headers)
+        assert r3.status_code == 200, r3.text
+        assert r3.json()["attachment"]["state"] == "already_applied"
+
+        # History rail exposes the self rating (exact/diluted only), gated together with its color.
+        listing = client.get("/api/v1/radar/matches", headers=headers).json()["matches"]
+        item = next(m for m in listing if m["id"] == "m_regen")
+        assert isinstance(item["self_actual_rating"], float)
+        assert item["self_actual_color"] == persisted.get("actual_color")
+    finally:
+        dbm.close()
+
+
+def test_list_matches_self_rating_null_unless_displayable(tmp_path: Path) -> None:
+    client, container, dbm = _build_api(tmp_path)
+    try:
+        raw = _raw()
+        rows = normalize_results(raw, _constants())["players"]
+        uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+        hidden_name = next(r["name"] for r in rows if r["team_id"] != uploader["team_id"])
+        acc = container.accounts.create_email_account(
+            email="rate@example.com",
+            password_hash="h",
+            display_name="Rate",
+            is_approved=True,
+            email_verified=True,
+        )
+        token = container.auth.issue_access_token(acc)
+        headers = {"Authorization": f"Bearer {token}"}
+        cases = (
+            ("m_zero", "exact", 0.0),
+            ("m_dil", "diluted", 6.4),
+            ("m_unres", "unresolved", 6.0),
+            ("m_bool", "exact", True),
+            ("m_nan", "exact", float("nan")),
+            ("m_inf", "exact", float("inf")),
+            ("m_huge", "exact", 10**400),
+        )
+        for mid, status, rating in cases:
+            d = _match_doc(acc.id, mid, uploader, rows, hidden_name, status="completed")
+            for p in d["players"]:
+                if p.get("is_self"):
+                    p["post_status"], p["actual_rating"], p["actual_color"] = status, rating, "#abc"
+            container.accounts.save_live_match(d)
+        listing = {m["id"]: m for m in client.get("/api/v1/radar/matches", headers=headers).json()["matches"]}
+        assert listing["m_zero"]["self_actual_rating"] == 0.0
+        assert listing["m_zero"]["self_actual_color"] == "#abc"
+        assert listing["m_dil"]["self_actual_rating"] == 6.4
+        for mid in ("m_unres", "m_bool", "m_nan", "m_inf", "m_huge"):
+            assert listing[mid]["self_actual_rating"] is None, mid
+            assert listing[mid]["self_actual_color"] is None, mid
     finally:
         dbm.close()
 
@@ -2205,3 +2503,73 @@ def test_replay_unavailable_solo_and_teammate_coordination(tmp_path: Path) -> No
         assert wait_notifs[0]["pending_teammate_count"] == 0
     finally:
         dbm.close()
+
+
+def test_self_only_breakdown_requires_owner_bound_replay_account() -> None:
+    from wows_bot.services.radar import serialize_match_for_client
+
+    raw = _raw()
+    norm = normalize_results(raw, _constants())
+    rows = norm["players"]
+    uploader = next(r for r in rows if r["account_db_id"] == raw["accountDBID"])
+    mate = next(r for r in rows if r["team_id"] == uploader["team_id"] and r is not uploader)
+    bd = {"premium_type": 2, "credits": {"net": 1}}
+    norm["private"][str(uploader["account_db_id"])].update({"breakdown": bd, "free_xp": 300})
+    norm["private"][str(mate["account_db_id"])] = {"credits": 5, "xp": 6, "free_xp": 7, "breakdown": {"premium_type": 1}}
+
+    # Owner bound to uploader, doc correctly marks uploader as self -> breakdown on that row only.
+    doc = _match_doc("owner_u", "m_ok", uploader, rows, "")
+    apply_replay_results(doc, norm, expected_map={}, ships_meta={}, pop_baselines=None,
+                         owner_exclusive_account_ids={uploader["account_db_id"]})
+    me = next(p for p in doc["players"] if p["is_self"])
+    assert me["earned_breakdown"] == bd and me["earned_free_xp"] == 300
+    out = serialize_match_for_client(doc)
+    assert sum(1 for p in out["players"] if "earned_breakdown" in p) == 1
+
+    # Client roster wrongly marks the teammate as self: the teammate's premium/booster detail never projects.
+    forged = _match_doc("owner_u", "m_forged_self", mate, rows, "")
+    apply_replay_results(forged, norm, expected_map={}, ships_meta={}, pop_baselines=None,
+                         owner_exclusive_account_ids={uploader["account_db_id"]})
+    assert all("earned_breakdown" not in p and "earned_free_xp" not in p for p in forged["players"])
+
+    # A later merge without detail clears the stale projection.
+    norm2 = copy.deepcopy(norm)
+    norm2["private"][str(uploader["account_db_id"])].pop("breakdown")
+    apply_replay_results(doc, norm2, expected_map={}, ships_meta={}, pop_baselines=None,
+                         owner_exclusive_account_ids={uploader["account_db_id"]})
+    me = next(p for p in doc["players"] if p["is_self"])
+    assert "earned_breakdown" not in me
+
+
+def test_null_objective_columns_never_prove_a_capture_less_lobby() -> None:
+    from wows_bot.services.rating import compute_match_xp_context
+
+    consts = _constants()
+    idx = consts["CLIENT_PUBLIC_RESULTS_INDICES"]
+
+    def lobby_zero(mutate) -> bool | None:
+        raw = _raw()
+        for row in raw["playersPublicInfo"].values():
+            mutate(row)
+        out = normalize_results(raw, consts)
+        return compute_match_xp_context(out["players"], duration_sec=900)["lobby_objective_zero"]
+
+    def zero_all(row: list) -> None:
+        for f in ("cp_capture_points", "cp_dropped_points", "capture_points", "dropped_capture_points"):
+            if f in idx:
+                row[idx[f]] = 0
+
+    def null_cp(row: list) -> None:
+        zero_all(row)
+        row[idx["cp_capture_points"]] = None
+        row[idx["cp_dropped_points"]] = None
+
+    assert lobby_zero(zero_all) is True
+    assert lobby_zero(null_cp) is None
+    # Real data in the fixture has captures.
+    assert lobby_zero(lambda row: None) is False
+    # Nulls still normalise to 0.0, so stored public fingerprints are unchanged.
+    raw = _raw()
+    for row in raw["playersPublicInfo"].values():
+        null_cp(row)
+    assert all(p["cp_capture_points"] == 0.0 and p["cp_objectives_null"] for p in normalize_results(raw, consts)["players"])

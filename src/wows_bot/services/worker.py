@@ -1,4 +1,4 @@
-"""Supervised background Honker queue workers, heartbeat, and retention pruning."""
+"""Supervised background Honker queue workers, heartbeat, and credential cleanup."""
 
 from __future__ import annotations
 
@@ -109,15 +109,23 @@ class WorkerRunner:
         while not self._stop.is_set():
             try:
                 await self.poller.sync_reference_data()
-                await asyncio.to_thread(self.repo.prune_old_data)
                 if self.accounts_repo is not None:
-                    await asyncio.to_thread(self.accounts_repo.prune_account_tables)
+                    await asyncio.to_thread(self.accounts_repo.prune_expired_credentials)
             except Exception as exc:
-                logger.warning("Reference data sync / prune failed: {}", exc)
+                logger.warning("Reference data sync or credential cleanup failed: {}", exc)
             try:
-                await asyncio.to_thread(self.repo.recompute_rating_baselines_from_scores)
+                await asyncio.to_thread(
+                    self.repo.recompute_rating_baselines_from_scores,
+                    since_ts=int(time.time()) - 180 * 86400,
+                )
             except Exception as exc:
                 logger.warning("Rating baseline refresh failed: {}", exc)
+            try:
+                pruned = await asyncio.to_thread(self.repo.prune_daily_snapshots)
+                if pruned:
+                    logger.info("Pruned {} daily snapshots past retention", pruned)
+            except Exception as exc:
+                logger.warning("Daily snapshot pruning failed: {}", exc)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=6 * 3600)
             except TimeoutError:

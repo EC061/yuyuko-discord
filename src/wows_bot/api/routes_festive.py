@@ -121,6 +121,7 @@ class SimulateRequest(BaseModel):
     pity_counters: dict[str, int] = Field(default_factory=dict)
     reinvest_doubloons: bool = False
     reinvest_container: Literal["santas_mega_gift", "santas_gift"] = "santas_mega_gift"
+    initial_doubloons: int = Field(default=0, ge=0, le=50_000_000)
     trials: int = Field(default=5000, ge=100, le=10000)
     seed: int = Field(default=20261201, ge=0, le=2_147_483_647)
 
@@ -240,6 +241,7 @@ async def festive_simulate(
             pity_counters=body.pity_counters,
             reinvest_doubloons=body.reinvest_doubloons,
             reinvest_container=body.reinvest_container,
+            initial_doubloons=body.initial_doubloons,
             trials=body.trials,
             seed=body.seed,
         )

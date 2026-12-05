@@ -18,6 +18,7 @@ from wows_bot.db.repository import AccountAlreadyBoundError, Repository, ShipMet
 from wows_bot.i18n import I18n
 from wows_bot.services.festive.service import FestiveService
 from wows_bot.services.queries import (
+    RECENT_MAX_DAYS,
     AmbiguousShipError,
     HiddenProfileError,
     QueryNotFoundError,
@@ -604,7 +605,7 @@ class WoWSDiscordBot(discord.Client):
             days = 7
             remaining_toks = list(rest)
             if remaining_toks and remaining_toks[-1].isdigit():
-                days = max(1, min(90, int(remaining_toks.pop())))
+                days = max(1, min(RECENT_MAX_DAYS, int(remaining_toks.pop())))
             resolved = await self._resolve_target_account(remaining_toks, read_target_uid, lang)
             if isinstance(resolved, str):
                 await self._safe_reply(message, resolved)

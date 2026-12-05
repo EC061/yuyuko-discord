@@ -12,16 +12,16 @@ const NOW = new Date(2026, 10, 29, 15, 30); // 2026-11-29 local
 
 describe("recentRange", () => {
   it("offers the expected presets", () => {
-    expect([...RECENT_PRESET_DAYS]).toEqual([1, 3, 7, 14, 30, 60, 90, 180, 365]);
+    expect([...RECENT_PRESET_DAYS]).toEqual([1, 3, 7, 14, 30]);
   });
 
   it("formats today as a local YYYY-MM-DD", () => {
     expect(todayIsoDate(NOW)).toBe("2026-11-29");
   });
 
-  it("clamps custom day input to 1..365", () => {
+  it("clamps custom day input to 1..60", () => {
     expect(clampRecentDays("0")).toBe(1);
-    expect(clampRecentDays("999")).toBe(365);
+    expect(clampRecentDays("999")).toBe(60);
     expect(clampRecentDays("45.6")).toBe(46);
     expect(clampRecentDays("")).toBeNull();
     expect(clampRecentDays("abc")).toBeNull();
@@ -30,6 +30,8 @@ describe("recentRange", () => {
   it("computes whole days since a date and rejects future / too-old / malformed dates", () => {
     expect(daysSinceDate("2026-11-29", NOW)).toBe(0);
     expect(daysSinceDate("2026-11-22", NOW)).toBe(7);
+    expect(daysSinceDate("2026-09-30", NOW)).toBe(60);
+    expect(daysSinceDate("2026-09-29", NOW)).toBeNull();
     expect(daysSinceDate("2026-11-30", NOW)).toBeNull();
     expect(daysSinceDate("2024-01-01", NOW)).toBeNull();
     expect(daysSinceDate("2026-02-30", NOW)).toBeNull();
@@ -39,7 +41,7 @@ describe("recentRange", () => {
   it("validates ranges", () => {
     expect(validateRecentRange({ mode: "preset", days: 7 }, NOW)).toBeNull();
     expect(validateRecentRange({ mode: "custom_days", days: 0 }, NOW)).toBe("invalid_days");
-    expect(validateRecentRange({ mode: "custom_days", days: 366 }, NOW)).toBe("invalid_days");
+    expect(validateRecentRange({ mode: "custom_days", days: 61 }, NOW)).toBe("invalid_days");
     expect(validateRecentRange({ mode: "custom_days", days: 1.5 }, NOW)).toBe("invalid_days");
     expect(validateRecentRange({ mode: "custom_date", sinceDate: "" }, NOW)).toBe("invalid_date");
     expect(validateRecentRange({ mode: "custom_date", sinceDate: "2026-12-01" }, NOW)).toBe("future_date");

@@ -14,12 +14,26 @@ describe("themes", () => {
     }
   });
 
-  it("keeps friendly and enemy distinct from each other and from the accent", () => {
-    for (const id of THEME_ORDER) {
-      for (const mode of ["light", "dark"] as const) {
+  it("keeps friendly and enemy distinct from each other and invariant across themes per mode", () => {
+    for (const mode of ["light", "dark"] as const) {
+      const baseFriendly = THEMES[THEME_ORDER[0]][mode].friendly;
+      const baseEnemy = THEMES[THEME_ORDER[0]][mode].enemy;
+      for (const id of THEME_ORDER) {
         const t = THEMES[id][mode];
+        expect(t.friendly).toBe(baseFriendly);
+        expect(t.enemy).toBe(baseEnemy);
         expect(t.friendly).not.toBe(t.enemy);
         expect(t.accent).not.toBe(t.enemy);
+      }
+    }
+  });
+
+  it("has distinct categorical chart series per theme and mode, never equal to danger", () => {
+    for (const theme of Object.values(THEMES)) {
+      for (const mode of ["light", "dark"] as const) {
+        const t = theme[mode];
+        expect(new Set(t.chartSeries.map((c) => c.toLowerCase())).size).toBe(t.chartSeries.length);
+        expect(t.chartSeries.map((c) => c.toLowerCase())).not.toContain(t.danger.toLowerCase());
       }
     }
   });

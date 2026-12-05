@@ -4,6 +4,9 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LiveMatch, MatchSummaryItem, RadarPlayer } from "../types";
 import { PostGameView } from "./PostGameView";
+import { lobbyHadNoObjectives, normalizeBreakdownFactors } from "./PlayerBreakdownDrawer";
+import { computeHistoryBounds } from "../lib/historyGroups";
+import type { HistoryArchive } from "../lib/useHistoryArchive";
 
 afterEach(() => {
   cleanup();
@@ -167,7 +170,8 @@ function makeHistory(match: LiveMatch): MatchSummaryItem[] {
       map_name: match.map_name,
       map_display_name: match.map_display_name,
       match_group: match.match_group,
-      started_at: match.started_at,
+      // History rows default to "today" so they sit in the always-open group.
+      started_at: Math.floor(Date.now() / 1000) - 60,
       ended_at: match.ended_at,
       status: match.status,
       outcome: match.outcome,
@@ -336,7 +340,11 @@ describe("PostGameView responsive boards", () => {
 
     const drawer = document.getElementById("postgame-history-drawer") as HTMLElement;
     expect(drawer).not.toBeNull();
-    fireEvent.click(within(drawer).getByRole("button"));
+    const rows = within(drawer)
+      .getAllByRole("button")
+      .filter((b) => !b.hasAttribute("aria-expanded"));
+    expect(rows).toHaveLength(1);
+    fireEvent.click(rows[0]);
     expect(onSelectMatch).toHaveBeenCalledWith("match-1");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
@@ -391,8 +399,72 @@ describe("PostGameView responsive boards", () => {
 });
 
 
-describe("PostGameView replay enrichment bar and history indicators", () => {
-  it("shows missing-replay badge and manual scan / pick buttons when replay data is absent", () => {
+describe("PostGameView replay action bar, single source header, and history indicators", () => {
+  it("renders a single source token and zero-free header for a 24/24 replay match", () => {
+    const match = makeMatch(true);
+    match.coverage = {
+      ...match.coverage,
+      total_humans: 24,
+      exact_count: 24,
+      diluted_count: 0,
+      hidden_count: 0,
+      pending_count: 0,
+      unresolved_count: 0,
+      coverage_pct: 100,
+    };
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const header = screen.getByTestId("postgame-match-header");
+    const text = header.textContent ?? "";
+    expect((text.match(/录像/g) || []).length).toBe(1);
+    expect(text).not.toContain("隐藏 0");
+    expect(text).not.toContain("等待 0");
+    expect(text).not.toContain("多局稀释");
+    expect(text).not.toContain("点击任意行");
+    expect(text).not.toContain("已补全回放数据");
+    expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
+  });
+
+  it("shows only non-zero coverage exceptions on API matches", () => {
+    const match = makeMatch(false);
+    match.coverage = {
+      ...match.coverage,
+      total_humans: 24,
+      exact_count: 22,
+      diluted_count: 0,
+      hidden_count: 2,
+      pending_count: 0,
+      unresolved_count: 0,
+      coverage_pct: 92,
+    };
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+
+    const header = screen.getByTestId("postgame-match-header");
+    const text = header.textContent ?? "";
+    expect(text).toContain("2 隐藏");
+    expect(text).not.toContain("等待 0");
+    expect(text).not.toContain("多局稀释 0");
+  });
+
+  it("shows missing-replay action bar and manual scan / pick buttons when replay data is absent", () => {
     const match = makeMatch(false);
     const onScan = vi.fn();
     const onPick = vi.fn();
@@ -411,16 +483,15 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
     );
 
     const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("缺少本地回放数据");
-    fireEvent.click(within(bar).getByText("扫描本地回放"));
+    expect(bar.textContent).toContain("无本局回放");
+    fireEvent.click(within(bar).getByText("扫描回放"));
     expect(onScan).toHaveBeenCalledWith(match);
-    fireEvent.click(within(bar).getByText("选择回放文件…"));
+    fireEvent.click(within(bar).getByText("选择文件…"));
     expect(onPick).toHaveBeenCalledWith(match);
   });
 
-  it("shows upgraded diff banner when replay attaches and allows dismissal", () => {
+  it("renders no duplicate upgraded banner once replay data is attached", () => {
     const match = makeMatch(true);
-    const onDismiss = vi.fn();
     render(
       <PostGameView
         lang="zh"
@@ -445,16 +516,11 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
             },
           },
         }}
-        onDismissUpgrade={onDismiss}
       />
     );
 
-    const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("已补全回放数据");
-    expect(bar.textContent).toContain("+隐藏破译 2");
-    expect(bar.textContent).toContain("+多局还原 3");
-    fireEvent.click(within(bar).getByLabelText("关闭提示"));
-    expect(onDismiss).toHaveBeenCalledWith(match.id);
+    expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
+    expect(screen.queryByText(/已补全回放数据/)).toBeNull();
   });
 
   it("shows sanitized validation code for validation_rejected and hides raw detail for corrupt_replay", () => {
@@ -592,12 +658,12 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
       />
     );
 
-    expect(screen.queryByText("缺回放")).toBeNull();
-    expect(screen.getAllByText("等队友回放").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("history-missing-dot-match-1")).toBeNull();
+    expect(screen.getAllByTestId("history-waiting-dot-match-1").length).toBeGreaterThan(0);
     const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("本机回放扫描已结束");
+    expect(bar.textContent).toContain("等待队友回放");
     expect(bar.textContent).toContain("kent5g");
-    expect(within(bar).queryByText("重新检查回放")).toBeNull();
+    expect(within(bar).queryByText("重新检查")).toBeNull();
     expect(screen.queryByText(/补全回放可解锁/)).toBeNull();
   });
 
@@ -629,11 +695,10 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
       />
     );
 
-    expect(screen.queryByText("No Replay")).toBeNull();
-    expect(screen.getAllByText("Ally replay…").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("history-missing-dot-match-1")).toBeNull();
+    expect(screen.getAllByTestId("history-waiting-dot-match-1").length).toBeGreaterThan(0);
     const bar = screen.getByTestId("replay-enrichment-bar");
-    expect(bar.textContent).toContain("Local replay scan concluded");
-    expect(bar.textContent).toContain("1 ally replay");
+    expect(bar.textContent).toContain("Waiting for 1 ally replay");
     expect(bar.textContent).not.toContain("()");
   });
 
@@ -661,8 +726,8 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
       />
     );
     expect(screen.queryByTestId("replay-enrichment-bar")).toBeNull();
-    expect(screen.queryByText("等队友回放")).toBeNull();
-    expect(screen.queryByText("缺回放")).toBeNull();
+    expect(screen.queryByTestId("history-waiting-dot-match-1")).toBeNull();
+    expect(screen.queryByTestId("history-missing-dot-match-1")).toBeNull();
 
     // v0.0.7 local-only concluded fallback without server coverage flags
     const v7Match = makeMatch(false);
@@ -700,5 +765,235 @@ describe("PostGameView replay enrichment bar and history indicators", () => {
       />
     );
     expect(screen.queryByText("补全个人银币/经验")).toBeNull();
+  });
+});
+
+describe("PostGameView history rating & replay regenerate", () => {
+  it("shows the self rating next to the outcome in the history rail", () => {
+    const match = makeMatch(true);
+    const history = makeHistory(match).map((h) => ({ ...h, self_actual_rating: 7.5, self_actual_color: "#0a0" }));
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={history}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+    const rating = screen.getAllByTestId(`history-rating-${match.id}`)[0];
+    expect(rating.textContent).toBe("7.5");
+    expect(rating.nextElementSibling?.textContent).toBe("胜");
+  });
+
+  it("hides the history rating when none is available", () => {
+    const match = makeMatch(true);
+    render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+      />
+    );
+    expect(screen.queryByTestId(`history-rating-${match.id}`)).toBeNull();
+  });
+
+  it("renders the re-parse button for replay-backed matches and reports its status", () => {
+    const match = makeMatch(true);
+    match.players = match.players.map((p) =>
+      p.is_self ? { ...p, earned_credits: 1_885_400, earned_xp: 1876 } : p
+    );
+    const onRegen = vi.fn();
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onScanReplay={vi.fn()}
+        onRegenerateFromReplay={onRegen}
+      />
+    );
+    const btn = screen.getByTestId("replay-regenerate-button");
+    expect(btn.textContent).toContain("重新解析");
+    fireEvent.click(btn);
+    expect(onRegen).toHaveBeenCalledWith(match);
+    expect(screen.getByTestId("replay-regenerate-status").textContent).toBe("");
+
+    const props = {
+      lang: "zh" as const,
+      match,
+      history: makeHistory(match),
+      onSelectMatch: vi.fn(),
+      onTriggerPoll: vi.fn(),
+      polling: false,
+      onRegenerateFromReplay: onRegen,
+    };
+    rerender(<PostGameView {...props} replayRegenStates={{ [match.id]: { status: "running" } }} />);
+    expect((screen.getByTestId("replay-regenerate-button") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("replay-regenerate-button").textContent).toContain("解析中");
+
+    rerender(
+      <PostGameView {...props} replayRegenStates={{ [match.id]: { status: "unchanged", at: Date.now() } }} />
+    );
+    expect(screen.getByTestId("replay-regenerate-status").textContent).toBe("已是最新");
+
+    rerender(
+      <PostGameView
+        {...props}
+        replayRegenStates={{ [match.id]: { status: "failed", at: Date.now(), code: "replay_not_found" } }}
+      />
+    );
+    expect(screen.getByTestId("replay-regenerate-status").textContent).toBe("未找到本地回放文件");
+  });
+
+  it("uses the attach-earnings label when own credits/XP are missing and hides without a replay", () => {
+    const match = makeMatch(true);
+    match.players = match.players.map((p) => (p.is_self ? { ...p, earned_credits: null, earned_xp: null } : p));
+    const { rerender } = render(
+      <PostGameView
+        lang="zh"
+        match={match}
+        history={makeHistory(match)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onScanReplay={vi.fn()}
+        onRegenerateFromReplay={vi.fn()}
+      />
+    );
+    expect(screen.getAllByText("补全个人银币/经验")).toHaveLength(1);
+    expect(screen.getByTestId("replay-regenerate-button").textContent).toContain("补全个人银币/经验");
+
+    const noReplay = makeMatch(false);
+    rerender(
+      <PostGameView
+        lang="zh"
+        match={noReplay}
+        history={makeHistory(noReplay)}
+        onSelectMatch={vi.fn()}
+        onTriggerPoll={vi.fn()}
+        polling={false}
+        onRegenerateFromReplay={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("replay-regenerate-button")).toBeNull();
+  });
+});
+
+describe("PostGameView grouped history rail", () => {
+  function makeArchive(overrides: Partial<HistoryArchive> = {}): HistoryArchive {
+    return {
+      bounds: computeHistoryBounds(),
+      groups: {},
+      open: new Set(),
+      counts: [3, 0, 2, 1, 1],
+      supported: true,
+      toggle: vi.fn(),
+      reveal: vi.fn(),
+      loadMore: vi.fn(),
+      ...overrides,
+    };
+  }
+
+  it("shows today expanded and the older groups folded with server counts", () => {
+    const match = makeMatch(true);
+    const archive = makeArchive();
+    render(
+      <PostGameView lang="zh" match={null} history={makeHistory(match)} archive={archive}
+        onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    const rail = screen.getAllByTestId("history-group-today")[0].parentElement as HTMLElement;
+    expect(within(rail).getAllByRole("button").filter((b) => !b.hasAttribute("aria-expanded"))).toHaveLength(1);
+    const week = within(rail).getByTestId("history-group-toggle-week");
+    expect(week.getAttribute("aria-expanded")).toBe("false");
+    expect(week.textContent).toContain("过去一周");
+    expect(week.textContent).toContain("1");
+    expect(within(rail).queryByTestId("history-group-toggle-year")).toBeNull(); // count 0 -> hidden
+    expect(within(rail).getByTestId("history-group-toggle-older").textContent).toContain("3");
+    fireEvent.click(week);
+    expect(archive.toggle).toHaveBeenCalledWith("week");
+    expect(screen.getAllByText("7").length).toBeGreaterThan(0); // header total = sum of counts
+  });
+
+  it("renders loaded archive rows inside an open group and pages with load more", () => {
+    const match = makeMatch(true);
+    const archive = makeArchive();
+    const old: MatchSummaryItem = {
+      ...makeHistory(match)[0],
+      id: "old-1",
+      started_at: archive.bounds.todayStart - 2 * 86400,
+      self_actual_rating: 6.4,
+    };
+    const opened = makeArchive({
+      open: new Set(["week"]),
+      groups: { week: { items: [old], loading: false, loaded: true, hasMore: true, error: false } },
+    });
+    const onSelect = vi.fn();
+    render(
+      <PostGameView lang="en" match={null} history={makeHistory(match)} archive={opened}
+        onSelectMatch={onSelect} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    const group = screen.getAllByTestId("history-group-week")[0];
+    fireEvent.click(within(group).getByTestId("history-rating-old-1"));
+    expect(onSelect).toHaveBeenCalledWith("old-1");
+    fireEvent.click(within(group).getByTestId("history-load-more-week"));
+    expect(opened.loadMore).toHaveBeenCalledWith("week", undefined);
+  });
+
+  it("unfolds the group that holds the selected match", () => {
+    const match = { ...makeMatch(true), started_at: Math.floor(Date.now() / 1000) - 40 * 86400 };
+    const archive = makeArchive();
+    render(
+      <PostGameView lang="en" match={match} history={[]} archive={archive}
+        onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    expect(archive.reveal).toHaveBeenCalledWith("year");
+  });
+
+  it("hides folded groups against an older server without range support", () => {
+    const match = makeMatch(true);
+    render(
+      <PostGameView lang="en" match={null} history={makeHistory(match)}
+        archive={makeArchive({ supported: false, counts: null })}
+        onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    expect(screen.queryAllByTestId(/^history-group-toggle-/)).toHaveLength(0);
+    expect(screen.getAllByTestId("history-group-today").length).toBeGreaterThan(0);
+  });
+});
+
+describe("objective factor with no lobby captures", () => {
+  const objectives = (p: Partial<RadarPlayer>, lobby?: RadarPlayer[]) =>
+    normalizeBreakdownFactors(
+      makePlayer({
+        post_source: "replay",
+        actual_breakdown: { factors: [{ key: "O", weight: 0.06, ratio: 0, contribution: 0 }] },
+        ...p,
+      }),
+      lobby
+    )[0];
+
+  it("reads as normal when the server flags it or nobody in the lobby captured", () => {
+    expect(objectives({}).neutral).toBe(false);
+    const flagged = normalizeBreakdownFactors(
+      makePlayer({
+        actual_breakdown: {
+          factors: [{ key: "O", weight: 0.06, ratio: 1, contribution: 0.06, neutral_reason: "no_lobby_objectives" }],
+        },
+      })
+    )[0];
+    expect(flagged.neutral).toBe(true);
+    const zero = makePlayer({ actual_capture_points: 0, actual_dropped_capture_points: 0 });
+    expect(objectives({}, [zero, zero]).neutral).toBe(true);
+    expect(objectives({}, [zero, makePlayer({ actual_capture_points: 30, actual_dropped_capture_points: 0 })]).neutral).toBe(false);
+    expect(objectives({}, [zero, makePlayer({})]).neutral).toBe(false); // unknown telemetry
+    expect(lobbyHadNoObjectives([])).toBe(false);
   });
 });

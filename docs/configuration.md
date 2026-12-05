@@ -105,6 +105,7 @@ SMTP is enabled when **both** `SMTP_HOST` and `SMTP_FROM` are non-empty. When SM
 | `DATA_DIR` | `/data` | No | Writable directory for persistent state, including the default SQLite DB and cached `wows_constants` JSON files (`<DATA_DIR>/wows_constants`). |
 | `DB_PATH` | `None` *(resolves to `<DATA_DIR>/wows_bot.db`)* | No | Explicit path to the SQLite WAL database file. |
 | `HONKER_WATCH_INTERVAL_MS` | `25` | No | Honker queue watcher poll interval in milliseconds. |
+| `COMPACT_HISTORY` | `false` | No | Compress and deduplicate new history. Enable after updating every container that shares the database. |
 
 ## Polling & Division Coalescing
 

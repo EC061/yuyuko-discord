@@ -245,6 +245,17 @@ export interface FestiveSnapshotResponse {
       icon_small: string;
       owned: boolean;
     }>;
+    /** New Jersey BF: only from the Golden Gift's Battle Forged branch (older servers omit it). */
+    battle_forged_ship?: {
+      ship_id: number;
+      name_en: string;
+      name_zh: string;
+      tier: number;
+      ship_type: string;
+      nation: string;
+      icon_small: string;
+      owned: boolean;
+    } | null;
   };
 }
 
@@ -261,6 +272,7 @@ export interface SimulationResult {
   season_id: string;
   box_counts: Record<ContainerId, number>;
   reinvest_doubloons: boolean;
+  initial_doubloons?: number;
   summary: {
     total_ships: StatQuantiles;
     total_all_ships?: StatQuantiles;
@@ -271,15 +283,22 @@ export interface SimulationResult {
     golden_ships: StatQuantiles;
     battle_forged_opened?: StatQuantiles;
     battle_forged_ships?: StatQuantiles;
+    duplicate_santa_ships?: StatQuantiles;
     doubloons: StatQuantiles;
     doubloons_gross?: StatQuantiles;
     doubloons_spent?: StatQuantiles;
     coal: StatQuantiles;
     steel: StatQuantiles;
+    steel_from_duplicates?: StatQuantiles;
     research_points: StatQuantiles;
     credits: StatQuantiles;
     premium_days: StatQuantiles;
     reinvested_boxes: StatQuantiles;
+  };
+  pool_completion?: {
+    santa_cleared_prob: number;
+    golden_cleared_prob: number;
+    bf_owned_prob: number;
   };
   wishlist: {
     unowned_target_count: number;
@@ -311,6 +330,8 @@ export interface PersistedFestiveState {
   cashBudgetMajor: string;
   boxCounts: Record<ContainerId, number>;
   reinvestDoubloons: boolean;
+  /** Plan mode: whether to reinvest dropped (and leftover) doubloons into Mega Gifts. Defaults to true. */
+  planReinvestDoubloons?: boolean;
   pityCounters: Record<ContainerId | "golden_gift", number>;
   walletManual: {
     doubloonsOverride: number | null;

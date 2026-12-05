@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 15
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -702,6 +702,163 @@ MIGRATION_V10_SQL: tuple[str, ...] = (
     """,
 )
 
+# Each trigger runs before the first active tracking reference is added, including OAuth binds.
+_RESET_INACTIVE_POLL_BASELINE_SQL = """
+    UPDATE tracked_accounts SET baseline_seeded = 0
+    WHERE realm = NEW.realm AND account_id = NEW.account_id AND baseline_seeded = 1
+      AND NOT EXISTS (
+          SELECT 1 FROM active_tracked_accounts WHERE realm = NEW.realm AND account_id = NEW.account_id
+      );
+"""
+
+MIGRATION_V11_SQL = (
+    "CREATE INDEX idx_user_bindings_realm_account ON user_bindings(realm, account_id)",
+    "CREATE INDEX idx_app_follows_realm_account ON app_follows(realm, account_id)",
+    """
+    CREATE VIEW active_tracked_accounts AS
+    SELECT realm, account_id FROM user_bindings
+    UNION ALL
+    SELECT realm, account_id FROM tracked_subscriptions WHERE enabled = 1
+    UNION ALL
+    SELECT realm, account_id FROM app_follows
+    """,
+    f"""
+    CREATE TRIGGER trg_user_bindings_resume_poll BEFORE INSERT ON user_bindings
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    f"""
+    CREATE TRIGGER trg_app_follows_resume_poll BEFORE INSERT ON app_follows
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    f"""
+    CREATE TRIGGER trg_tracked_subscriptions_begin_poll BEFORE INSERT ON tracked_subscriptions
+    WHEN NEW.enabled = 1
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    f"""
+    CREATE TRIGGER trg_tracked_subscriptions_resume_poll BEFORE UPDATE OF enabled ON tracked_subscriptions
+    WHEN NEW.enabled = 1 AND OLD.enabled = 0
+    BEGIN
+        {_RESET_INACTIVE_POLL_BASELINE_SQL}
+    END
+    """,
+    "CREATE INDEX idx_live_matches_realm_started ON live_matches(realm, started_at DESC)",
+    """
+    CREATE INDEX idx_radar_player_match_scores_baseline_period
+    ON radar_player_match_scores(model_version, mode, played_at)
+    WHERE signal_tier = 'replay_verified' AND is_afk = 0 AND short_game = 0 AND actual_raw_xp > 0
+    """,
+    "ALTER TABLE daily_snapshots ADD COLUMN base_snapshot_date TEXT",
+    "CREATE TABLE radar_shared_players (key TEXT PRIMARY KEY, players_blob BLOB NOT NULL)",
+    "ALTER TABLE live_matches ADD COLUMN shared_players_key TEXT REFERENCES radar_shared_players(key)",
+    "CREATE INDEX idx_live_matches_shared_players ON live_matches(shared_players_key) WHERE shared_players_key IS NOT NULL",
+    """
+    CREATE TRIGGER trg_live_matches_release_shared_players_after_update
+    AFTER UPDATE OF shared_players_key ON live_matches
+    WHEN OLD.shared_players_key IS NOT NULL AND OLD.shared_players_key IS NOT NEW.shared_players_key
+    BEGIN
+        DELETE FROM radar_shared_players WHERE key = OLD.shared_players_key
+          AND NOT EXISTS (SELECT 1 FROM live_matches WHERE shared_players_key = OLD.shared_players_key);
+    END
+    """,
+    """
+    CREATE TRIGGER trg_live_matches_release_shared_players_after_delete
+    AFTER DELETE ON live_matches
+    WHEN OLD.shared_players_key IS NOT NULL
+    BEGIN
+        DELETE FROM radar_shared_players WHERE key = OLD.shared_players_key
+          AND NOT EXISTS (SELECT 1 FROM live_matches WHERE shared_players_key = OLD.shared_players_key);
+    END
+    """,
+)
+
+
+MIGRATION_V12_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS ship_profiles (
+        ship_id INTEGER PRIMARY KEY,
+        primary_role TEXT NOT NULL,
+        capabilities_json TEXT NOT NULL DEFAULT '[]',
+        anti_capabilities_json TEXT NOT NULL DEFAULT '[]',
+        optional_slots_json TEXT NOT NULL DEFAULT '{}',
+        stats_snapshot_json TEXT NOT NULL DEFAULT '{}',
+        playstyle_zh TEXT NOT NULL DEFAULT '',
+        playstyle_en TEXT NOT NULL DEFAULT '',
+        source_version INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS radar_replay_timelines (
+        roster_key TEXT NOT NULL,
+        arena_unique_id INTEGER NOT NULL DEFAULT 0,
+        uploader_account_db_id INTEGER NOT NULL,
+        owner_account_id TEXT NOT NULL,
+        timeline_json TEXT NOT NULL,
+        signal_flags_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (roster_key, arena_unique_id, uploader_account_db_id, owner_account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_timelines_created ON radar_replay_timelines(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_radar_replay_timelines_owner ON radar_replay_timelines(owner_account_id)",
+    """
+    CREATE TABLE IF NOT EXISTS match_ai_summaries (
+        deployment_scope TEXT NOT NULL,
+        battle_key TEXT NOT NULL,
+        subject_account_db_id INTEGER NOT NULL,
+        lang TEXT NOT NULL,
+        input_revision TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        prompt_version TEXT NOT NULL,
+        schema_version INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        lease_token TEXT,
+        lease_expires_at INTEGER,
+        generator_kind TEXT,
+        summary_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (
+            deployment_scope,
+            battle_key,
+            subject_account_db_id,
+            lang,
+            input_revision,
+            model_id,
+            prompt_version,
+            schema_version
+        )
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_match_ai_summaries_battle ON match_ai_summaries(deployment_scope, battle_key, subject_account_db_id, lang, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_match_ai_summaries_updated ON match_ai_summaries(updated_at)",
+)
+
+# Admin console window scans over live_matches by start time.
+MIGRATION_V13_SQL: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_live_matches_started ON live_matches(started_at)",
+)
+
+# Admin console: per-player regeneration lookups scan audit rows by action and time.
+MIGRATION_V14_SQL: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_action_created ON account_audit_log(action, created_at)",
+)
+
+# History rail keyset paging (owner, started_at, id) and daily snapshot retention pruning by date.
+MIGRATION_V15_SQL: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_live_matches_owner_started_id"
+    " ON live_matches(owner_account_id, started_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_daily_snapshots_date ON daily_snapshots(snapshot_date, realm, account_id)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -713,21 +870,28 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     8: MIGRATION_V8_SQL,
     9: MIGRATION_V9_SQL,
     10: MIGRATION_V10_SQL,
+    11: MIGRATION_V11_SQL,
+    12: MIGRATION_V12_SQL,
+    13: MIGRATION_V13_SQL,
+    14: MIGRATION_V14_SQL,
+    15: MIGRATION_V15_SQL,
 }
 
 
 class DatabaseManager:
     """Owns the single SQLite WAL file + Honker queues."""
 
-    def __init__(self, db_path: Path, watch_interval_ms: int = 25) -> None:
+    def __init__(self, db_path: Path, watch_interval_ms: int = 25, *, compact_history: bool = False) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.watch_interval_ms = watch_interval_ms
+        self.compact_history = compact_history
         self._db: honker.Database | None = None
         self.poll_queue: honker.Queue | None = None
         self.match_queue: honker.Queue | None = None
         self.render_queue: honker.Queue | None = None
         self.postgame_queue: honker.Queue | None = None
+        self.ai_summary_queue: honker.Queue | None = None
 
     @property
     def db(self) -> honker.Database:
@@ -763,6 +927,7 @@ class DatabaseManager:
         self.match_queue = self._db.queue("wows_match", visibility_timeout_s=120, max_attempts=6)
         self.render_queue = self._db.queue("wows_render", visibility_timeout_s=180, max_attempts=5)
         self.postgame_queue = self._db.queue("wows_postgame", visibility_timeout_s=90, max_attempts=40)
+        self.ai_summary_queue = self._db.queue("wows_ai_summary", visibility_timeout_s=120, max_attempts=3)
         return self
 
     def _pre_open_backup_if_needed(self) -> None:
@@ -829,3 +994,4 @@ class DatabaseManager:
             self.match_queue = None
             self.render_queue = None
             self.postgame_queue = None
+            self.ai_summary_queue = None

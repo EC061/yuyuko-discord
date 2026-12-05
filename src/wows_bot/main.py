@@ -22,13 +22,16 @@ from wows_bot.clients.wg_api import WGApiClient
 from wows_bot.clients.yuyuko_rank import YuyukoRankClient
 from wows_bot.config import Settings
 from wows_bot.db.accounts_repo import AccountsRepository
+from wows_bot.db.history_compaction import compact_existing_history
 from wows_bot.db.repository import Repository
 from wows_bot.db.schema import DatabaseManager
 from wows_bot.db.wg_auth_repo import WgAuthRepository
 from wows_bot.i18n import I18n
+from wows_bot.services import econ_items
 from wows_bot.services.auth import AuthService
 from wows_bot.services.events import EventBus
 from wows_bot.services.festive.service import FestiveService
+from wows_bot.services.llm_summary import LLMSummaryService
 from wows_bot.services.mailer import MailerService
 from wows_bot.services.poller import PollerService
 from wows_bot.services.queries import QueryService
@@ -91,7 +94,9 @@ async def run_app(settings: Settings) -> None:
     if not run_discord and not run_api:
         raise RuntimeError("Either DISCORD_BOT_TOKEN (with DISCORD_ENABLED=true) or API_ENABLED=true is required")
 
-    dbm = DatabaseManager(settings.resolved_db_path, settings.honker_watch_interval_ms).open()
+    dbm = DatabaseManager(
+        settings.resolved_db_path, settings.honker_watch_interval_ms, compact_history=settings.compact_history
+    ).open()
     repo = Repository(dbm)
     accounts_repo = AccountsRepository(dbm)
     i18n = I18n(settings.locales_dir, default_lang=settings.default_language)
@@ -140,6 +145,18 @@ async def run_app(settings: Settings) -> None:
         dm_notifier=_send_discord_dm,
     )
     festive = FestiveService(repo=repo, wg=wg, wg_auth=wg_auth)
+    llm_summary = LLMSummaryService(
+        enabled=settings.llm_summary_enabled,
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key,
+        model=settings.llm_model,
+        timeout_seconds=settings.llm_timeout_seconds,
+        max_concurrency=settings.llm_max_concurrency,
+        temperature=settings.llm_temperature,
+        reasoning_effort=settings.llm_reasoning_effort,
+        max_tokens=settings.llm_max_tokens,
+        deployment_scope=settings.wg_auth_origin,
+    )
 
     def _build_bot() -> WoWSDiscordBot:
         return WoWSDiscordBot(
@@ -205,6 +222,7 @@ async def run_app(settings: Settings) -> None:
             loop.add_signal_handler(sig, _request_shutdown)
 
     # Explicit independent component supervision (never cancels sibling components on error)
+    aux_tasks: list[asyncio.Task[None]] = []
     supervised_tasks: list[asyncio.Task[None]] = []
 
     if run_api:
@@ -234,6 +252,7 @@ async def run_app(settings: Settings) -> None:
             health_provider=_health_extra,
             wg_auth=wg_auth,
             festive=festive,
+            llm_summary=llm_summary,
         )
         api_app = create_api_app(api_container)
         uv_config = uvicorn.Config(
@@ -263,6 +282,11 @@ async def run_app(settings: Settings) -> None:
                         await asyncio.wait_for(shutdown_event.wait(), timeout=5.0)
 
         supervised_tasks.append(asyncio.create_task(_run_api_supervised(), name="api-server"))
+        # In-game names for economy bonus items in post-game breakdowns (Vortex catalog, refreshed daily).
+        # Auxiliary: not supervised, so it never keeps the process alive; cancelled on shutdown.
+        aux_tasks.append(
+            asyncio.create_task(econ_items.refresh_loop(repo.db, shutdown_event), name="econ-item-names")
+        )
 
     if wg_auth.enabled and not settings.workers_enabled and settings.wg_auth_origin == "prod":
         logger.warning(
@@ -305,6 +329,10 @@ async def run_app(settings: Settings) -> None:
             await asyncio.gather(*supervised_tasks, return_exceptions=True)
     finally:
         shutdown_event.set()
+        for t in aux_tasks:
+            t.cancel()
+        if aux_tasks:
+            await asyncio.gather(*aux_tasks, return_exceptions=True)
         if uvicorn_server is not None:
             uvicorn_server.should_exit = True
         cur = bot_holder[0]
@@ -318,6 +346,7 @@ async def run_app(settings: Settings) -> None:
         await festive.cancel_background_tasks()
         await renderer.close()
         await auth.aclose()
+        await llm_summary.aclose()
         await wg.aclose()
         await pr_client.aclose()
         await yuyuko_rank.aclose()
@@ -326,12 +355,25 @@ async def run_app(settings: Settings) -> None:
 
 def cli() -> None:
     parser = argparse.ArgumentParser(description="Self-hosted WoWS Discord Bot & Desktop API")
-    parser.add_argument("--healthcheck", action="store_true", help="Verify SQLite WAL + heartbeat")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--healthcheck", action="store_true", help="Verify SQLite WAL + heartbeat")
+    mode.add_argument("--compact-history", action="store_true", help="Compact existing player and match history")
     args = parser.parse_args()
 
     settings = Settings()
     if args.healthcheck:
         sys.exit(_run_healthcheck(settings))
+    if args.compact_history:
+        if not settings.compact_history:
+            parser.error("--compact-history requires COMPACT_HISTORY=true")
+        dbm = DatabaseManager(
+            settings.resolved_db_path, settings.honker_watch_interval_ms, compact_history=True
+        ).open()
+        try:
+            compact_existing_history(dbm)
+        finally:
+            dbm.close()
+        return
 
     asyncio.run(run_app(settings))
 

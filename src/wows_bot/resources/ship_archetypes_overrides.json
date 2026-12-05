@@ -1,0 +1,279 @@
+{
+  "version": 1,
+  "ships_by_name": {
+    "minotaur": {
+      "primary_role": "ap_specialist_cl",
+      "fixed_capabilities": ["ap_only", "superheal", "torpedoes", "strong_aa", "hydro"],
+      "optional_slots": {"utility_slot": ["smoke", "radar"]},
+      "anti_capabilities": ["no_he_shells", "fragile_citadel"],
+      "playstyle_zh": "纯AP高射速脆弱轻巡，依赖烟雾或雷达抓驱逐、打侧身核心并以超级大保健续航，无法使用HE点火。",
+      "playstyle_en": "AP-only fragile British light cruiser; excels at smoke/radar ambushes, DD hunting, broadside DPM, and superheal trading — cannot fire HE."
+    },
+    "edgar": {
+      "primary_role": "ap_specialist_cl",
+      "fixed_capabilities": ["ap_only", "burst_fire", "superheal", "torpedoes", "strong_aa", "hydro"],
+      "optional_slots": {"utility_slot": ["smoke", "radar"]},
+      "anti_capabilities": ["no_he_shells", "fragile_citadel"],
+      "playstyle_zh": "纯AP超级轻巡，具备连发机制与超级大保健，爆发极高但核心极其脆弱且无HE。",
+      "playstyle_en": "AP-only supership CL with burst fire and superheal; lethal on broadsides and DDs but extremely fragile with no HE."
+    },
+    "brisbane": {
+      "primary_role": "radar_cl",
+      "fixed_capabilities": ["he_and_ap", "radar", "superheal", "long_range_torpedoes", "strong_aa"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "fragile_citadel"],
+      "playstyle_zh": "无烟长距离雷达轻巡，兼具HE点火、长程鱼雷与超级大保健，需依靠掩体控制走位。",
+      "playstyle_en": "Smokeless long-range radar CL with HE/AP, long-range torps, and superheal; relies on islands and careful positioning."
+    },
+    "des moines": {
+      "primary_role": "radar_heavy_ca",
+      "fixed_capabilities": ["improved_ap_angles", "rapid_203mm_he_ap", "radar", "repair_party"],
+      "optional_slots": {"utility_slot": ["hydro", "dfaa"]},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "30mm_overmatch_vulnerable"],
+      "playstyle_zh": "高射速雷达重巡，擅长卡山控点、雷达抓驱逐与特殊跳弹角AP打击侧身，无鱼雷无烟雾。",
+      "playstyle_en": "Rapid-fire radar heavy cruiser with improved AP bounce angles; excels at island cap control and punishing broadsides, with no torpedoes or smoke."
+    },
+    "salem": {
+      "primary_role": "radar_heavy_ca",
+      "fixed_capabilities": ["improved_ap_angles", "rapid_203mm_he_ap", "superheal"],
+      "optional_slots": {"utility_slot": ["radar", "hydro"]},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "short_radar_range"],
+      "playstyle_zh": "配备超级大保健的高射速重巡，擅长近中距离换血与阵地防守，无鱼雷无烟雾。",
+      "playstyle_en": "Rapid-fire heavy cruiser with superheal and improved AP angles; built for sustained brawling and holding flanks, with no torpedoes or smoke."
+    },
+    "worcester": {
+      "primary_role": "radar_cl",
+      "fixed_capabilities": ["rapid_he_dpm", "radar", "hydro", "dfaa", "repair_party", "strong_aa"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "floaty_shell_arcs"],
+      "playstyle_zh": "美系无烟雷达轻巡，依靠高抛弹道跨山洗甲板与全方位功能消耗品控点反驱逐，无鱼雷无烟雾。",
+      "playstyle_en": "Smokeless US radar light cruiser; excels at island HE DPM, cap defense, and AA screening, with no torpedoes or smoke."
+    },
+    "napoli": {
+      "primary_role": "heavy_tank_ca",
+      "fixed_capabilities": ["sap_secondaries", "exhaust_smoke", "torpedoes", "tanky_armor", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_radar", "no_hydro", "modest_main_dpm"],
+      "playstyle_zh": "重装甲副炮突击重巡，依靠高速燃油烟、SAP副炮与极强装甲近战施压，无雷达无水听。",
+      "playstyle_en": "Heavily armored brawling cruiser with SAP secondaries, exhaust smoke, and torpedoes; excels at pushing flanks but lacks radar and hydro."
+    },
+    "venezia": {
+      "primary_role": "sap_kiter_ca",
+      "fixed_capabilities": ["sap_main_battery", "exhaust_smoke", "torpedoes", "fast_kiter", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_he_shells", "no_radar", "no_hydro"],
+      "playstyle_zh": "高机动SAP齐射拖刀重巡，单轮SAP重创驱逐与轻甲目标，配备燃油烟撤离，无HE无雷达。",
+      "playstyle_en": "Fast kiting cruiser with devastating SAP salvos and exhaust smoke; punishes DDs and superstructure without HE, radar, or hydro."
+    },
+    "gouden leeuw": {
+      "primary_role": "airstrike_heavy_ca",
+      "fixed_capabilities": ["he_airstrike", "tanky_armor", "fast_repair_party", "strong_aa"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "no_radar", "no_hydro"],
+      "playstyle_zh": "荷兰空袭重巡，依靠高穿HE空袭驱离卡山目标与快速大保健阵地扛压，无鱼雷无烟雾无雷达。",
+      "playstyle_en": "Dutch heavy cruiser with HE airstrikes and fast-cooldown heal; flushes island campers and tanks well, with no torpedoes, smoke, radar, or hydro."
+    },
+    "stalingrad": {
+      "primary_role": "large_cruiser",
+      "fixed_capabilities": ["railgun_ap_improved_angles", "radar", "tanky_bow", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "no_hydro", "60s_fire_duration", "vulnerable_broadside"],
+      "playstyle_zh": "苏系大巡，拥有激光弹道与特殊跳弹角305mm AP及长距雷达，但吃满60秒火伤且侧身极脆，无鱼雷无水听。",
+      "playstyle_en": "Soviet large cruiser with laser-accurate 305mm AP and long-range radar; punishes broadsides across the map but suffers 60s fires and a fragile broadside."
+    },
+    "petropavlovsk": {
+      "primary_role": "heavy_tank_ca",
+      "fixed_capabilities": ["high_pen_ap_improved_angles", "radar", "tanky_armor", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "short_radar_duration"],
+      "playstyle_zh": "高穿深重甲雷达重巡，卖头扛压与中近距离AP核心穿深极强，无鱼雷无烟雾。",
+      "playstyle_en": "Tanky Soviet heavy cruiser with high-penetration AP and short-duration radar; excels at bow-tanking and punishing mid-range broadsides, with no torpedoes or smoke."
+    },
+    "smolensk": {
+      "primary_role": "smoke_cl",
+      "fixed_capabilities": ["rapid_he_dpm", "smoke", "torpedoes", "hydro", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_radar", "fragile_armor", "low_hp_pool"],
+      "playstyle_zh": "拉烟高射速点火轻巡，依赖烟雾持续洗甲板与点火压制，但装甲极薄无雷达。",
+      "playstyle_en": "Smoke-farming HE spam light cruiser with extreme fire-starting DPM; very fragile hull with no radar."
+    },
+    "colbert": {
+      "primary_role": "open_water_kiter_cl",
+      "fixed_capabilities": ["extreme_he_dpm", "speed_boost", "superheal", "strong_aa"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "no_radar", "fragile_citadel"],
+      "playstyle_zh": "无烟极限射速轻巡，依靠卡山或高速机动倾泻火雨与超级大保健周旋，容错率极低且无烟无雷。",
+      "playstyle_en": "Smokeless ultra-high-DPM French CL with speed boost and superheal; lethal from islands or open-water kiting, with no torpedoes, smoke, or radar."
+    },
+    "halland": {
+      "primary_role": "torpboat_aa_dd",
+      "fixed_capabilities": ["fast_low_alpha_torps", "strong_aa", "repair_party", "speed_boost"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "no_radar", "no_hydro"],
+      "playstyle_zh": "无烟高速雷防空驱逐，以极快鱼雷航速、强力防空与大保健控场续航，无烟雾。",
+      "playstyle_en": "Smokeless European DD with ultra-fast torpedoes, elite AA, and Repair Party; controls flanks and screens aircraft without smoke."
+    },
+    "smaland": {
+      "primary_role": "gunboat_dd",
+      "fixed_capabilities": ["high_he_dpm", "radar", "repair_party", "emergency_speed_boost", "fast_torps"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "no_hydro"],
+      "playstyle_zh": "无烟雷达炮驱，凭借紧急加力、雷达与高射速专抓敌方驱逐并带大保健换血，无烟雾。",
+      "playstyle_en": "Smokeless radar gunboat DD with emergency speed boost and Repair Party; premier DD hunter and cap contester without smoke."
+    },
+    "shimakaze": {
+      "primary_role": "torpboat_dd",
+      "fixed_capabilities": ["high_alpha_torps", "smoke", "elite_concealment", "speed_boost"],
+      "optional_slots": {},
+      "anti_capabilities": ["weak_gun_dpm", "no_heal", "no_radar", "no_hydro"],
+      "playstyle_zh": "顶级隐蔽雷驱，核心职责为前沿视野点亮、控点与高标伤鱼雷封路，炮战弱且无大保健雷达。",
+      "playstyle_en": "Ultra-stealth torpedo DD; excels at spotting, area denial, and devastating torpedo salvos, with weak gun DPM and no heal or radar."
+    },
+    "marceau": {
+      "primary_role": "gunboat_dd",
+      "fixed_capabilities": ["extreme_he_dpm", "french_saturation", "high_speed", "speed_boost", "torpedoes"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "no_heal", "no_radar", "no_hydro", "poor_concealment"],
+      "playstyle_zh": "无烟高速公海炮驱，依靠高航速机动闪避与极高射速公海洗刷和抓残血驱逐，无烟无大保健。",
+      "playstyle_en": "Smokeless high-speed open-water French gunboat DD with blistering DPM; farms at range and hunts DDs without smoke or heal."
+    },
+    "kleber": {
+      "primary_role": "gunboat_dd",
+      "fixed_capabilities": ["mbrb_burst", "high_pen_ap", "french_saturation", "high_speed", "rush_torps"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "no_heal", "no_radar", "no_hydro", "poor_concealment"],
+      "playstyle_zh": "无烟高速法驱，依托主炮装填助推器瞬间爆发压制驱逐与侧身巡洋，或高速雷击突袭，无烟无大保健。",
+      "playstyle_en": "Smokeless French gunboat DD with MBRB burst and rapid rush torps; excels at open-water harassment and ambush assassinations without smoke or heal."
+    },
+    "elbing": {
+      "primary_role": "ap_gunboat_dd",
+      "fixed_capabilities": ["laser_ap_improved_angles", "smoke", "high_dd_hp", "slow_long_range_torps"],
+      "optional_slots": {},
+      "anti_capabilities": ["poor_concealment", "clumsy_handling", "no_heal", "no_radar", "no_hydro"],
+      "playstyle_zh": "德系装甲炮驱，本质为无核心小巡洋，专打高精度高穿深AP惩罚巡洋与战列侧身，隐蔽差且机动笨重。",
+      "playstyle_en": "Cruiser-hunter German DD with laser-accurate improved-angle AP and high HP; punishes broadsides from smoke or range but has poor concealment and handling."
+    },
+    "daring": {
+      "primary_role": "hybrid_dd",
+      "fixed_capabilities": ["short_burst_smoke", "personal_hydro", "repair_party", "improved_ap_angles", "single_launch_torps"],
+      "optional_slots": {},
+      "anti_capabilities": ["slow_speed", "no_speed_boost", "no_radar"],
+      "playstyle_zh": "全能近战内卷驱逐，凭借短烟、长时自保水听与大保健强势控点打驱逐内战，航速偏慢。",
+      "playstyle_en": "Premier hybrid cap-contesting DD with short-burst smokes, personal hydro, and Repair Party; dominates DD knife fights despite modest speed."
+    },
+    "gearing": {
+      "primary_role": "hybrid_dd",
+      "fixed_capabilities": ["long_american_smoke", "long_range_torps", "good_concealment", "speed_boost"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_heal", "no_radar", "no_hydro"],
+      "playstyle_zh": "经典全能美驱，擅长长时烟雾团队辅助、视野点亮与长程鱼雷封锁，无大保健与水听雷达。",
+      "playstyle_en": "Versatile US hybrid DD with long-duration team smoke and long-range torpedoes; excels at spotting and flanking without heal, hydro, or radar."
+    },
+    "yamato": {
+      "primary_role": "sniper_bb",
+      "fixed_capabilities": ["460mm_overmatch_ap", "accurate_main_battery", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "vulnerable_cheek_citadel", "slow_turrets"],
+      "playstyle_zh": "460mm碾压32mm船壳的精准狙击战列，擅长中远距离压制卖头目标，但脸颊核心脆弱且无鱼雷。",
+      "playstyle_en": "Iconic 460mm overmatch sniper BB; punishes angled 32mm armor at mid-to-long range, but has a vulnerable cheek citadel and no torpedoes."
+    },
+    "vermont": {
+      "primary_role": "sniper_bb",
+      "fixed_capabilities": ["12x457mm_heavy_alpha", "fast_repair_party", "good_concealment", "strong_aa"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "40s_reload", "very_slow_speed"],
+      "playstyle_zh": "12门457mm一轮毁灭打击战列，隐蔽好、大保健冷却快，但航速极慢且装填长达40秒。",
+      "playstyle_en": "12x457mm devastating-salvo sniper BB with great concealment and fast-cooldown heal; trades very slow speed and 40s reload for massive alpha."
+    },
+    "schlieffen": {
+      "primary_role": "secondary_brawler_bb",
+      "fixed_capabilities": ["elite_secondaries", "torpedoes", "hydro", "fast_limited_dcp", "stealthy_bb", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "low_bb_hp_pool", "limited_dcp_charges"],
+      "playstyle_zh": "顶级副炮突击战巡，隐蔽优秀且自带长程副炮、鱼雷与水听，但血池偏薄且损管次数有限，需抓时机近战爆发。",
+      "playstyle_en": "Premier secondary-brawling German battlecruiser with torpedoes, hydro, and stealth; lethal in close pushes but has a modest HP pool and limited DCP charges."
+    },
+    "libertad": {
+      "primary_role": "secondary_brawler_bb",
+      "fixed_capabilities": ["elite_secondaries", "combat_instructions", "improved_heal", "agile_handling"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "no_hydro"],
+      "playstyle_zh": "泛美高机动副炮突击战列，依靠作战指令强化副炮与高回复大保健中近距离压制，无鱼雷无水听。",
+      "playstyle_en": "Agile Pan-American secondary brawler BB with Combat Instructions and improved heal; dominates mid-close range without torpedoes or hydro."
+    },
+    "conqueror": {
+      "primary_role": "he_kiter_bb",
+      "fixed_capabilities": ["high_fire_he", "superheal", "good_concealment"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "32mm_overmatch_armor"],
+      "playstyle_zh": "英系高点火率纵火战列，依托高隐蔽与超级大保健中远距离拉扯消耗，全身32mm船壳忌硬吃近战爆发。",
+      "playstyle_en": "British HE-focused kiting BB with superheal and strong concealment; melts targets over time at range but has 32mm armor vulnerable to close bursts."
+    },
+    "st. vincent": {
+      "primary_role": "battlecruiser_bb",
+      "fixed_capabilities": ["457mm_overmatch_ap", "high_fire_he", "superheal", "bow_torpedoes", "speed_boost", "good_concealment"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "25mm_bow_overmatch"],
+      "playstyle_zh": "高机动英系战巡，兼具457mm精准主炮、超级大保健、引擎加力与舰首鱼雷，擅长侧翼游走突击。",
+      "playstyle_en": "Fast British battlecruiser with 457mm guns, superheal, speed boost, and bow torpedoes; excels at flanking and mid-range aggression."
+    },
+    "ohio": {
+      "primary_role": "brawler_hybrid_bb",
+      "fixed_capabilities": ["457mm_overmatch_ap", "strong_secondaries", "fast_repair_party", "tanky_armor"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "no_hydro"],
+      "playstyle_zh": "全能美系457mm战列，主炮精准、副炮强势且大保健冷却快，进退自如但无鱼雷水听。",
+      "playstyle_en": "All-rounder 457mm US BB with accurate main guns, strong secondaries, and fast-cooldown heal; excels at both tanking and brawling."
+    },
+    "montana": {
+      "primary_role": "all_rounder_bb",
+      "fixed_capabilities": ["12x406mm_heavy_broadside", "improved_heal", "tanky_armor"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_torpedoes", "no_smoke", "no_30mm_overmatch"],
+      "playstyle_zh": "均衡型12门406mm美系战列，擅长抓巡洋侧身齐射与中距离稳健扛线，无鱼雷。",
+      "playstyle_en": "Balanced 12x406mm US battleship with improved heal and solid armor; punishes broadsides and holds flanks without torpedoes."
+    }
+  },
+  "class_defaults": {
+    "Destroyer": {
+      "primary_role": "hybrid_dd",
+      "fixed_capabilities": ["concealment", "spotting", "torpedoes"],
+      "optional_slots": {"utility_slot": ["smoke"]},
+      "anti_capabilities": ["low_hp_pool"],
+      "playstyle_zh": "驱逐舰核心职责在于前沿视野点亮、争夺占点与鱼雷/炮火施压。",
+      "playstyle_en": "Destroyer role focuses on forward spotting, cap control, and torpedo or gun pressure."
+    },
+    "Cruiser": {
+      "primary_role": "support_cruiser",
+      "fixed_capabilities": ["consistent_dpm"],
+      "optional_slots": {},
+      "anti_capabilities": ["vulnerable_broadside"],
+      "playstyle_zh": "巡洋舰负责中距离火力支援、压制驱逐与协助控场，切忌暴露侧身。",
+      "playstyle_en": "Cruiser role focuses on mid-range fire support, anti-DD pressure, and flank control while protecting its broadside."
+    },
+    "Battleship": {
+      "primary_role": "mainline_bb",
+      "fixed_capabilities": ["heavy_ap_alpha", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke"],
+      "playstyle_zh": "战列舰负责跨图交叉火力压制、吸收潜在伤害并利用大保健稳住战线。",
+      "playstyle_en": "Battleship role focuses on creating crossfires, absorbing potential damage, and holding flanks with Repair Party."
+    },
+    "AirCarrier": {
+      "primary_role": "strike_cv",
+      "fixed_capabilities": ["aerial_spotting", "cross_map_strike"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "vulnerable_hull"],
+      "playstyle_zh": "航空母舰负责全图视野压制、点亮关键驱逐并打击孤立或残血目标。",
+      "playstyle_en": "Aircraft carrier role focuses on map-wide spotting, pressuring DDs, and striking isolated or low-HP targets."
+    },
+    "Submarine": {
+      "primary_role": "submarine",
+      "fixed_capabilities": ["submerged_stealth", "sonar_homing_torps"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_smoke", "low_hp_pool", "asw_vulnerable"],
+      "playstyle_zh": "潜艇负责隐蔽侦察、声呐引导鱼雷施压与迫使敌舰交出损管，需警惕反潜空袭。",
+      "playstyle_en": "Submarine role focuses on stealth spotting, sonar-guided torpedo pressure, and forcing enemy DCPs while avoiding ASW strikes."
+    }
+  }
+}

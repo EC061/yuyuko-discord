@@ -147,6 +147,8 @@ export interface ScoreFactorItem {
   score_contribution?: number;
   contribution?: number;
   raw?: Record<string, number | string | boolean | null>;
+  /** Set when the factor was scored neutral (1.0×) because it had no expectation, e.g. a lobby without captures. */
+  neutral_reason?: "no_lobby_objectives" | string;
 }
 
 export interface ActualBreakdownV2 {
@@ -250,6 +252,62 @@ export interface RadarPlayer {
   /** Only for squadmates who uploaded their own replay. */
   earned_xp?: number | null;
   earned_credits?: number | null;
+  /** Own ship only: free XP and the in-game style economics breakdown. */
+  earned_free_xp?: number | null;
+  earned_breakdown?: EarnedBreakdown | null;
+  /** In-game names for numeric bonus sources (`ITEM:<id>`) in `earned_breakdown`, resolved by the server. */
+  earned_source_names?: Record<string, { en: string; zh: string }> | null;
+  /** Replay only: damage taken by category (same keys as actual_damage_breakdown). */
+  actual_received_damage_breakdown?: Record<string, number> | null;
+  /** Replay only: lower bound of HP healed (damage taken − HP actually lost). */
+  actual_healed_hp_min?: number | null;
+}
+
+export interface EarnedBonusItem {
+  /** Sanitized game modifier id, e.g. FIRST_WIN, CLAN_SUPPLY_BONUS, OTHER. */
+  source: string;
+  bucket: "base" | "mod" | "sse";
+  factor: number | null;
+  amount: number;
+}
+
+export interface EarnedBreakdown {
+  /** 0 = none, 1 = Warships premium (legacy), 2 = WoWS premium. */
+  premium_type?: number;
+  credits?: {
+    base: number;
+    penalty: number;
+    compensation: number;
+    enabled: boolean;
+    premium_factor: number;
+    premium_amount: number;
+    bonuses: EarnedBonusItem[];
+    costs: { repair: number; ammo: number; camo: number; signals: number; boosters: number };
+    repair_discounts: Array<{ source: string; factor: number }>;
+    premium_type?: number;
+    /** Disabled earnings / bound clamps so the rows always sum to `net`. */
+    adjustment?: number;
+    net: number;
+  };
+  xp?: {
+    base: number;
+    penalty: number;
+    enabled: boolean;
+    premium_factor: number;
+    premium_amount: number;
+    bonuses: EarnedBonusItem[];
+    premium_type?: number;
+    adjustment?: number;
+    total: number;
+  };
+  free_xp?: {
+    base: number;
+    factor: number;
+    enabled: boolean;
+    bonuses: EarnedBonusItem[];
+    adjustment?: number;
+    total: number;
+  };
 }
 
 export interface TeamAggregate {
@@ -459,9 +517,234 @@ export interface MatchSummaryItem {
   self_ship_tier?: number;
   self_ship_name_zh?: string;
   self_ship_name_en?: string;
+  self_actual_rating?: number | null;
+  self_actual_color?: string | null;
 }
 
 export interface LogEntry {
   time: string;
   message: string;
+}
+
+export interface PostGameSummaryClaim {
+  text: string;
+  fact_refs: string[];
+}
+
+export interface PostGameAISummary {
+  headline: string;
+  summary: string;
+  claims: PostGameSummaryClaim[];
+  /** Legacy (prompt < v3.2) only; never rendered. */
+  role_fit?: {
+    verdict: "exemplary" | "solid" | "mixed" | "off_role";
+    note: string;
+  };
+  /** Legacy (prompt <= v2.1) only; never rendered. */
+  coaching_tip?: string;
+  tone: "positive" | "neutral" | "negative";
+}
+
+export interface PostGameSummaryResponse {
+  match_id: string;
+  battle_key: string;
+  account_db_id: number;
+  lang: Lang;
+  data_tier: "replay_timeline" | "replay_results" | "wg_api_exact" | "wg_api_diluted";
+  input_revision: string;
+  status: "ready" | "pending" | "unavailable" | "failed_cooldown";
+  generator_kind: "llm" | "deterministic_v2" | "none";
+  model_id: string;
+  llm_enabled?: boolean;
+  summary: PostGameAISummary | null;
+  verified_tags: string[];
+  ship_profile: Record<string, unknown>;
+  evidence: Array<Record<string, unknown>>;
+  hp_curve?: Array<{ t_ms: number; hp: number }>;
+  /** Admin force regenerate accepted (a new generation lease was claimed). */
+  regenerating?: boolean;
+  /** Served from a review saved under an earlier revision / prompt / model (saved reviews are permanent). */
+  stored?: boolean;
+}
+
+// ---------------- Admin console analytics ----------------
+export type AdminWindow = "24h" | "7d" | "30d" | "90d" | "365d" | "all";
+
+export interface AdminScope {
+  account_id: string;
+  binding_owner_id: string;
+  label: string;
+  bindings: Array<{ realm: string; account_id: number; nickname: string }>;
+}
+
+export interface AdminOverviewKpis {
+  session_activity: number;
+  matches: number;
+  finished_matches: number;
+  replay_matches: number;
+  replay_attach_rate: number | null;
+  ai_ready: number;
+  ai_failed: number;
+  ai_pending: number;
+  ai_fallback_state_ratio: number | null;
+  new_accounts: number;
+}
+
+export interface AdminOverviewDay {
+  day: number;
+  by_realm: Record<string, number>;
+  matches: number;
+  finished: number;
+  replay: number;
+  replay_attach_rate: number | null;
+  ai_ready: number;
+  ai_failed: number;
+}
+
+export interface AdminOverviewResponse {
+  window: AdminWindow;
+  since: number;
+  until: number;
+  scope: AdminScope | null;
+  /** Series bucket width in seconds: 86400 (daily) or a multiple of a week for long windows. */
+  bucket_sec?: number;
+  /** `previous` is null for the all-time window (no comparison period). */
+  kpis: { current: AdminOverviewKpis; previous: AdminOverviewKpis | null };
+  series: AdminOverviewDay[];
+  wg_auth: { active: number; expiring_7d: number };
+  postgame_backlog: number;
+  db_bytes: number;
+  health: {
+    process_local: boolean;
+    llm: { enabled: boolean; model: string; circuit_open: boolean; consecutive_failures: number };
+    worker?: string | null;
+    discord?: string | null;
+  };
+}
+
+export interface AdminPlayerItem {
+  account_id: string;
+  display_name: string;
+  email: string | null;
+  discord_username: string;
+  is_active: boolean;
+  is_approved: boolean;
+  bindings: Array<{ realm: string; account_id: number; nickname: string }>;
+  matches_count: number;
+  last_match_at: number | null;
+}
+
+export interface AdminPlayerStats {
+  account: {
+    account_id: string;
+    display_name: string;
+    email: string | null;
+    discord_username: string;
+    is_active: boolean;
+    is_approved: boolean;
+    created_at: number;
+    last_login_at: number;
+  };
+  bindings: Array<{ realm: string; account_id: number; nickname: string }>;
+  window: AdminWindow;
+  /** Rating-trend bucket width in seconds (daily, or whole weeks for long windows). */
+  bucket_sec?: number;
+  truncated: boolean;
+  battles: number;
+  wins: number;
+  known_outcomes: number;
+  win_rate: number | null;
+  avg_rating: number | null;
+  avg_impact_pr: number | null;
+  avg_damage: number | null;
+  replay_coverage: number | null;
+  rating_trend: Array<{ day: number; avg_rating: number | null; battles: number }>;
+  by_class: Record<string, { count: number; avg_rating: number | null }>;
+  top_ships: Array<{
+    ship_id: number;
+    name_en: string | null;
+    name_zh: string | null;
+    tier: number | null;
+    ship_type: string | null;
+    count: number;
+    avg_rating: number | null;
+    win_rate: number | null;
+  }>;
+  ai: { ready: number; failed: number; pending: number; admin_regenerations: number };
+  sessions: { active: number; last_used_at: number | null; devices: string[] };
+}
+
+export interface AdminPlayerMatch {
+  match_id: string;
+  started_at: number;
+  realm: string;
+  map: string;
+  status: string;
+  outcome: string;
+  ship_name_en: string | null;
+  ship_name_zh: string | null;
+  tier: number | null;
+  ship_type: string | null;
+  post_status: string | null;
+  rating: number | null;
+  rating_color: string | null;
+  damage: number | null;
+  frags: number | null;
+  impact_pr: number | null;
+  replay: boolean;
+  ai_status: "ready" | "failed" | "pending" | null;
+}
+
+export interface AdminPlayerMatchesResponse {
+  matches: AdminPlayerMatch[];
+  next_cursor: { before_started: number; before_id: string } | null;
+}
+
+export type RatingFactorKey = "X" | "D" | "K" | "S" | "O" | "T" | "A";
+
+export interface AdminRatingDist {
+  count: number;
+  mean: number | null;
+  median: number | null;
+  p10: number | null;
+  p90: number | null;
+  histogram: number[];
+}
+
+export interface AdminCalibrationResponse {
+  days: number;
+  account_id: string | null;
+  since: number;
+  until: number;
+  truncated: boolean;
+  overall: AdminRatingDist;
+  by_class: Record<string, AdminRatingDist>;
+  by_class_tier: Array<AdminRatingDist & { ship_type: string; signal_tier: string }>;
+  expected_source_mix: Record<string, number>;
+  factor_keys: RatingFactorKey[];
+  current_weights: Record<string, Record<RatingFactorKey, number>>;
+}
+
+export interface AdminWhatIfResponse {
+  approximate: boolean;
+  days: number;
+  account_id: string | null;
+  truncated: boolean;
+  unsupported_rows: number;
+  /** Rows left with no usable weight under the candidate (excluded). */
+  unusable_rows: number;
+  /** Rows rated by an earlier model revision (excluded from the comparison). */
+  incompatible_rows: number;
+  skipped_rows: number;
+  by_class: Record<
+    string,
+    {
+      count: number;
+      current_mean: number;
+      candidate_mean: number;
+      current_median: number | null;
+      candidate_median: number | null;
+      delta_histogram: Record<string, number>;
+    }
+  >;
 }

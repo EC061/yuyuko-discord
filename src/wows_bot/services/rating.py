@@ -595,6 +595,11 @@ _V2_XP_CLASS_K: dict[str, float] = {
     "Submarine": 1.0,
 }
 V2_FALLBACK_XP_WEIGHT = 0.55
+# Tier B (no replay XP): share of the X weight moved straight onto damage, the closest API proxy for
+# XP, before renormalizing. Spreading all of X proportionally over-weights noisy K/S/T/A factors.
+V2_TIER_B_XP_TO_DAMAGE = 0.25
+# Classes whose zero objective score in a single API battle is uninformative (capping isn't their job).
+_V2_OBJECTIVE_REWARD_ONLY_CLASSES = frozenset({"Cruiser", "Battleship", "AirCarrier"})
 V2_REFERENCE_DURATION_SEC = 840.0
 V2_SHORT_GAME_SEC = 360
 V2_MIN_LOBBY_MEDIAN_XP = 100.0
@@ -632,6 +637,36 @@ def _competition_ranks(scores: dict[int, float]) -> dict[int, int]:
     for i, v in enumerate(ordered):
         first_pos.setdefault(v, i + 1)
     return {acc: first_pos[v] for acc, v in scores.items()}
+
+
+def _positive(v: Any) -> bool:
+    try:
+        return v is not None and float(v) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def lobby_objective_zero(replay_players: list[dict[str, Any]]) -> bool | None:
+    """True only when the replay proves nobody in the lobby earned capture or defence points.
+
+    Any positive observation (AFK rows included) -> False. Domination `cp_*` fields are the only
+    trustworthy zeroes (the legacy fields are synthesised as 0 when a build omits them), so if any
+    row lacks them and nothing is positive the answer is unknown (None) and no override applies.
+    """
+    if not replay_players:
+        return None
+    known = True
+    for row in replay_players:
+        fields = ("cp_capture_points", "capture_points", "cp_dropped_points", "dropped_capture_points")
+        if any(_positive(row.get(f)) for f in fields):
+            return False
+        if (
+            row.get("cp_capture_points") is None
+            or row.get("cp_dropped_points") is None
+            or row.get("cp_objectives_null")
+        ):
+            known = False
+    return True if known else None
 
 
 def compute_match_xp_context(
@@ -688,11 +723,53 @@ def compute_match_xp_context(
         "max_tier": max(tiers) if tiers else None,
         "match_top_tier": max(tiers) if tiers else None,
         "short_game": 0 < duration_sec < V2_SHORT_GAME_SEC,
+        "lobby_objective_zero": lobby_objective_zero(replay_players),
     }
 
 
 def _clamp(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, x))
+
+
+def v2_class_weights(ship_type: str) -> dict[str, float]:
+    """Base (X, D, K, S, O, T, A) weights for a class (cruiser weights for unknown classes)."""
+    return dict(zip(V2_FACTOR_KEYS, _V2_CLASS_WEIGHTS.get(ship_type, _V2_CLASS_WEIGHTS["Cruiser"]), strict=True))
+
+
+def v2_effective_weights(
+    base: dict[str, float],
+    *,
+    tier_a: bool,
+    used_fallback: bool,
+    match_has_carriers: bool | None,
+    has_objectives: bool,
+) -> dict[str, float]:
+    """Final per-factor weights for one rating, exactly as `rate_actual_match_v2` applies them.
+
+    Shared with the admin what-if simulator so default weights reproduce stored scores.
+    """
+    weights = {k: float(base.get(k, 0.0)) for k in V2_FACTOR_KEYS}
+    if match_has_carriers is False:
+        weights["A"] = 0.0
+    if tier_a:
+        if used_fallback:
+            # Unknown ship expectations: lean on lobby-relative XP, which needs none.
+            rest = sum(weights[k] for k in V2_FACTOR_KEYS if k != "X")
+            scale = (1.0 - V2_FALLBACK_XP_WEIGHT) / rest if rest > 0 else 0.0
+            weights = {k: (V2_FALLBACK_XP_WEIGHT if k == "X" else weights[k] * scale) for k in V2_FACTOR_KEYS}
+        wsum = sum(weights.values())
+        if wsum > 0 and abs(wsum - 1.0) > 1e-9:  # e.g. anti-air dropped in a carrier-less match
+            weights = {k: v / wsum for k, v in weights.items()}
+        return weights
+    weights["D"] += weights["X"] * (V2_TIER_B_XP_TO_DAMAGE / 0.40) if weights["X"] > 0 else 0.0
+    active = [k for k in V2_FACTOR_KEYS if k != "X" and (k != "O" or has_objectives) and weights[k] > 0]
+    total = sum(weights[k] for k in active)
+    return {k: (weights[k] / total if (k in active and total > 0) else 0.0) for k in V2_FACTOR_KEYS}
+
+
+def v2_composite_to_score(composite: float) -> float:
+    """Map a v2 composite ratio onto the 0-10 rating scale (clamped, 2 dp)."""
+    return round(max(0.0, min(10.0, _piecewise_linear(max(0.0, composite), _COMBAT_RATIO_ANCHORS))), 2)
 
 
 def rate_actual_match_v2(
@@ -727,8 +804,13 @@ def rate_actual_match_v2(
     base_xp_team_rank: int | None = None,
     base_xp_match_rank: int | None = None,
     team_median_raw_xp: float | None = None,
+    match_has_carriers: bool | None = None,
 ) -> dict[str, Any]:
     """Rating v2 actual performance: 0-10 score plus an Impact PR on the PR scale.
+
+    `match_has_carriers`: False drops the anti-air factor (no planes to shoot), True scores it
+    normally, None (roster unknown, e.g. API-only battle records) makes it reward-only so a
+    zero is never counted against the player.
 
     Tier A (`replay_verified`): exact replay row with raw (pre-multiplier) XP and a usable lobby
     median; XP relative to the lobby anchors 40% of the composite. Tier B (`api_exact` /
@@ -820,25 +902,30 @@ def rate_actual_match_v2(
         0.6 * (pot / max(1.0, util["potential"] * tf)) + 0.4 * (life_share / 0.65), 0.0, 2.5
     )
     ratios["A"] = _clamp(planes / max(0.5, util["planes"]), 0.0, 2.5) if weights["A"] > 0 else 1.0
+    if match_has_carriers is None:
+        ratios["A"] = max(1.0, ratios["A"])
+    if not tier_a and ship_type in _V2_OBJECTIVE_REWARD_ONLY_CLASSES:
+        ratios["O"] = max(1.0, ratios["O"])
+    # Nobody in the lobby earned objective points (no-cap mode, early end...): the expectation is
+    # zero, so zero is normal rather than a 0x failure.
+    objective_neutral = ctx.get("lobby_objective_zero") is True and obj_units <= 0
+    if objective_neutral:
+        ratios["O"] = 1.0
 
-    # Effective weights for this tier.
-    if tier_a:
-        if used_fallback:
-            # Unknown ship expectations: lean on lobby-relative XP, which needs none.
-            rest = sum(weights[k] for k in V2_FACTOR_KEYS if k != "X")
-            scale = (1.0 - V2_FALLBACK_XP_WEIGHT) / rest if rest > 0 else 0.0
-            weights = {k: (V2_FALLBACK_XP_WEIGHT if k == "X" else weights[k] * scale) for k in V2_FACTOR_KEYS}
-    else:
-        active = [k for k in V2_FACTOR_KEYS if k != "X" and (k != "O" or has_objectives)]
-        total = sum(weights[k] for k in active)
-        weights = {k: (weights[k] / total if (k in active and total > 0) else 0.0) for k in V2_FACTOR_KEYS}
+    weights = v2_effective_weights(
+        weights,
+        tier_a=tier_a,
+        used_fallback=used_fallback,
+        match_has_carriers=match_has_carriers,
+        has_objectives=has_objectives,
+    )
 
     win_adj_c = (win_frac - 0.5) * 0.10  # +/-0.05 for a single win / loss
     team_dmg_pen = 0.002 * (max(0.0, team_damage / b) / 1000.0)
     weighted = sum(weights[k] * ratios.get(k, 0.0) for k in V2_FACTOR_KEYS if weights[k] > 0)
     composite = max(0.0, weighted + win_adj_c - team_dmg_pen)
     impact_pr = impact_pr_from_composite(composite)
-    score = round(max(0.0, min(10.0, _piecewise_linear(composite, _COMBAT_RATIO_ANCHORS))), 2)
+    score = v2_composite_to_score(composite)
     classic_pr = int(
         round(calculate_pr_single_ship(battles_delta, damage_delta, frags_delta, wins_delta, expected))
     )
@@ -875,6 +962,7 @@ def rate_actual_match_v2(
             "ratio": round(ratios[k], 3),
             "weight": round(weights[k], 4),
             "contribution": round(weights[k] * ratios[k], 4),
+            **({"neutral_reason": "no_lobby_objectives"} if k == "O" and objective_neutral else {}),
         }
         for k in V2_FACTOR_KEYS
         if k in ratios and weights[k] > 0
