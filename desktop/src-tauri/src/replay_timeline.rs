@@ -10,6 +10,8 @@ use std::path::Path;
 
 #[allow(dead_code)]
 pub const MAX_TIMELINE_JSON_BYTES: usize = 64 * 1024;
+// Used by `compact_hp_curve`, which is staged for the packet-stream extractor (still a stub below).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const BUCKET_MS: i64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,9 @@ pub struct CombatTimelineV1 {
 /// - both sides of sudden drops (>=15% max HP) and heals,
 /// - death (`hp == 0`),
 /// - first/last/min/max within each 10-second bucket for ordinary runs.
+///
+/// Only exercised by tests until `extract_timeline_from_file` decodes real packet streams.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compact_hp_curve(
     raw: &[HpPoint],
     intervals: &[DecodeInterval],

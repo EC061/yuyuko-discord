@@ -34,6 +34,7 @@ import {
   receivedBreakdown,
   xpBreakdown,
 } from "./postgame/statBreakdowns";
+import { avgTooltip, killsRatio, statBaselines, statRatioColor } from "./postgame/statTone";
 import { isExpectedFallback, resolvePlayerSignalTier, usePrFocus } from "./SignalQualityBadge";
 import type { Lang, PostGameSummaryResponse, PrFocusMode, RadarPlayer } from "../types";
 
@@ -165,6 +166,8 @@ function MiniStat({
   breakdown,
   testId,
   className,
+  valueColor,
+  valueTitle,
 }: {
   label: string;
   value: React.ReactNode;
@@ -173,17 +176,42 @@ function MiniStat({
   breakdown?: React.ReactNode | null;
   testId?: string;
   className?: string;
+  /** Colour of the value vs its average (`statRatioColor`); default text colour when undefined. */
+  valueColor?: string;
+  /** Native tooltip, e.g. the average the value is compared with. */
+  valueTitle?: string;
 }) {
+  // With a breakdown popover the average goes into the popover: a native title inside the hover trigger
+  // would stack a second (browser) tooltip on top of it.
+  const title = breakdown ? undefined : valueTitle;
+  const shown = valueColor ? (
+    <span style={{ color: valueColor }} title={title}>
+      {value}
+    </span>
+  ) : (
+    <span title={title}>{value}</span>
+  );
+  const popover =
+    breakdown && valueTitle ? (
+      <>
+        {breakdown}
+        <div className="mt-1.5 pt-1.5 border-t border-[var(--border-color)] text-[11px] text-[var(--text-muted)] num">
+          {valueTitle}
+        </div>
+      </>
+    ) : (
+      breakdown
+    );
   return (
     <div className={`min-w-0 ${className ?? ""}`}>
       <div className="text-[11px] text-[var(--text-muted)] truncate">{label}</div>
       <div className="text-[12px] font-semibold num text-[var(--text-primary)] truncate flex items-baseline gap-1">
         {breakdown ? (
-          <StatHover content={breakdown} ariaLabel={`${label} ${typeof value === "string" ? value : ""}`.trim()} testId={testId}>
-            {value}
+          <StatHover content={popover} ariaLabel={`${label} ${typeof value === "string" ? value : ""}`.trim()} testId={testId}>
+            {shown}
           </StatHover>
         ) : (
-          <span>{value}</span>
+          shown
         )}
         {sub && <span className="text-[11px] font-medium text-[var(--text-muted)] truncate">{sub}</span>}
       </div>
@@ -705,39 +733,70 @@ function SpotlightCard({
     return () => window.clearTimeout(t);
   }, [awaitingLlm]);
 
+  const baselines = statBaselines(p);
+  const kRatio = killsRatio(p.actual_frags, baselines.frags);
+  /** Tooltip: the single-ship average this value is coloured against, plus the ratio (colour is never the only cue). */
+  const avgTitle = (
+    actual: number | null | undefined,
+    avg: number | null,
+    opts?: { decimals?: boolean; exactInt?: boolean; withRatio?: boolean }
+  ) => {
+    const decimals = opts?.decimals ?? false;
+    const exactInt = opts?.exactInt ?? false;
+    const withRatio = opts?.withRatio ?? true;
+    const avgLabel =
+      avg !== null
+        ? `${zh ? "平均" : "Avg"} ${
+            decimals
+              ? avg.toFixed(2)
+              : exactInt
+                ? Math.round(avg).toLocaleString()
+                : formatCompactNumber(Math.round(avg))
+          }`
+        : null;
+    return avgTooltip(
+      avgLabel,
+      withRatio && avg !== null && actual !== null && actual !== undefined ? actual / avg : null
+    );
+  };
+
+  const handleTopClick = resolved
+    ? (e: React.MouseEvent<HTMLDivElement>) => {
+        if ((e.target as HTMLElement | null)?.closest?.("[data-stat-trigger]")) return;
+        onOpenBreakdown(p);
+      }
+    : undefined;
+  const topInteractiveCls = resolved
+    ? "cursor-pointer group-has-[[data-spotlight-top]:hover]/card:bg-[color-mix(in_srgb,var(--bg-subtle)_45%,transparent)]"
+    : "";
+
   return (
     <div
-      className="@container card overflow-hidden flex flex-col animate-in min-w-0"
+      // No `@container` here: container-type implies layout containment, which turns a subgrid back into an
+      // independent grid (CSS Grid 2), so header / tags / stats / review rows would stop lining up across cards.
+      data-testid={`spotlight-card-${p.nickname}`}
+      className="group/card card overflow-hidden grid grid-rows-subgrid row-span-4 animate-in min-w-0"
       style={p.is_self ? { boxShadow: "inset 2px 0 0 var(--accent)" } : undefined}
     >
-      {/* Top clickable stats area (sibling to review footer so nested buttons never collide with card click/keydown) */}
+      {/* Row 1: Identity + Ship + Right Hero Rating & PR */}
       <div
-        onClick={
-          resolved
-            ? (e) => {
-                if ((e.target as HTMLElement | null)?.closest?.("[data-stat-trigger]")) return;
-                onOpenBreakdown(p);
-              }
-            : undefined
-        }
+        onClick={handleTopClick}
+        data-spotlight-top=""
         data-testid={`spotlight-why-${p.nickname}`}
-        className={`p-3.5 flex-1 flex flex-col gap-2.5 min-w-0 transition-colors ${
-          resolved ? "cursor-pointer hover:bg-[color-mix(in_srgb,var(--bg-subtle)_45%,transparent)]" : ""
-        }`}
+        className={`px-3.5 pt-3.5 ${exact || tags.length > 0 ? "pb-2" : "pb-3.5"} min-w-0 transition-colors ${topInteractiveCls}`}
       >
-        {/* Identity + Right Hero Rating & PR */}
-        <div className="flex items-start justify-between gap-3 min-w-0">
+        <div className="flex items-start justify-between gap-2.5 min-w-0">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+            <div className="flex items-center gap-1.5 min-w-0">
               <span
-                className="text-[14px] font-semibold text-[var(--text-primary)] min-w-0 break-words [overflow-wrap:anywhere]"
+                className="text-[14px] font-semibold text-[var(--text-primary)] truncate min-w-0"
                 title={`${p.clan_tag ? `[${p.clan_tag}] ` : ""}${p.nickname}`}
               >
                 {p.clan_tag && <span className="text-[var(--text-muted)] font-normal">[{p.clan_tag}] </span>}
                 {p.nickname}
               </span>
               {showDilutedWarn && (
-                <span className="chip chip-warn">
+                <span className="chip chip-warn shrink-0">
                   {p.actual_battles_delta > 1
                     ? zh
                       ? `${p.actual_battles_delta}局均值`
@@ -748,7 +807,7 @@ function SpotlightCard({
                 </span>
               )}
               {showFallbackWarn && (
-                <span className="chip chip-warn">{zh ? "基准估算" : "Est."}</span>
+                <span className="chip chip-warn shrink-0">{zh ? "基准估算" : "Est."}</span>
               )}
             </div>
             <div className="meta mt-0.5 truncate">
@@ -758,7 +817,7 @@ function SpotlightCard({
           </div>
 
           {/* Right: PR pair + colored 0-10 numeral (no filled tile) */}
-          <div className="shrink-0 text-right flex items-start gap-3">
+          <div className="shrink-0 text-right flex items-start gap-2.5">
             {resolved && (impactPr !== null || classicPr !== null) && (
               <div className="flex flex-col items-end justify-center pt-0.5 num">
                 {(() => {
@@ -832,28 +891,66 @@ function SpotlightCard({
             </div>
           </div>
         </div>
+      </div>
 
-        {/* Tags (render nothing when empty) */}
-        {tags.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {tags.slice(0, 5).map((t) => (
-              <TagPill key={t.id} tag={t} zh={zh} />
-            ))}
-          </div>
-        )}
+      {/* Row 2: Tags (shared subgrid track so the stats divider aligns across the squad) */}
+      <div
+        onClick={handleTopClick}
+        data-spotlight-top=""
+        className={`min-w-0 transition-colors ${topInteractiveCls} ${
+          tags.length > 0 ? "px-3.5 pb-2.5 flex flex-wrap items-start content-start gap-1.5" : ""
+        }`}
+      >
+        {tags.slice(0, 5).map((t) => (
+          <TagPill key={t.id} tag={t} zh={zh} />
+        ))}
+      </div>
 
-        {/* Compact stats grid (includes uploader XP & credits neutrally when present) */}
+      {/* Row 3: Compact stats grid + Damage by type + Ribbons */}
+      <div
+        onClick={handleTopClick}
+        data-spotlight-top=""
+        className={`@container min-w-0 transition-colors ${topInteractiveCls} ${
+          exact ? "px-3.5 pb-3.5 flex flex-col gap-2.5" : ""
+        }`}
+      >
         {exact && (
-          <div className="grid grid-cols-2 @[320px]:grid-cols-4 gap-x-3 gap-y-1.5 py-2 border-t border-[var(--border-color)] min-w-0">
+          <div className="grid grid-cols-2 @[232px]:grid-cols-4 gap-x-3 gap-y-1.5 pt-2 border-t border-[var(--border-color)] min-w-0">
+            {replay && (
+              <MiniStat
+                label={zh ? "裸经验" : "Base XP"}
+                value={baseXp !== null ? baseXp.toLocaleString() : formatCompactNumber(p.actual_xp)}
+                sub={effectiveTeamRank === 1 ? "#1" : undefined}
+                valueColor={statRatioColor(baseXp, baselines.baseXp)}
+                valueTitle={avgTitle(baseXp, baselines.baseXp, { exactInt: true })}
+              />
+            )}
+            <MiniStat
+              label={zh ? "击杀" : "Kills"}
+              value={String(p.actual_frags ?? "-")}
+              valueColor={statRatioColor(kRatio, 1)}
+              valueTitle={avgTitle(p.actual_frags, baselines.frags, { decimals: true, withRatio: false })}
+            />
             <MiniStat
               label={zh ? "伤害" : "DMG"}
               value={formatCompactNumber(p.actual_damage)}
               breakdown={replay ? damageBreakdown(p, zh) : null}
               testId={`stat-damage-${p.nickname}`}
+              valueColor={statRatioColor(p.actual_damage, baselines.damage)}
+              valueTitle={avgTitle(p.actual_damage, baselines.damage)}
             />
-            <MiniStat label={zh ? "击杀" : "Kills"} value={String(p.actual_frags ?? "-")} />
-            <MiniStat label={zh ? "点亮" : "Spot"} value={formatCompactNumber(p.actual_spotting)} />
-            <MiniStat label={zh ? "潜在" : "Pot"} value={formatCompactNumber(p.actual_potential)} />
+            <MiniStat
+              label={zh ? "点亮" : "Spot"}
+              value={formatCompactNumber(p.actual_spotting)}
+              valueColor={statRatioColor(p.actual_spotting, baselines.spotting)}
+              valueTitle={avgTitle(p.actual_spotting, baselines.spotting)}
+            />
+            <MiniStat
+              label={zh ? "潜在" : "Pot"}
+              value={formatCompactNumber(p.actual_potential)}
+              valueColor={statRatioColor(p.actual_potential, baselines.potential)}
+              valueTitle={avgTitle(p.actual_potential, baselines.potential)}
+            />
             {replay && (
               <>
                 <MiniStat
@@ -867,11 +964,6 @@ function SpotlightCard({
                   value={p.actual_survived ? (zh ? "存活" : "Survived") : formatDuration(p.actual_life_time_sec)}
                 />
                 <MiniStat label={zh ? "命中率" : "Acc"} value={accuracy !== null ? `${accuracy}%` : "-"} />
-                <MiniStat
-                  label={zh ? "裸经验" : "Base XP"}
-                  value={baseXp !== null ? baseXp.toLocaleString() : formatCompactNumber(p.actual_xp)}
-                  sub={effectiveTeamRank === 1 ? "#1" : undefined}
-                />
                 {p.earned_xp != null && (
                   <MiniStat
                     label={zh ? "结算经验" : "Ship XP"}
@@ -896,7 +988,7 @@ function SpotlightCard({
                       sub={`${zh ? "净" : "net"} ${formatCompactNumber(p.earned_credits)}`}
                       breakdown={creditsBreakdown(earned, zh, p.earned_source_names)}
                       testId={`stat-credits-${p.nickname}`}
-                      className="@[320px]:col-span-2"
+                      className="@[232px]:col-span-2"
                     />
                   ) : (
                     <MiniStat label={zh ? "银币" : "Credits"} value={formatCompactNumber(p.earned_credits)} />
@@ -942,37 +1034,36 @@ function SpotlightCard({
         )}
       </div>
 
-      {/* Sibling match review footer */}
-      {showFooter && (
+      {/* Row 4: Sibling match review footer */}
+      {showFooter ? (
         <div
-          className="mt-auto px-3.5 py-2.5 border-t border-[var(--border-color)] space-y-1.5"
+          className="px-3.5 py-2.5 border-t border-[var(--border-color)] space-y-1.5"
           aria-live="polite"
         >
           {showAiView && aiResp?.summary ? (
             <>
-              <div className="flex items-start justify-between gap-2 flex-wrap">
-                <span className="text-[12.5px] font-semibold text-[var(--text-primary)] leading-snug break-words min-w-0 flex-1">
-                  {aiResp.summary.headline}
-                </span>
-                <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                <div className="flex items-center gap-1.5 min-w-0">
                   {aiResp.status === "failed_cooldown" ? (
                     <>
                       <span className="chip chip-warn">{zh ? "接口失败 · 本地回退" : "Fallback"}</span>
                       {!isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() => handleRequestAiReview(false)}
-                        disabled={aiLoading}
-                        data-testid={`spotlight-ai-retry-${p.nickname}`}
-                        className="inline-flex items-center h-[20px] px-1.5 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--accent-text)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
-                      >
-                        {aiLoading ? (zh ? "重试中…" : "Retrying…") : zh ? "重试" : "Retry"}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRequestAiReview(false)}
+                          disabled={aiLoading}
+                          data-testid={`spotlight-ai-retry-${p.nickname}`}
+                          className="inline-flex items-center h-[20px] px-1.5 rounded-[4px] text-[11px] font-medium border border-[var(--border-color)] text-[var(--accent-text)] hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50"
+                        >
+                          {aiLoading ? (zh ? "重试中…" : "Retrying…") : zh ? "重试" : "Retry"}
+                        </button>
                       )}
                     </>
                   ) : (
                     <span className="chip chip-neutral">{formatModelLabel(aiResp.model_id)}</span>
                   )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
                   {isAdmin && canAiReview && (
                     <button
                       type="button"
@@ -997,6 +1088,9 @@ function SpotlightCard({
                   </button>
                 </div>
               </div>
+              <h4 className="text-[13px] font-semibold text-[var(--text-primary)] leading-snug break-words">
+                {aiResp.summary.headline}
+              </h4>
               <p className="text-[12.5px] leading-relaxed text-[var(--text-primary)] break-words">
                 {aiResp.summary.summary}
               </p>
@@ -1090,6 +1184,8 @@ function SpotlightCard({
             </div>
           )}
         </div>
+      ) : (
+        <div />
       )}
     </div>
   );
@@ -1136,16 +1232,13 @@ export function SquadSpotlight({
     if (onOpenBreakdown) onOpenBreakdown(p);
     else setFallbackDrawerPlayer(p);
   };
-  const cols =
-    players.length >= 3
-      ? "@[660px]:grid-cols-2 @[960px]:grid-cols-3"
-      : players.length === 2
-        ? "@[660px]:grid-cols-2"
-        : "";
+  // Whole squad on one row (max 3). Cards are subgrid items spanning all four rows (header, tags, stats,
+  // review footer), so every band and divider lines up across cards regardless of nickname or tag counts.
+  const cols = players.length >= 3 ? "grid-cols-3" : players.length === 2 ? "grid-cols-2" : "grid-cols-1";
   return (
     <section className="@container space-y-2 min-w-0">
       <div className="section-label px-0.5 truncate">{title}</div>
-      <div className={`grid grid-cols-1 ${cols} gap-3 items-stretch min-w-0`}>
+      <div className={`grid ${cols} grid-rows-[auto_auto_auto_auto] gap-x-3 gap-y-0 items-stretch min-w-0`}>
         {players.map((p) => (
           <SpotlightCard
             key={`${matchId}-${p.team}-${p.nickname}-${p.ship_id}`}

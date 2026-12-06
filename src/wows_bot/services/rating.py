@@ -772,6 +772,45 @@ def v2_composite_to_score(composite: float) -> float:
     return round(max(0.0, min(10.0, _piecewise_linear(max(0.0, composite), _COMBAT_RATIO_ANCHORS))), 2)
 
 
+def resolve_ship_expected_raw_xp(
+    ship_id: int,
+    *,
+    empirical_xp_baselines: dict[str, Any] | None = None,
+    population_baselines: dict[int, dict[str, float]] | None = None,
+) -> tuple[float | None, str | None]:
+    """Resolve a strictly single-ship expected de-won Raw XP baseline.
+
+    Sources (never falls back to class / ship-type averages):
+    1. Replay-verified per-ship empirical median (`ship_empirical`, >= 30 samples)
+    2. WG Vortex per-ship aggregated `original_exp` (`ship_vortex`, >= 2 players or >= 30 battles)
+    When both exist, blends smoothly toward the replay empirical baseline as samples grow.
+    """
+    emp = empirical_xp_baselines or {}
+    emp_is_ship = emp.get("cohort_is_ship", True) is not False
+    n_emp = int(emp.get("cohort_samples") or 0) if emp_is_ship else 0
+    emp_xp = float(emp.get("ship_expected_raw_xp") or 0.0) if emp_is_ship else 0.0
+    has_emp = n_emp >= V2_EMPIRICAL_MIN_SAMPLES and math.isfinite(emp_xp) and emp_xp > 0
+
+    pop = (population_baselines or {}).get(ship_id) or {}
+    pop_xp = float(pop.get("avg_raw_xp") or 0.0)
+    pop_players = float(pop.get("xp_sample_players") or 0.0)
+    pop_battles = float(pop.get("xp_total_battles") or 0.0)
+    has_pop = (
+        math.isfinite(pop_xp)
+        and 100.0 <= pop_xp <= 4000.0
+        and (pop_players >= 2.0 or pop_battles >= 30.0)
+    )
+
+    if has_emp and has_pop:
+        w = min(0.85, n_emp / (n_emp + 60.0))
+        return w * emp_xp + (1.0 - w) * pop_xp, "ship_empirical"
+    if has_emp:
+        return emp_xp, "ship_empirical"
+    if has_pop:
+        return pop_xp, "ship_vortex"
+    return None, None
+
+
 def rate_actual_match_v2(
     *,
     ship_id: int,
@@ -967,6 +1006,19 @@ def rate_actual_match_v2(
         for k in V2_FACTOR_KEYS
         if k in ratios and weights[k] > 0
     ]
+    expected_raw_xp, expected_raw_xp_source = resolve_ship_expected_raw_xp(
+        ship_id,
+        empirical_xp_baselines=empirical_xp_baselines,
+        population_baselines=population_baselines,
+    )
+    expected_raw_xp_fields: dict[str, Any] = (
+        {
+            "expected_raw_xp": round(expected_raw_xp, 1),
+            "expected_raw_xp_source": expected_raw_xp_source,
+        }
+        if expected_raw_xp is not None
+        else {}
+    )
     return {
         "actual_rating": score,
         "tier_key": tier_key,
@@ -985,6 +1037,10 @@ def rate_actual_match_v2(
             "expected_source": expected_source,
             "expected_damage": round(expected.average_damage, 1),
             "expected_frags": round(expected.average_frags, 2),
+            # Ship utility baselines (unscaled; multiply by time_factor like the S / T ratios do).
+            "expected_spotting": round(util["spotting"], 1),
+            "expected_potential": round(util["potential"], 1),
+            **expected_raw_xp_fields,
             "classic_pr": classic_pr,
             "impact_pr": impact_pr,
             "composite_ratio": round(composite, 3),

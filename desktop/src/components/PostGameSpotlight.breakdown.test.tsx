@@ -195,6 +195,67 @@ describe("Spotlight stat hover breakdowns", () => {
     expect(t.getByText("+42,000")).toBeTruthy();
   });
 
+  it("colours stats against single-ship averages in Base XP, Kills, Damage order", () => {
+    renderCard(
+      mkPlayer({
+        actual_win: true,
+        actual_base_xp: 1800,
+        actual_frags: 2,
+        actual_breakdown: {
+          expected_damage: 70000,
+          expected_frags: 1,
+          expected_spotting: 25000,
+          expected_potential: 1600000,
+          expected_raw_xp: 1000, // 1500 expected Base XP on a win → 1800/1500 = 1.20× (very good green)
+          time_factor: 1,
+          factors: [{ key: "X", ratio: 0.5, weight: 0.3 }],
+        },
+      })
+    );
+    // Order: Base XP first, Kills second, Damage third.
+    const card = screen.getByTestId("spotlight-card-SelfPlayer");
+    const html = card.innerHTML;
+    expect(html.indexOf("Base XP")).toBeLessThan(html.indexOf("Kills"));
+    expect(html.indexOf("Kills")).toBeLessThan(html.indexOf("DMG"));
+
+    // Base XP uses the single-ship average (1,500 on win), ignoring class-adjusted factor X (0.5).
+    expect(screen.getByTitle(/Avg 1,500 · 1\.20×/).style.color).toBe("rgb(43, 122, 11)");
+
+    // 139k vs 70k avg (1.99×) → purple band; the coloured span sits inside the hover trigger.
+    const dmg = screen.getByTestId("stat-damage-SelfPlayer");
+    const colored = dmg.querySelector("span[style]") as HTMLElement;
+    expect(colored.style.color).toBe("rgb(184, 50, 230)");
+    expect(colored.getAttribute("title")).toBeNull(); // no native tooltip stacked on the popover
+    fireEvent.focus(dmg);
+    expect(within(screen.getByRole("tooltip")).getByText(/Avg 70k · 1\.99×/)).toBeTruthy();
+    fireEvent.blur(dmg);
+    // Spotting has no popover: a native title carries the average and ratio.
+    expect(screen.getByTitle(/Avg 25k · 1\.10×/).style.color).toBe("rgb(66, 168, 0)");
+    // Kills: log-scaled colour, tooltip shows the average only.
+    expect(screen.getByTitle("Avg 1.00").style.color).toBe("rgb(0, 166, 153)");
+  });
+
+  it("cards use a 4-row subgrid without layout containment so headers, tags, stats and reviews line up", () => {
+    renderCard(mkPlayer());
+    const card = screen.getByTestId("spotlight-card-SelfPlayer");
+    expect(card.className).toContain("grid-rows-subgrid");
+    expect(card.className).toContain("row-span-4");
+    // container-type (Tailwind `@container`) implies layout containment, which disables subgrid.
+    expect(card.className.split(/\s+/)).not.toContain("@container");
+    expect(card.parentElement!.className).toContain("grid-rows-[auto_auto_auto_auto]");
+  });
+
+  it("renders the AI review headline on its own full-width row below the model and action controls", async () => {
+    vi.mocked(getPlayerPostGameSummary).mockResolvedValueOnce({ status: 200, ok: true, body: mkResp() });
+    renderCard(mkPlayer(), { isAdmin: true });
+    const heading = await screen.findByRole("heading", { level: 4, name: "Ran a BBQ stand, nobody paid" });
+    const regenBtn = screen.getByTestId("spotlight-ai-regenerate-SelfPlayer");
+    const backBtn = screen.getByTestId("spotlight-ai-back-SelfPlayer");
+    // Controls sit in their own toolbar sibling, never sharing a flex row with the headline.
+    expect(heading.parentElement).not.toBe(regenBtn.parentElement);
+    expect(heading.parentElement).not.toBe(backBtn.parentElement);
+  });
+
   it("hover opens after a short delay; stats never open the rating drawer but the rating does", () => {
     vi.useFakeTimers();
     const onOpen = renderCard(mkPlayer());
