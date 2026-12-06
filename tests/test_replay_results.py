@@ -1462,7 +1462,7 @@ def _row_key(raw: dict[str, Any], account_db_id: int) -> str:
 
 def test_v2_normalization_extracts_domination_objectives_and_signals() -> None:
     out = normalize_results(_raw(), _constants())
-    assert out["normalization_version"] == NORMALIZATION_VERSION == 5
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 6
     by_id = {p["account_db_id"]: p for p in out["players"]}
 
     me = by_id[out["uploader_account_db_id"]]
@@ -2573,3 +2573,46 @@ def test_null_objective_columns_never_prove_a_capture_less_lobby() -> None:
     for row in raw["playersPublicInfo"].values():
         null_cp(row)
     assert all(p["cp_capture_points"] == 0.0 and p["cp_objectives_null"] for p in normalize_results(raw, consts)["players"])
+
+
+def test_v6_killer_weapon_uses_damage_stat_weapon_enum_and_dbomb_category() -> None:
+    """Real 15.10 fixture proves killer_weapon is DamageStatWeapon (not DEATH_REASONS), and received_damage_dbomb -> depth_charge."""
+    consts = _constants()
+    idx = consts["CLIENT_PUBLIC_RESULTS_INDICES"]
+    out = normalize_results(_raw(), consts)
+    by_id = {p["account_db_id"]: p for p in out["players"]}
+
+    # Verified against actual received/dealt damage in replay_results_15_10.json:
+    assert by_id[1007]["killer_weapon"] == "TORPEDO_DEEP"  # 59 (absent from DEATH_REASONS)
+    assert by_id[1020]["killer_weapon"] == "BOMB_HE"       # 11 (was wrongly SEA_MINE)
+    assert by_id[1018]["killer_weapon"] == "HE_SHELL"      # 2  (was wrongly ATBA)
+    assert by_id[1005]["killer_weapon"] == "AP_SHELL"      # 1  (was generic ARTILLERY)
+    assert by_id[1019]["killer_weapon"] == "TORPEDO"       # 7  (was wrongly RAM)
+    assert by_id[1003]["killer_weapon"] == "BURNING"       # 17 (was wrongly AP_SHELL)
+    assert by_id[1001]["killer_weapon"] == "ATBA_HE"       # 4  (was wrongly BOMB)
+    assert by_id[1008]["killer_weapon"] is None            # survived
+    assert out["first_blood"]["weapon"] == "TORPEDO_DEEP"
+
+    # Ship-dropped depth charges received (`received_damage_dbomb`) categorize under `depth_charge`, not `other`.
+    raw_dbomb = _raw()
+    raw_dbomb["playersPublicInfo"]["1015"][idx["received_damage_dbomb"]] = 4500
+    out_dbomb = normalize_results(raw_dbomb, consts)
+    p15 = next(p for p in out_dbomb["players"] if p["account_db_id"] == 1015)
+    assert p15["received_damage_breakdown"]["depth_charge"] == 4500
+    assert "other" not in p15["received_damage_breakdown"]
+
+    # v6 upload heals poisoned v5 killer_weapon / received_damage_breakdown / kill_feed without 409 conflict.
+    v5_existing = copy.deepcopy(out_dbomb)
+    v5_existing["normalization_version"] = 5
+    for p in v5_existing["players"]:
+        if p["account_db_id"] == 1003:
+            p["killer_weapon"] = "AP_SHELL"  # old DEATH_REASONS bug for id 17
+        if p["account_db_id"] == 1015:
+            p["received_damage_breakdown"] = {"ap": 23650, "other": 4500}
+    v5_existing["kill_feed"] = [{**d, "weapon": "SEA_MINE"} for d in v5_existing["kill_feed"]]
+    merged = merge_results(v5_existing, out_dbomb)
+    assert merged["normalization_version"] == NORMALIZATION_VERSION == 6
+    m_by_id = {p["account_db_id"]: p for p in merged["players"]}
+    assert m_by_id[1003]["killer_weapon"] == "BURNING"
+    assert m_by_id[1015]["received_damage_breakdown"]["depth_charge"] == 4500
+    assert merged["first_blood"]["weapon"] == "TORPEDO_DEEP"
