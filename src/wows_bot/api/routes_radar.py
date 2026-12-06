@@ -193,6 +193,9 @@ async def get_match_detail(
     if match is None:
         raise HTTPException(status_code=404, detail="match_not_found")
     await asyncio.to_thread(container.radar.hydrate_teammate_replay_status, [match])
+    missing_xp = await asyncio.to_thread(container.radar.hydrate_ship_xp_baselines, match)
+    if missing_xp and match.get("realm"):
+        container.radar.schedule_vortex_xp_sampling(match["realm"], match.get("players") or [])
     # Strip internal pre_ship_snapshot dict and enemy earnings before returning to client
     return {"match": serialize_match_for_client(match)}
 

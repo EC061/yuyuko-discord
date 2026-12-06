@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -900,6 +900,22 @@ MIGRATION_V16_SQL: tuple[str, ...] = (
     """,
 )
 
+MIGRATION_V17_SQL: tuple[str, ...] = (
+    "ALTER TABLE ship_population_baselines ADD COLUMN xp_sample_players INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE ship_population_baselines ADD COLUMN xp_total_battles INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE ship_population_baselines ADD COLUMN avg_raw_xp REAL NOT NULL DEFAULT 0.0",
+    "ALTER TABLE ship_population_baselines ADD COLUMN avg_base_xp REAL NOT NULL DEFAULT 0.0",
+    """
+    CREATE TABLE IF NOT EXISTS vortex_sampled_accounts (
+        realm TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        sampled_at INTEGER NOT NULL,
+        PRIMARY KEY (realm, account_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_vortex_sampled_at ON vortex_sampled_accounts(sampled_at)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -917,6 +933,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     14: MIGRATION_V14_SQL,
     15: MIGRATION_V15_SQL,
     16: MIGRATION_V16_SQL,
+    17: MIGRATION_V17_SQL,
 }
 
 

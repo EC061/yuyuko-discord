@@ -160,6 +160,9 @@ export interface ActualBreakdownV2 {
   /** Ship utility baselines, unscaled: multiply by `time_factor` like the rating's S / T ratios do. */
   expected_spotting?: number;
   expected_potential?: number;
+  /** Single-ship expected de-won Raw XP, unscaled: multiply by `time_factor` (and ×1.5 on win for Base XP). */
+  expected_raw_xp?: number | null;
+  expected_raw_xp_source?: "ship_empirical" | "ship_vortex" | string | null;
   time_factor?: number;
   /** Replay only: raw XP vs lobby median × class factor (`k_class`). */
   x_lobby?: number;

@@ -1608,12 +1608,16 @@ class AccountsRepository:
                 "avg_potential": float(r["avg_potential"]),
                 "avg_planes": float(r["avg_planes"]),
                 "avg_survival": float(r["avg_survival"]),
+                "xp_sample_players": float(r.get("xp_sample_players") or 0.0),
+                "xp_total_battles": float(r.get("xp_total_battles") or 0.0),
+                "avg_raw_xp": float(r.get("avg_raw_xp") or 0.0),
+                "avg_base_xp": float(r.get("avg_base_xp") or 0.0),
             }
             for r in rows
         }
 
     def record_ship_population_samples(self, samples: list[dict[str, float | int]]) -> None:
-        """Update running weighted per-ship utility averages strictly from server-fetched WG stats."""
+        """Update running weighted per-ship utility and Vortex Base/Raw XP averages."""
         if not samples:
             return
         now = int(time.time())
@@ -1623,32 +1627,60 @@ class AccountsRepository:
                 battles = int(s["battles"])
                 if battles < 10:
                     continue
+                raw_xp = s.get("avg_raw_xp")
+                base_xp = s.get("avg_base_xp")
+                has_xp = (
+                    raw_xp is not None
+                    and base_xp is not None
+                    and 100.0 <= float(raw_xp) <= 4000.0
+                    and 100.0 <= float(base_xp) <= 5000.0
+                )
+                # Cap incremental weight per player at 300 battles so one super-grinder doesn't dominate
+                w_new = min(battles, 300)
                 cur = tx.query("SELECT * FROM ship_population_baselines WHERE ship_id = ?", [sid])
                 if not cur:
                     tx.execute(
                         """
                         INSERT INTO ship_population_baselines (
                             ship_id, sample_players, total_battles,
-                            avg_spotting, avg_potential, avg_planes, avg_survival, updated_at
-                        ) VALUES (?, 1, ?, ?, ?, ?, ?, ?)
+                            avg_spotting, avg_potential, avg_planes, avg_survival,
+                            xp_sample_players, xp_total_battles, avg_raw_xp, avg_base_xp,
+                            updated_at
+                        ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         [
                             sid,
-                            battles,
+                            w_new,
                             float(s["avg_spotting"]),
                             float(s["avg_potential"]),
                             float(s["avg_planes"]),
                             float(s["avg_survival"]),
+                            1 if has_xp else 0,
+                            w_new if has_xp else 0,
+                            float(raw_xp) if has_xp else 0.0,
+                            float(base_xp) if has_xp else 0.0,
                             now,
                         ],
                     )
                 else:
                     r = cur[0]
                     old_b = int(r["total_battles"])
-                    # Cap incremental weight per player at 300 battles so one super-grinder doesn't dominate
-                    w_new = min(battles, 300)
                     w_old = min(old_b, 50000)
                     denom = max(1, w_old + w_new)
+                    xp_players = int(r.get("xp_sample_players") or 0)
+                    xp_battles = int(r.get("xp_total_battles") or 0)
+                    old_raw_xp = float(r.get("avg_raw_xp") or 0.0)
+                    old_base_xp = float(r.get("avg_base_xp") or 0.0)
+                    if has_xp:
+                        xp_w_old = min(xp_battles, 50000)
+                        xp_denom = max(1, xp_w_old + w_new)
+                        new_raw_xp = (old_raw_xp * xp_w_old + float(raw_xp) * w_new) / xp_denom
+                        new_base_xp = (old_base_xp * xp_w_old + float(base_xp) * w_new) / xp_denom
+                        xp_players += 1
+                        xp_battles += w_new
+                    else:
+                        new_raw_xp = old_raw_xp
+                        new_base_xp = old_base_xp
                     tx.execute(
                         """
                         UPDATE ship_population_baselines
@@ -1658,6 +1690,10 @@ class AccountsRepository:
                             avg_potential = ?,
                             avg_planes = ?,
                             avg_survival = ?,
+                            xp_sample_players = ?,
+                            xp_total_battles = ?,
+                            avg_raw_xp = ?,
+                            avg_base_xp = ?,
                             updated_at = ?
                         WHERE ship_id = ?
                         """,
@@ -1667,10 +1703,84 @@ class AccountsRepository:
                             (float(r["avg_potential"]) * w_old + float(s["avg_potential"]) * w_new) / denom,
                             (float(r["avg_planes"]) * w_old + float(s["avg_planes"]) * w_new) / denom,
                             (float(r["avg_survival"]) * w_old + float(s["avg_survival"]) * w_new) / denom,
+                            xp_players,
+                            xp_battles,
+                            new_raw_xp,
+                            new_base_xp,
                             now,
                             sid,
                         ],
                     )
+
+    def filter_unsampled_vortex_accounts(
+        self,
+        realm: str,
+        account_ids: list[int],
+        *,
+        cooldown_seconds: int = 7 * 86400,
+        limit: int = 3,
+    ) -> list[int]:
+        """Return up to `limit` distinct account_ids not sampled from Vortex within `cooldown_seconds`."""
+        unique = list(dict.fromkeys(int(a) for a in account_ids if a and int(a) > 0))
+        if not unique or limit <= 0:
+            return []
+        cutoff = int(time.time()) - max(60, int(cooldown_seconds))
+        placeholders = ",".join("?" for _ in unique)
+        rows = self.db.query(
+            f"""
+            SELECT account_id FROM vortex_sampled_accounts
+            WHERE realm = ? AND account_id IN ({placeholders}) AND sampled_at >= ?
+            """,
+            [realm, *unique, cutoff],
+        )
+        recent = {int(r["account_id"]) for r in rows}
+        return [aid for aid in unique if aid not in recent][:limit]
+
+    def mark_vortex_accounts_sampled(self, realm: str, account_ids: list[int]) -> None:
+        unique = list(dict.fromkeys(int(a) for a in account_ids if a and int(a) > 0))
+        if not unique:
+            return
+        now = int(time.time())
+        with self.db.transaction() as tx:
+            for aid in unique:
+                tx.execute(
+                    """
+                    INSERT INTO vortex_sampled_accounts (realm, account_id, sampled_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(realm, account_id) DO UPDATE SET sampled_at = excluded.sampled_at
+                    """,
+                    [realm, aid, now],
+                )
+
+    def list_vortex_sample_candidates(
+        self,
+        *,
+        limit: int = 10,
+        cooldown_seconds: int = 7 * 86400,
+    ) -> list[tuple[str, int]]:
+        """Pick recently seen accounts across realms that have not been Vortex-sampled recently."""
+        if limit <= 0:
+            return []
+        cutoff = int(time.time()) - max(60, int(cooldown_seconds))
+        rows = self.db.query(
+            """
+            SELECT c.realm, c.account_id
+            FROM (
+                SELECT realm, account_id, updated_at AS seen_at FROM player_name_cache
+                UNION ALL
+                SELECT realm, account_id, last_battle_time AS seen_at FROM tracked_accounts
+                WHERE hidden_profile = 0
+            ) c
+            LEFT JOIN vortex_sampled_accounts v
+              ON v.realm = c.realm AND v.account_id = c.account_id
+            WHERE v.sampled_at IS NULL OR v.sampled_at < ?
+            GROUP BY c.realm, c.account_id
+            ORDER BY MAX(c.seen_at) DESC
+            LIMIT ?
+            """,
+            [cutoff, int(limit)],
+        )
+        return [(str(r["realm"]), int(r["account_id"])) for r in rows if r["realm"] and int(r["account_id"] or 0) > 0]
 
     # ------------------------------------------------------------------
     # Live Matches & Post-Game Summaries (per-owner access enforced)

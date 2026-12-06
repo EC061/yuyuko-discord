@@ -24,11 +24,13 @@ describe("statRatioColor", () => {
 describe("statBaselines", () => {
   it("scales ship baselines by the short-game time factor and floors expected kills", () => {
     const p = {
+      actual_win: true,
       actual_breakdown: {
         expected_damage: 60000,
         expected_frags: 0.05,
         expected_spotting: 20000,
         expected_potential: 400000,
+        expected_raw_xp: 1000,
         time_factor: 0.5,
         x_lobby: 0.9,
         factors: [{ key: "X", ratio: 1.12, weight: 0.3 }],
@@ -39,8 +41,25 @@ describe("statBaselines", () => {
       frags: 0.15,
       spotting: 10000,
       potential: 200000,
-      xpRatio: 1.12,
+      baseXp: 750, // 1000 * 0.5 (tf) * 1.5 (win)
     });
+  });
+
+  it("uses 1.0x expected Base XP on losses and ignores class-adjusted x_lobby when expected_raw_xp is absent", () => {
+    const loss = statBaselines({
+      actual_win: false,
+      actual_breakdown: { expected_raw_xp: 1100, time_factor: 1 },
+    } as unknown as RadarPlayer);
+    expect(loss.baseXp).toBe(1100);
+
+    const noShipXp = statBaselines({
+      actual_win: false,
+      actual_breakdown: {
+        x_lobby: 0.55,
+        factors: [{ key: "X", ratio: 0.55, weight: 0.3 }],
+      },
+    } as unknown as RadarPlayer);
+    expect(noShipXp.baseXp).toBeNull();
   });
 
   it("returns nulls for matches stored before the baselines existed", () => {
@@ -49,7 +68,7 @@ describe("statBaselines", () => {
     expect(b.spotting).toBeNull();
     expect(b.potential).toBeNull();
     expect(b.frags).toBeNull();
-    expect(b.xpRatio).toBeNull();
+    expect(b.baseXp).toBeNull();
   });
 });
 

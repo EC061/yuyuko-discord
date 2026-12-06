@@ -581,3 +581,63 @@ def test_v2_breakdown_exposes_utility_baselines_matching_the_ratios() -> None:
     assert bd["expected_spotting"] > 0 and bd["expected_potential"] > 0
     s_ratio = next(f["ratio"] for f in bd["factors"] if f["key"] == "S")
     assert s_ratio == pytest.approx(min(2.5, 20000 / (bd["expected_spotting"] * bd["time_factor"])), rel=1e-2)
+
+
+def test_v2_breakdown_exposes_only_single_ship_expected_raw_xp() -> None:
+    # No single-ship XP data -> omitted (never falls back to class/ship-type).
+    no_ship = _avg_dd(
+        raw_xp=1200,
+        empirical_xp_baselines={
+            "ship_expected_raw_xp": 1150.0,
+            "cohort_samples": 120,
+            "cohort_is_ship": False,
+        },
+    )
+    assert "expected_raw_xp" not in no_ship["breakdown"]
+
+    # Vortex single-ship aggregated original_exp baseline (>= 2 players or >= 30 battles).
+    vortex_only = _avg_dd(
+        raw_xp=1200,
+        population_baselines={
+            DD: {
+                "sample_players": 4.0,
+                "total_battles": 80.0,
+                "avg_spotting": 40000.0,
+                "avg_potential": 500000.0,
+                "avg_planes": 2.0,
+                "avg_survival": 0.4,
+                "xp_sample_players": 4.0,
+                "xp_total_battles": 80.0,
+                "avg_raw_xp": 1180.0,
+                "avg_base_xp": 1475.0,
+            }
+        },
+    )
+    assert vortex_only["breakdown"]["expected_raw_xp"] == pytest.approx(1180.0)
+    assert vortex_only["breakdown"]["expected_raw_xp_source"] == "ship_vortex"
+
+    # Single-ship replay empirical baseline blends smoothly with Vortex when both exist.
+    both = _avg_dd(
+        raw_xp=1200,
+        empirical_xp_baselines={
+            "ship_expected_raw_xp": 1300.0,
+            "cohort_samples": 60,
+            "cohort_is_ship": True,
+        },
+        population_baselines={
+            DD: {
+                "sample_players": 4.0,
+                "total_battles": 80.0,
+                "avg_spotting": 40000.0,
+                "avg_potential": 500000.0,
+                "avg_planes": 2.0,
+                "avg_survival": 0.4,
+                "xp_sample_players": 4.0,
+                "xp_total_battles": 80.0,
+                "avg_raw_xp": 1100.0,
+                "avg_base_xp": 1375.0,
+            }
+        },
+    )
+    assert both["breakdown"]["expected_raw_xp"] == pytest.approx(1200.0)  # w = 60/120 = 0.5
+    assert both["breakdown"]["expected_raw_xp_source"] == "ship_empirical"
