@@ -2526,3 +2526,111 @@ async def test_poller_survives_clan_504_and_worker_disables_deleted_discord_chan
         await wg.aclose()
         await pr_client.aclose()
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_vortex_ship_xp_sampling_and_hydration(tmp_path: Path) -> None:
+    dbm = DatabaseManager(tmp_path / "vortex_xp.db").open()
+    repo = Repository(dbm)
+    accounts = AccountsRepository(dbm)
+    wg = WGApiClient("test_key")
+    events = EventBus()
+    radar = RadarService(repo, accounts, wg, events, enable_vortex_xp_sampling=True)
+
+    ship_id = 3760109552
+    try:
+        with respx.mock:
+            respx.get("https://vortex.worldofwarships.com/api/accounts/101/ships/pvp/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "101": {
+                                "hidden_profile": False,
+                                "statistics": {
+                                    str(ship_id): {
+                                        "pvp": {
+                                            "battles_count": 20,
+                                            "wins": 10,
+                                            "original_exp": 25000,  # avg_base=1250, avg_raw=25000/25=1000
+                                            "scouting_damage": 600000,
+                                            "art_agro": 20000000,
+                                            "tpd_agro": 2000000,
+                                            "planes_killed": 40,
+                                            "survived": 10,
+                                        }
+                                    },
+                                    "999": {"pvp": {"battles_count": 3, "wins": 1, "original_exp": 3000}},
+                                },
+                            }
+                        },
+                    },
+                )
+            )
+            respx.get("https://vortex.worldofwarships.com/api/accounts/102/ships/pvp/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "data": {
+                            "102": {
+                                "hidden_profile": False,
+                                "statistics": {
+                                    str(ship_id): {
+                                        "pvp": {
+                                            "battles_count": 20,
+                                            "wins": 10,
+                                            "original_exp": 30000,  # avg_base=1500, avg_raw=30000/25=1200
+                                            "scouting_damage": 800000,
+                                            "art_agro": 24000000,
+                                            "tpd_agro": 2000000,
+                                            "planes_killed": 60,
+                                            "survived": 12,
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    },
+                )
+            )
+            s1 = await wg.fetch_vortex_account_ships_pvp("na", 101)
+            s2 = await wg.fetch_vortex_account_ships_pvp("na", 102)
+
+        assert len(s1) == 1
+        assert s1[0]["avg_base_xp"] == pytest.approx(1250.0)
+        assert s1[0]["avg_raw_xp"] == pytest.approx(1000.0)
+        accounts.record_ship_population_samples(s1)
+        accounts.record_ship_population_samples(s2)
+
+        pop = accounts.get_ship_population_baselines([ship_id])
+        assert pop[ship_id]["xp_sample_players"] == 2.0
+        assert pop[ship_id]["xp_total_battles"] == 40.0
+        assert pop[ship_id]["avg_raw_xp"] == pytest.approx(1100.0)
+        assert pop[ship_id]["avg_base_xp"] == pytest.approx(1375.0)
+
+        # Cooldown filter skips already-sampled accounts.
+        assert accounts.filter_unsampled_vortex_accounts("na", [101, 102], limit=3) == [101, 102]
+        accounts.mark_vortex_accounts_sampled("na", [101])
+        assert accounts.filter_unsampled_vortex_accounts("na", [101, 102], limit=3) == [102]
+
+        # Historical stored match missing `expected_raw_xp` gets hydrated from single-ship baseline.
+        match_doc = {
+            "realm": "na",
+            "match_group": "pvp",
+            "players": [
+                {
+                    "ship_id": ship_id,
+                    "post_source": "replay",
+                    "actual_breakdown": {"expected_damage": 65000.0, "time_factor": 1.0},
+                }
+            ],
+        }
+        still_missing = radar.hydrate_ship_xp_baselines(match_doc)
+        assert still_missing is False
+        assert match_doc["players"][0]["actual_breakdown"]["expected_raw_xp"] == pytest.approx(1100.0)
+        assert match_doc["players"][0]["actual_breakdown"]["expected_raw_xp_source"] == "ship_vortex"
+    finally:
+        await wg.aclose()
+        dbm.close()

@@ -33,6 +33,7 @@ from wows_bot.services.rating import (
     is_afk_replay_row,
     predict_player_rating,
     rate_actual_match_v2,
+    resolve_ship_expected_raw_xp,
     summarize_teams_and_briefing,
 )
 from wows_bot.services.replay_results import (
@@ -643,6 +644,7 @@ class RadarService:
         *,
         default_guild_id: str | None = None,
         constants_cache_dir: Path | None = None,
+        enable_vortex_xp_sampling: bool = False,
     ) -> None:
         self.repo = repo
         self.replay_constants = ReplayConstantsStore(constants_cache_dir or Path("/tmp/wows_constants"))
@@ -650,6 +652,7 @@ class RadarService:
         self.wg = wg
         self.events = events
         self.default_guild_id = default_guild_id
+        self.enable_vortex_xp_sampling = enable_vortex_xp_sampling
         self._replay_score_lock = Lock()
         self._active_user_ingests: set[str] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -1623,6 +1626,7 @@ class RadarService:
                 owner_account_id,
                 {"type": "radar.completed", "match": serialize_match_for_client(saved_doc)},
             )
+            self.schedule_vortex_xp_sampling(realm, saved_doc.get("players") or [])
 
             # Schedule server-side Honker post-game resolution job (30-min horizon!)
             has_replay = (saved_doc.get("coverage") or {}).get("result_source") == "replay"
@@ -2451,6 +2455,121 @@ class RadarService:
                     m, siblings=siblings, now=now_ts, exclusive_cache=exclusive_cache
                 )
                 m["coverage"] = {**dict(m.get("coverage") or {}), **state}
+
+    def hydrate_ship_xp_baselines(self, match_doc: dict[str, Any]) -> bool:
+        """Backfill single-ship `expected_raw_xp` on replay players missing it in stored breakdown.
+
+        Returns True if any replay player is still missing a single-ship XP baseline (so callers
+        may schedule background Vortex sampling).
+        """
+        players = match_doc.get("players") or []
+        need_sids: list[int] = []
+        for p in players:
+            if p.get("post_source") != "replay":
+                continue
+            bd = p.get("actual_breakdown")
+            if not isinstance(bd, dict) or bd.get("expected_raw_xp") is not None:
+                continue
+            sid = int(p.get("ship_id") or 0)
+            if sid > 0:
+                need_sids.append(sid)
+        if not need_sids:
+            return False
+
+        unique_sids = list(dict.fromkeys(need_sids))
+        has_any_persisted_xp = any(
+            isinstance(p.get("actual_breakdown"), dict) and p["actual_breakdown"].get("expected_raw_xp") is not None
+            for p in players
+            if p.get("post_source") == "replay"
+        )
+        ship_raw_xp: dict[int, dict[str, Any]] = {}
+        if not has_any_persisted_xp:
+            mode = normalize_match_bucket(str(match_doc.get("match_group") or "pvp"))[0] or "pvp"
+            rating_baselines = self.repo.get_active_rating_baselines(
+                model_version=RATING_V2_MODEL_VERSION, mode=mode
+            )
+            ship_raw_xp = rating_baselines.get("ship_raw_xp") or {}
+        pop_baselines = self.accounts.get_ship_population_baselines(unique_sids)
+
+        still_missing = False
+        for p in players:
+            if p.get("post_source") != "replay":
+                continue
+            bd = p.get("actual_breakdown")
+            if not isinstance(bd, dict) or bd.get("expected_raw_xp") is not None:
+                continue
+            sid = int(p.get("ship_id") or 0)
+            if sid <= 0:
+                continue
+            ship_cohort = ship_raw_xp.get(sid) or {}
+            exp_xp, exp_src = resolve_ship_expected_raw_xp(
+                sid,
+                empirical_xp_baselines={
+                    "ship_expected_raw_xp": ship_cohort.get("median"),
+                    "cohort_samples": ship_cohort.get("sample_battles"),
+                    "cohort_is_ship": bool(ship_cohort),
+                },
+                population_baselines=pop_baselines,
+            )
+            if exp_xp is not None:
+                p["actual_breakdown"] = {
+                    **bd,
+                    "expected_raw_xp": round(exp_xp, 1),
+                    "expected_raw_xp_source": exp_src,
+                }
+            else:
+                still_missing = True
+        return still_missing
+
+    def schedule_vortex_xp_sampling(
+        self,
+        realm: Realm,
+        players: list[dict[str, Any]],
+        *,
+        limit: int = 3,
+    ) -> None:
+        """Fire-and-forget background Vortex `original_exp` sampling for single-ship XP baselines."""
+        if not self.enable_vortex_xp_sampling:
+            return
+        fetch_fn = getattr(self.wg, "fetch_vortex_account_ships_pvp", None)
+        filter_fn = getattr(self.accounts, "filter_unsampled_vortex_accounts", None)
+        if fetch_fn is None or filter_fn is None:
+            return
+        # Prioritize self and friendly squadmates first so active ships get baselines immediately.
+        ordered = sorted(
+            players,
+            key=lambda p: (
+                0 if p.get("is_self") else 1 if p.get("team") == "friendly" else 2,
+            ),
+        )
+        account_ids = [
+            int(p["account_id"])
+            for p in ordered
+            if p.get("account_id")
+            and int(p["account_id"]) > 0
+            and not p.get("is_bot")
+            and not p.get("hidden_profile")
+        ]
+        if not account_ids:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run() -> None:
+            try:
+                picked = await asyncio.to_thread(filter_fn, realm, account_ids, limit=limit)
+                for aid in picked:
+                    samples = await fetch_fn(realm, aid)
+                    if samples:
+                        await asyncio.to_thread(self.accounts.record_ship_population_samples, samples)
+                    await asyncio.to_thread(self.accounts.mark_vortex_accounts_sampled, realm, [aid])
+            except Exception as exc:
+                logger.debug("Background Vortex XP sampling skipped on {}: {}", realm, type(exc).__name__)
+
+        task = asyncio.create_task(_run(), name=f"vortex-xp-sample-{realm}")
+        self._track_bg_task(task)
 
     async def mark_local_replay_unavailable(
         self,
@@ -3416,8 +3535,9 @@ def apply_replay_results(
         if dropped is None or dropped <= 0:
             dropped = row.get("dropped_capture_points")
         is_afk = is_afk_replay_row(row)
+        ship_cohort = baselines.get("ship_raw_xp", {}).get(sid)
         cohort = (
-            baselines.get("ship_raw_xp", {}).get(sid)
+            ship_cohort
             or baselines.get("class_tier_raw_xp", {}).get((ship_type, tier))
             or {}
         )
@@ -3439,6 +3559,7 @@ def apply_replay_results(
                 "k_class": baselines.get("k_class", {}).get(ship_type),
                 "ship_expected_raw_xp": cohort.get("median"),
                 "cohort_samples": cohort.get("sample_battles"),
+                "cohort_is_ship": bool(ship_cohort),
             },
             is_afk=is_afk,
             base_xp_team_rank=context["team_rank_by_account"].get(aid),

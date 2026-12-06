@@ -25,10 +25,11 @@ export interface StatBaselines {
   spotting: number | null;
   potential: number | null;
   /**
-   * The rating's own XP ratio (factor "X": raw XP vs lobby median × class factor, blended with the
-   * ship's empirical XP). Replay matches with a valid lobby median only.
+   * Single-ship expected scoreboard Base XP for this battle's outcome (`expected_raw_xp * tf`,
+   * scaled by 1.5× on a win). Strictly single-ship aggregated stats (never ship-type/class);
+   * `null` when no single-ship XP baseline is available yet.
    */
-  xpRatio: number | null;
+  baseXp: number | null;
 }
 
 /**
@@ -49,9 +50,9 @@ export function avgTooltip(avgLabel: string | null, ratio: number | null): strin
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 /**
- * Per-battle averages this player's stats are judged against, taken from the v2 rating breakdown:
- * ship expected damage / kills and utility baselines (scaled by the short-game time factor exactly like
- * the rating's ratios) and the rating's XP ratio. Missing on older stored matches → `null`.
+ * Per-battle single-ship averages this player's stats are judged against, taken from the v2 rating
+ * breakdown: ship expected damage / kills, utility baselines, and single-ship expected Base XP
+ * (all scaled by the short-game time factor). Missing on older stored matches → `null`.
  */
 export function statBaselines(p: RadarPlayer): StatBaselines {
   const bd = p.actual_breakdown ?? null;
@@ -61,13 +62,27 @@ export function statBaselines(p: RadarPlayer): StatBaselines {
     return n !== null && n > 0 ? n * tf : null;
   };
   const frags = num(bd?.expected_frags);
-  const xFactor = bd?.factors?.find((f) => f.key === "X");
+  const rawXpExpected = scaled(bd?.expected_raw_xp);
+  let baseXp: number | null = null;
+  if (rawXpExpected !== null) {
+    let winMult = 1.0;
+    if (p.actual_win === true) {
+      winMult = 1.5;
+    } else if (p.actual_win === null || p.actual_win === undefined) {
+      const actualBase = num(p.actual_base_xp) ?? num(bd?.base_xp);
+      const actualRaw = num(p.actual_raw_xp) ?? num(bd?.raw_xp);
+      if (actualBase !== null && actualRaw !== null && actualRaw > 0 && actualBase / actualRaw > 1.25) {
+        winMult = 1.5;
+      }
+    }
+    baseXp = rawXpExpected * winMult;
+  }
   return {
     damage: scaled(bd?.expected_damage),
     // Same floor the rating uses, so a low-kill ship class is not judged against ~0 expected kills.
     frags: frags !== null ? Math.max(0.15, frags) : null,
     spotting: scaled(bd?.expected_spotting),
     potential: scaled(bd?.expected_potential),
-    xpRatio: num(xFactor?.ratio) ?? num(bd?.x_lobby),
+    baseXp,
   };
 }

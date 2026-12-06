@@ -148,6 +148,10 @@ class WorkerRunner:
             except Exception as exc:
                 logger.warning("Rating baseline refresh failed: {}", exc)
             try:
+                await self._sample_vortex_ship_baselines(limit=10)
+            except Exception as exc:
+                logger.warning("Vortex ship XP baseline sampling failed: {}", exc)
+            try:
                 pruned = await asyncio.to_thread(self.repo.prune_daily_snapshots)
                 if pruned:
                     logger.info("Pruned {} daily snapshots past retention", pruned)
@@ -157,6 +161,38 @@ class WorkerRunner:
                 await asyncio.wait_for(self._stop.wait(), timeout=6 * 3600)
             except TimeoutError:
                 continue
+
+    async def _sample_vortex_ship_baselines(self, *, limit: int = 10) -> None:
+        if self.accounts_repo is None:
+            return
+        fetch_fn = getattr(getattr(self.poller, "wg", None), "fetch_vortex_account_ships_pvp", None)
+        if fetch_fn is None:
+            return
+        candidates = await asyncio.to_thread(self.accounts_repo.list_vortex_sample_candidates, limit=limit)
+        if not candidates:
+            return
+        total_ships = 0
+        sampled_accounts = 0
+        for realm, account_id in candidates:
+            if self._stop.is_set():
+                break
+            try:
+                samples = await fetch_fn(realm, account_id)
+                if samples:
+                    await asyncio.to_thread(self.accounts_repo.record_ship_population_samples, samples)
+                    total_ships += len(samples)
+                await asyncio.to_thread(self.accounts_repo.mark_vortex_accounts_sampled, realm, [account_id])
+                sampled_accounts += 1
+            except Exception as exc:
+                logger.debug("Vortex XP sample skipped for {}:{}: {}", realm, account_id, type(exc).__name__)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=0.25)
+        if sampled_accounts:
+            logger.info(
+                "Vortex single-ship XP sampling updated {} ship entries from {} accounts",
+                total_ships,
+                sampled_accounts,
+            )
 
     async def _periodic_realm_poll(self) -> None:
         try:

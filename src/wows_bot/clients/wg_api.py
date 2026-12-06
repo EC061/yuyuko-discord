@@ -745,6 +745,69 @@ class WGApiClient:
         except httpx.HTTPError:
             raise WGApiError("WG Clan Portal network error") from None
 
+    async def fetch_vortex_account_ships_pvp(
+        self, realm: Realm, account_id: int
+    ) -> list[dict[str, float | int]]:
+        """Fetch per-ship career PvP stats including Premium-free `original_exp` from WG Vortex.
+
+        Used strictly for background single-ship population baselines (never blocks live radar).
+        """
+        base = WG_VORTEX_BASES.get(realm)
+        if not base or account_id <= 0:
+            return []
+        url = f"{base}/accounts/{int(account_id)}/ships/pvp/"
+        try:
+            resp = await self._client.get(
+                url,
+                headers={"User-Agent": "wows-stats-police/1.0"},
+                timeout=10.0,
+            )
+            if resp.status_code >= 400:
+                logger.debug("WG Vortex ships/pvp HTTP {} for {}:{}", resp.status_code, realm, account_id)
+                return []
+            payload = resp.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            acct = data.get(str(account_id)) if isinstance(data, dict) else None
+            if not isinstance(acct, dict) or acct.get("hidden_profile"):
+                return []
+            stats = acct.get("statistics")
+            if not isinstance(stats, dict):
+                return []
+            samples: list[dict[str, float | int]] = []
+            for sid_str, entry in stats.items():
+                if not str(sid_str).isdigit() or not isinstance(entry, dict):
+                    continue
+                pvp = entry.get("pvp")
+                if not isinstance(pvp, dict):
+                    continue
+                battles = int(pvp.get("battles_count") or 0)
+                if battles < 10:
+                    continue
+                orig_exp = float(pvp.get("original_exp") or 0.0)
+                wins = max(0, min(battles, int(pvp.get("wins") or 0)))
+                sample: dict[str, float | int] = {
+                    "ship_id": int(sid_str),
+                    "battles": battles,
+                    "avg_spotting": max(0.0, float(pvp.get("scouting_damage") or 0.0)) / battles,
+                    "avg_potential": (
+                        max(0.0, float(pvp.get("art_agro") or 0.0))
+                        + max(0.0, float(pvp.get("tpd_agro") or 0.0))
+                    ) / battles,
+                    "avg_planes": max(0.0, float(pvp.get("planes_killed") or 0.0)) / battles,
+                    "avg_survival": max(0.0, min(float(battles), float(pvp.get("survived") or 0.0))) / battles,
+                }
+                if orig_exp > 0:
+                    avg_base_xp = orig_exp / battles
+                    avg_raw_xp = orig_exp / (battles + 0.5 * wins)
+                    if 100.0 <= avg_raw_xp <= 4000.0 and 100.0 <= avg_base_xp <= 5000.0:
+                        sample["avg_raw_xp"] = avg_raw_xp
+                        sample["avg_base_xp"] = avg_base_xp
+                samples.append(sample)
+            return samples
+        except Exception as exc:
+            logger.debug("WG Vortex ships/pvp failed for {}:{} ({})", realm, account_id, type(exc).__name__)
+            return []
+
     async def fetch_vortex_vehicles(self, realm: Realm = "na") -> dict[int, dict[str, Any]]:
         """Fetch official WG Vortex vehicle encyclopedia containing uncensored zh_sg names."""
         url = f"{WG_VORTEX_BASES[realm]}/encyclopedia/en/vehicles/"
