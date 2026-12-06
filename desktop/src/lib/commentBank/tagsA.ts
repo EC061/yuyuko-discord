@@ -272,7 +272,7 @@ export const TAGS_A: Partial<Record<TagId, Line[]>> = {
     { zh: "狂揽{dmg}伤害，红队血池一大半都是被你抽干的。", en: "Drained half the red team's entire HP pool yourself with {dmg}." },
     { zh: "这把打得太解压了，{dmg}输出王爽得飞起！", en: "Pure dopamine match — cruising to Damage King with {dmg}!" },
     { zh: "开着{ship}一路倾泻弹雨，全场最高{dmg}轻松到手。", en: "Rained steel nonstop from the {ship} to lock up a match-high {dmg}." },
-    { zh: "对面甲板烧得像烧烤摊，你顺手就把输出王收进兜里。", en: "Turned enemy decks into a floating barbecue and pocketed Damage King." },
+    { zh: "每一轮齐射都在精准拔血条，你顺手就把输出王收进兜里。", en: "Every salvo carved out massive chunks and pocketed Damage King." },
     { zh: "伤害数字疯狂跳动，{dmg}稳坐本场输出头把交椅。", en: "Damage counter never stopped spinning on the way to a lobby-best {dmg}." },
     { zh: "每一轮齐射都带着杀气，最终以{dmg}傲视全场。", en: "Every salvo packed a wallop, finishing on top of the lobby at {dmg}." },
     { zh: "红队防线在你{dmg}的狂轰滥炸下根本站不住脚。", en: "The enemy line crumbled under your relentless {dmg} barrage." },

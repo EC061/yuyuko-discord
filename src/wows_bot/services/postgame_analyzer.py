@@ -15,21 +15,45 @@ FACT_SHEET_SCHEMA_VERSION = 2
 DEATH_WEAPON_LABELS: dict[str, tuple[str, str]] = {
     "ARTILLERY": ("火炮", "artillery"),
     "ATBA": ("副炮", "secondaries"),
+    "ATBA_AP": ("副炮AP", "AP secondaries"),
+    "ATBA_HE": ("副炮HE", "HE secondaries"),
+    "ATBA_CS": ("副炮SAP", "SAP secondaries"),
     "TORPEDO": ("鱼雷", "torpedoes"),
+    "TORPEDO_DEEP": ("深水鱼雷", "deepwater torpedoes"),
+    "TORPEDO_HOMING": ("声呐引导鱼雷", "homing torpedoes"),
+    "TORPEDO_SUB": ("潜艇鱼雷", "submarine torpedoes"),
     "BOMB": ("航空炸弹", "aircraft bombs"),
+    "BOMB_AP": ("航空AP炸弹", "AP bombs"),
+    "BOMB_HE": ("航空HE炸弹", "HE bombs"),
     "TBOMB": ("空投鱼雷", "aerial torpedoes"),
     "BURNING": ("起火", "fire"),
     "RAM": ("撞击", "ramming"),
     "TERRAIN": ("地形", "terrain"),
     "FLOOD": ("进水", "flooding"),
+    "MIRROR": ("反弹伤害", "mirror damage"),
     "SEA_MINE": ("水雷", "sea mine"),
-    "DBOMB": ("深水炸弹/反潜空袭", "depth charges"),
+    "DBOMB": ("深水炸弹", "depth charges"),
+    "ADBOMB": ("反潜空袭", "ASW airstrike"),
     "ROCKET": ("航空火箭弹", "aircraft rockets"),
+    "ROCKET_HE": ("航空HE火箭弹", "HE rockets"),
+    "ROCKET_AP": ("航空AP火箭弹", "AP rockets"),
     "DETONATE": ("殉爆", "detonation"),
     "AP_SHELL": ("主炮AP", "AP shells"),
     "HE_SHELL": ("主炮HE", "HE shells"),
     "CS_SHELL": ("主炮SAP", "SAP shells"),
     "SKIP_BOMB": ("跳弹轰炸", "skip bombs"),
+    "SKIP_BOMB_HE": ("HE跳弹轰炸", "HE skip bombs"),
+    "SKIP_BOMB_AP": ("AP跳弹轰炸", "AP skip bombs"),
+    "AIRSTRIKE": ("空袭", "airstrike"),
+    "AIRSTRIKE_HE": ("空袭HE炸弹", "HE airstrike"),
+    "AIRSTRIKE_AP": ("空袭AP炸弹", "AP airstrike"),
+    "AIRSTRIKE_TBOMB": ("空袭鱼雷", "torpedo airstrike"),
+    "AIRSTRIKE_ROCKET_HE": ("空袭火箭弹", "rocket airstrike"),
+    "AIRSTRIKE_ROCKET_AP": ("空袭AP火箭弹", "AP rocket airstrike"),
+    "AIRSTRIKE_SKIP_HE": ("空袭跳弹", "skip-bomb airstrike"),
+    "AIRSTRIKE_SKIP_AP": ("空袭AP跳弹", "AP skip-bomb airstrike"),
+    "SECTOR_WAVE": ("冲击波", "sector wave"),
+    "MISSILE": ("导弹", "missile"),
 }
 
 FINISH_REASON_LABELS: dict[str, tuple[str, str]] = {
@@ -49,6 +73,8 @@ def _weapon_label(raw: Any, lang: str) -> str | None:
     if not raw:
         return None
     key = str(raw).upper()
+    if key == "NONE":
+        return None
     pair = DEATH_WEAPON_LABELS.get(key)
     if pair is not None:
         return pair[0] if lang == "zh" else pair[1]
@@ -77,6 +103,7 @@ def build_battle_arc(
     outcome: str,
     finish_reason: str | None,
     lang: str,
+    extra_kills: list[tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Time-ordered list of the subject's own key moments.
 
@@ -106,16 +133,31 @@ def build_battle_arc(
         return meta.display_name(lang) if meta else None
 
     events: list[dict[str, Any]] = []
+    seen_victims: set[int] = set()
     for k in replay_results.get("kill_feed") or []:
         if _safe_int(k.get("killer_db_id"), -1) != account_db_id:
             continue
         t = _safe_int(k.get("t"), -1)
         if t < 0:
             continue
+        v_acc = _safe_int(k.get("victim_account_db_id"), 0)
+        if v_acc:
+            seen_victims.add(v_acc)
         mine, enemy = alive_at(t)
         events.append({
             "t_sec": t, "phase": battle_phase(t, duration_sec, lang), "event": "you_sank",
             "ship": ship_name(_safe_int(k.get("victim_ship_id"), 0)),
+            "team_alive_after": mine, "enemy_alive_after": enemy,
+        })
+    for v_acc, v_ship_id, t in (extra_kills or []):
+        if t < 0 or (v_acc and v_acc in seen_victims):
+            continue
+        if v_acc:
+            seen_victims.add(v_acc)
+        mine, enemy = alive_at(t)
+        events.append({
+            "t_sec": t, "phase": battle_phase(t, duration_sec, lang), "event": "you_sank",
+            "ship": ship_name(v_ship_id),
             "team_alive_after": mine, "enemy_alive_after": enemy,
         })
     death_t = _safe_int(replay_player.get("life_time_sec"), 0)
@@ -686,13 +728,16 @@ def build_match_fact_sheet(
         shots_m = _safe_int(replay_player.get("shots_main"), 0)
         hits_m = _safe_int(replay_player.get("hits_main"), 0)
         acc = round(hits_m / shots_m * 100.0, 1) if shots_m >= 10 else None
+        ribbons_map = replay_player.get("ribbons") or {}
         add_ev(
             "offense_total",
             damage=damage,
             frags=frags,
             accuracy_pct=acc,
             weapons=replay_player.get("damage_breakdown") or {},
-            citadels=_safe_int((replay_player.get("ribbons") or {}).get("citadel"), 0) or None,
+            citadels=_safe_int(ribbons_map.get("citadel"), 0) or None,
+            fires_set=_safe_int(ribbons_map.get("burn"), 0) or None,
+            floods_caused=_safe_int(ribbons_map.get("flood"), 0) or None,
         )
     else:
         add_ev(
@@ -717,6 +762,7 @@ def build_match_fact_sheet(
     # Per-victim interactions (from perspectives if available)
     dd_damage_dealt = 0
     dd_killed = 0
+    extra_own_kills: list[tuple[int, int, int]] = []
     if replay_results and replay_player:
         veh_to_player = {
             rp.get("vehicle_id"): rp
@@ -730,6 +776,18 @@ def build_match_fact_sheet(
                 if cand:
                     edges = cand
                     break
+        # Supplement unspotted/post-mortem kills where kill_feed had killer_db_id == 0.
+        for edge in edges:
+            if not edge.get("killed"):
+                continue
+            tgt = veh_to_player.get(edge.get("target_veh_id"))
+            if not tgt or tgt.get("survived"):
+                continue
+            v_acc = _safe_int(tgt.get("account_db_id"), 0)
+            v_t = _safe_int(tgt.get("life_time_sec"), 0)
+            if v_acc and v_t > 0 and v_acc not in own_kill_t:
+                own_kill_t[v_acc] = v_t
+                extra_own_kills.append((v_acc, _safe_int(tgt.get("ship_id"), 0), v_t))
         for edge in edges[:5]:
             tgt = veh_to_player.get(edge.get("target_veh_id"))
             if not tgt:
@@ -755,6 +813,8 @@ def build_match_fact_sheet(
                 kill_t_sec=kill_t,
                 kill_phase=battle_phase(kill_t, duration_sec, lang) if kill_t is not None else None,
                 citadels=edge.get("citadels"),
+                fires=edge.get("fires"),
+                floods=edge.get("floods"),
                 weapons=sorted((edge.get("damage_by_type") or {}).keys()),
             )
 
@@ -820,24 +880,37 @@ def build_match_fact_sheet(
         add_ev("pursuit_direction", **pd)
 
     # Killer info (Tier A)
-    if replay_player and not survived and replay_player.get("killer_weapon"):
+    if replay_player and not survived:
         killer_ship = None
+        killer_wpn_lbl = _weapon_label(replay_player.get("killer_weapon"), lang)
         if replay_results:
-            k_veh = replay_player.get("killer_veh_id")
-            k_db = replay_player.get("killer_db_id")
+            k_veh = _safe_int(replay_player.get("killer_veh_id"), 0)
+            k_db = _safe_int(replay_player.get("killer_db_id"), 0)
+            # When killer_db_id is 0 (e.g. killer unspotted on kill), infer uniquely from sibling
+            # deaths sharing the same in-arena killer_veh_id.
+            if k_db <= 0 and k_veh > 0:
+                matched_dbs = {
+                    _safe_int(rp.get("killer_db_id"), 0)
+                    for rp in (replay_results.get("players") or [])
+                    if _safe_int(rp.get("killer_veh_id"), 0) == k_veh
+                    and _safe_int(rp.get("killer_db_id"), 0) > 0
+                }
+                if len(matched_dbs) == 1:
+                    k_db = next(iter(matched_dbs))
             for rp in replay_results.get("players") or []:
-                if (k_veh is not None and rp.get("vehicle_id") == k_veh) or (
-                    k_db is not None and rp.get("account_db_id") == k_db
-                ):
+                rp_veh = _safe_int(rp.get("vehicle_id"), 0)
+                rp_db = _safe_int(rp.get("account_db_id"), 0)
+                if (k_veh > 0 and rp_veh == k_veh) or (k_db > 0 and rp_db == k_db):
                     km = ships_meta.get(int(rp.get("ship_id") or 0))
                     killer_ship = km.display_name(lang) if km else None
                     break
-        add_ev(
-            "death",
-            at_sec=_safe_int(replay_player.get("life_time_sec"), 0),
-            killer_ship=killer_ship,
-            killer_weapon=_weapon_label(replay_player.get("killer_weapon"), lang),
-        )
+        if killer_ship is not None or killer_wpn_lbl is not None:
+            add_ev(
+                "death",
+                at_sec=_safe_int(replay_player.get("life_time_sec"), 0),
+                killer_ship=killer_ship,
+                killer_weapon=killer_wpn_lbl,
+            )
 
     # Chronological arc of the subject's own key moments (kills, death, end) with phases.
     if replay_results and replay_player and duration_sec > 0:
@@ -850,13 +923,24 @@ def build_match_fact_sheet(
             outcome=str(match_doc.get("outcome") or "unknown"),
             finish_reason=_finish_reason_label(battle_ctx.get("finish_reason"), lang),
             lang=lang,
+            extra_kills=extra_own_kills,
         )
         if arc:
             add_ev("battle_arc", events=arc)
 
-    # Utility evidence
-    cap_pts = _safe_int(replay_player.get("capture_points") if replay_player else player_view.get("actual_capture_points"), 0)
-    def_pts = _safe_int(replay_player.get("dropped_capture_points") if replay_player else player_view.get("actual_dropped_capture_points"), 0)
+    # Utility evidence (prefer Domination cp_* points when present, matching radar.py)
+    if replay_player is not None:
+        raw_cap = replay_player.get("cp_capture_points")
+        if raw_cap is None or _safe_float(raw_cap, 0.0) <= 0:
+            raw_cap = replay_player.get("capture_points")
+        raw_def = replay_player.get("cp_dropped_points")
+        if raw_def is None or _safe_float(raw_def, 0.0) <= 0:
+            raw_def = replay_player.get("dropped_capture_points")
+        cap_pts = _safe_int(raw_cap, 0)
+        def_pts = _safe_int(raw_def, 0)
+    else:
+        cap_pts = _safe_int(player_view.get("actual_capture_points"), 0)
+        def_pts = _safe_int(player_view.get("actual_dropped_capture_points"), 0)
     if spotting > 0 or cap_pts > 0 or def_pts > 0 or planes > 0:
         add_ev("utility", spotting_damage=spotting, cap_pts=cap_pts, def_pts=def_pts, planes_killed=planes)
 

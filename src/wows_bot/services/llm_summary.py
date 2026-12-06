@@ -230,6 +230,30 @@ def _sanitize_text(text: str) -> str:
     return cleaned.strip()
 
 
+_PASSIVE_ZH = re.compile(r"(被(?!你)|遭到|遭受|承受|吃满|吃了|吃着|扛着|扛住|硬扛|自己|死于)")
+_PASSIVE_EN = re.compile(
+    r"\b(got|was|were|getting|being|taking|took|suffer(?:ed|ing)?|from|by\s+(?!you\b)|enemy|incoming)\b",
+    re.I,
+)
+_BY_YOU_ZH = re.compile(r"被你")
+_BY_YOU_EN = re.compile(r"^\s*(?:down\s+)?by\s+you\b", re.I)
+_PASSIVE_FOLLOW_ZH = re.compile(r"^(?:掉血|带走|烧死|扣血)")
+_PASSIVE_FOLLOW_EN = re.compile(r"^\s*(?:down\s+)?by\s+(?!you\b)", re.I)
+_OFFENSIVE_FIRE_ZH = re.compile(r"(烧烤|烤|点火|纵火|火海|火球|燃烧|点着|起火|烧(?!高香))")
+_OFFENSIVE_FIRE_EN = re.compile(
+    r"\b(grill(?:ed|ing|s)?|roast(?:ed|ing|s)?|bbq|barbecue|cookout|torch(?:ed|ing|es)?|"
+    r"arson(?:ist)?|firestarter|set(?:ting)?\s+(?:\w+\s+){0,2}fires?|"
+    r"start(?:ed|ing)?\s+(?:\w+\s+){0,2}fires?|"
+    r"burn(?:ed|ing|s)?\s+(?:them|their|enemy|reds?|bbs?|cruisers?|battleships?|dds?|destroyers?|down|alive|all\s+game|by\s+you))\b",
+    re.I,
+)
+_OFFENSIVE_HE_ZH = re.compile(r"(HE弹|高爆|洗甲板|喷火|(?<![A-Za-z])HE(?![A-Za-z]))")
+_OFFENSIVE_HE_EN = re.compile(
+    r"\b(HE\s+(?:shells?|spam|dpm|farming|salvos?|fire|rounds?)|high[- ]explosive)\b",
+    re.I,
+)
+
+
 def _has_affirmative(text: str, pat: re.Pattern[str], lang: str) -> bool:
     neg = _NEG_ZH if lang == "zh" else _NEG_EN
     for m in pat.finditer(text):
@@ -237,6 +261,52 @@ def _has_affirmative(text: str, pat: re.Pattern[str], lang: str) -> bool:
         if not neg.search(window):
             return True
     return False
+
+
+def _has_offensive_claim(text: str, pat: re.Pattern[str], lang: str) -> bool:
+    """Detect affirmative offensive weapon/fire claims while allowing negation and passive damage-taken prose."""
+    neg = _NEG_ZH if lang == "zh" else _NEG_EN
+    passive_pre = _PASSIVE_ZH if lang == "zh" else _PASSIVE_EN
+    passive_post = _PASSIVE_FOLLOW_ZH if lang == "zh" else _PASSIVE_FOLLOW_EN
+    for m in pat.finditer(text):
+        pre = text[max(0, m.start() - 20) : m.start()]
+        # Restrict passive/negation checks to the same clause so an earlier clause never masks this one.
+        clause_pre = _CLAUSE_SPLIT.split(pre)[-1]
+        post = text[m.end() : min(len(text), m.end() + 20)]
+        clause_post = _CLAUSE_SPLIT.split(post)[0]
+        if neg.search(clause_pre):
+            continue
+        # "被你烧" / "burned by you" is explicitly offensive even though it uses passive grammar.
+        if lang == "zh":
+            if _BY_YOU_ZH.search(clause_pre):
+                return True
+        elif _BY_YOU_EN.search(clause_post):
+            return True
+        if passive_pre.search(clause_pre) or passive_post.search(clause_post):
+            continue
+        return True
+    return False
+
+
+def _evidence_weapons_absence(evidence: list[dict[str, Any]]) -> tuple[bool, bool]:
+    """Return `(no_fire_dealt, no_he_dealt)` when replay offense weapons prove zero fire / zero HE dealt."""
+    offense = next((e for e in evidence if e.get("kind") == "offense_total"), None)
+    if not isinstance(offense, dict):
+        return False, False
+    weapons = offense.get("weapons")
+    if not isinstance(weapons, dict) or not weapons:
+        return False, False
+    has_fire = (float(weapons.get("fire") or 0) > 0) or (int(offense.get("fires_set") or 0) > 0)
+    has_he = float(weapons.get("he") or 0) > 0
+    for ev in evidence:
+        if ev.get("kind") != "victim":
+            continue
+        v_wpns = ev.get("weapons") or []
+        if "fire" in v_wpns or int(ev.get("fires") or 0) > 0:
+            has_fire = True
+        if "he" in v_wpns:
+            has_he = True
+    return (not has_fire), (not has_he)
 
 
 _HEADLINE_SPLIT_RE = re.compile(r"\s*[,，、;；]\s*|\s+")
@@ -362,10 +432,20 @@ def validate_llm_summary(
         if _has_affirmative(full_text, pat, lang):
             reasons.append("anti_cap_smoke")
 
-    if "no_he_shells" in anti:
-        pat = re.compile(r"(起火|点火|HE弹|高爆)") if lang == "zh" else re.compile(r"\b(HE shells?|set fires?|starting fires?)\b", re.I)
-        if _has_affirmative(full_text, pat, lang):
-            reasons.append("anti_cap_he")
+    fire_pat = _OFFENSIVE_FIRE_ZH if lang == "zh" else _OFFENSIVE_FIRE_EN
+    he_pat = _OFFENSIVE_HE_ZH if lang == "zh" else _OFFENSIVE_HE_EN
+    if "no_he_shells" in anti and (
+        _has_offensive_claim(full_text, fire_pat, lang) or _has_offensive_claim(full_text, he_pat, lang)
+    ):
+        reasons.append("anti_cap_he")
+
+    # 4b. Replay weapon-evidence check: even for unlisted or HE-capable ships, never claim fire/roast/HE
+    # damage when the replay's damage breakdown proves zero fire / zero HE was dealt (e.g. pure SAP/AP).
+    no_fire_dealt, no_he_dealt = _evidence_weapons_absence(evidence)
+    if no_fire_dealt and "anti_cap_he" not in reasons and _has_offensive_claim(full_text, fire_pat, lang):
+        reasons.append("ungrounded_fire_claim")
+    if no_he_dealt and "anti_cap_he" not in reasons and _has_offensive_claim(full_text, he_pat, lang):
+        reasons.append("ungrounded_he_claim")
 
     if "no_torpedoes" in anti:
         pat = re.compile(r"(用鱼雷|发射鱼雷|雷击敌)") if lang == "zh" else re.compile(r"\b(your torp|launch torp|torpedo strike)\b", re.I)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -35,6 +36,7 @@ ROLE_LABELS: dict[str, tuple[str, str]] = {
     "he_kiter_bb": ("HE拉扯战列", "HE Kiting BB"),
     "battlecruiser_bb": ("战列巡洋舰", "Battlecruiser"),
     "brawler_hybrid_bb": ("全能突击战列", "Brawler Hybrid BB"),
+    "sap_bb": ("SAP重击战列", "SAP Battleship"),
     "all_rounder_bb": ("全能战列舰", "All-Rounder BB"),
     "support_cruiser": ("支援巡洋舰", "Support Cruiser"),
     "mainline_bb": ("主力战列舰", "Mainline BB"),
@@ -103,16 +105,9 @@ def load_archetype_overrides() -> dict[str, Any]:
 def _canonical_ship_name(name_en: str) -> str:
     cleaned = _PREFIX_STRIP_RE.sub("", (name_en or "").strip())
     cleaned = _ROMAN_SUFFIX_RE.sub("", cleaned).strip().lower()
-    # Normalize common diacritics (e.g. Småland -> smaland, Kléber -> kleber, Gdańsk -> gdansk)
-    return (
-        cleaned.replace("å", "a")
-        .replace("é", "e")
-        .replace("ń", "n")
-        .replace("ó", "o")
-        .replace("ü", "u")
-        .replace("ö", "o")
-        .replace("ä", "a")
-    )
+    # Normalize diacritics (e.g. Småland -> smaland, Kléber -> kleber, San Martín -> san martin)
+    decomposed = unicodedata.normalize("NFKD", cleaned.replace("ł", "l"))
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
 def resolve_ship_profile(

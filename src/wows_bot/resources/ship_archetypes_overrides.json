@@ -232,6 +232,30 @@
       "anti_capabilities": ["no_torpedoes", "no_smoke", "no_30mm_overmatch"],
       "playstyle_zh": "均衡型12门406mm美系战列，擅长抓巡洋侧身齐射与中距离稳健扛线，无鱼雷。",
       "playstyle_en": "Balanced 12x406mm US battleship with improved heal and solid armor; punishes broadsides and holds flanks without torpedoes."
+    },
+    "cristoforo colombo": {
+      "primary_role": "sap_bb",
+      "fixed_capabilities": ["16x381mm_sap_ap", "exhaust_smoke", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_he_shells", "no_torpedoes"],
+      "playstyle_zh": "意系16管SAP齐射战列，靠半穿甲直伤重创各类角度目标并带燃油烟拉扯，无HE弹无法点火，无鱼雷。",
+      "playstyle_en": "Italian 16-gun SAP salvo BB with exhaust smoke; chunks angled targets with direct SAP damage and carries no HE shells or torpedoes."
+    },
+    "ruggiero di lauria": {
+      "primary_role": "sap_bb",
+      "fixed_capabilities": ["8x457mm_sap_ap", "high_speed", "good_concealment", "repair_party"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_he_shells", "no_smoke", "no_torpedoes", "vulnerable_citadel"],
+      "playstyle_zh": "意系高速457mm SAP/AP战巡，主打高穿深半穿甲直伤与侧翼游走，无HE弹无法点火，无烟无雷。",
+      "playstyle_en": "Fast Italian 457mm SAP/AP battlecruiser built for flanking and heavy direct SAP hits; no HE shells, smoke, or torpedoes."
+    },
+    "san martin": {
+      "primary_role": "ap_specialist_cl",
+      "fixed_capabilities": ["ap_only", "improved_ap_angles", "combat_instructions_heal", "radar", "hydro", "torpedoes"],
+      "optional_slots": {},
+      "anti_capabilities": ["no_he_shells", "no_smoke"],
+      "playstyle_zh": "泛美纯AP超级回血雷达轻巡，依靠作战指令刷新强化大保健持久缠斗与抓驱逐，无HE弹无烟雾。",
+      "playstyle_en": "Pan-American AP-only radar CL with Combat Instructions super-heal cycling; excels at sustained brawling and DD pressure with no HE or smoke."
     }
   },
   "class_defaults": {
