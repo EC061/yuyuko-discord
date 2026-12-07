@@ -136,16 +136,29 @@ export function shipDisplayName(p: RadarPlayer, lang: Lang): string {
   return lang === "zh" ? p.ship_name_zh || p.ship_name_en : p.ship_name_en || p.ship_name_zh;
 }
 
+/** Shared 8-tier WoWS visual palette (super_unicum -> bad), aligned with server `RATING_TIERS`/`PR_THRESHOLDS`. */
+export const TIER_PALETTE: readonly string[] = [
+  "#8b0dc5",
+  "#b832e6",
+  "#00a699",
+  "#2b7a0b",
+  "#42a800",
+  "#d48b00",
+  "#ea580c",
+  "#dc2626",
+];
+
+/** Map a numeric value through descending cutoffs (length 7) onto `TIER_PALETTE`. */
+export function tierColorForValue(value: number, cutoffs: readonly [number, number, number, number, number, number, number]): string {
+  for (let i = 0; i < cutoffs.length; i++) {
+    if (value >= cutoffs[i]) return TIER_PALETTE[i];
+  }
+  return TIER_PALETTE[7];
+}
+
 export function winRateColor(wr: number | null): string {
-  if (wr === null) return "#64748b";
-  if (wr >= 65) return "#8b0dc5";
-  if (wr >= 60) return "#b832e6";
-  if (wr >= 56) return "#00a699";
-  if (wr >= 54) return "#2b7a0b";
-  if (wr >= 52) return "#42a800";
-  if (wr >= 49) return "#d48b00";
-  if (wr >= 47) return "#ea580c";
-  return "#dc2626";
+  if (wr === null || !Number.isFinite(wr)) return "#64748b";
+  return tierColorForValue(wr, [65, 60, 56, 54, 52, 49, 47]);
 }
 
 export type RadarSortMode = "class_tier_wr" | "class_tier_rating" | "rating_desc" | "wr_desc";
@@ -283,25 +296,77 @@ export function damageRatioColor(avgDamage: number | null | undefined, expectedD
     return null;
   }
   const r = avgDamage / exp;
-  if (r >= 2.0) return "#8b0dc5";
-  if (r >= 1.6) return "#b832e6";
-  if (r >= 1.35) return "#00a699";
-  if (r >= 1.2) return "#2b7a0b";
-  if (r >= 1.08) return "#42a800";
-  if (r >= 0.95) return "#d48b00";
-  if (r >= 0.8) return "#ea580c";
-  return "#dc2626";
+  return tierColorForValue(r, [2.0, 1.6, 1.35, 1.2, 1.08, 0.95, 0.8]);
 }
 
 /** WoWS Numbers PR colour scale (mirrors the server's `PR_THRESHOLDS`). */
 export function prColor(pr: number | null | undefined): string {
   if (pr === null || pr === undefined || !Number.isFinite(pr) || pr <= 0) return "#64748b";
-  if (pr >= 2450) return "#8b0dc5";
-  if (pr >= 2100) return "#b832e6";
-  if (pr >= 1750) return "#00a699";
-  if (pr >= 1550) return "#2b7a0b";
-  if (pr >= 1350) return "#42a800";
-  if (pr >= 1100) return "#d48b00";
-  if (pr >= 750) return "#ea580c";
-  return "#dc2626";
+  return tierColorForValue(pr, [2450, 2100, 1750, 1550, 1350, 1100, 750]);
+}
+
+/** Calibrated PR -> 0-10 anchors mirroring the server's `rating.py:_PR_ANCHORS`. */
+export const PR_ANCHORS: ReadonlyArray<readonly [number, number]> = [
+  [0, 0.5],
+  [400, 1.5],
+  [750, 3.0],
+  [1100, 5.0],
+  [1350, 6.0],
+  [1550, 7.0],
+  [1750, 8.0],
+  [2100, 9.0],
+  [2450, 9.6],
+  [3000, 10.0],
+];
+
+function interpAnchors(x: number, anchors: ReadonlyArray<readonly [number, number]>): number {
+  if (x <= anchors[0][0]) return anchors[0][1];
+  if (x >= anchors[anchors.length - 1][0]) return anchors[anchors.length - 1][1];
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const [x0, y0] = anchors[i];
+    const [x1, y1] = anchors[i + 1];
+    if (x >= x0 && x <= x1) {
+      return y0 + ((x - x0) / Math.max(1e-9, x1 - x0)) * (y1 - y0);
+    }
+  }
+  return anchors[anchors.length - 1][1];
+}
+
+/** Normalize an untyped PR field: positive finite numbers rounded to int, else `null`. */
+export function positivePrOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : null;
+}
+
+/** Normalize an untyped Impact PR field: non-negative finite numbers (including `0`) rounded to int, else `null`. */
+export function nonNegativePrOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+}
+
+/**
+ * Resolve 0-10 Impact Rating from explicit backend field or PR-only fallback (`PR_ANCHORS`,
+ * matching server `pr_to_rating` for positive PR; returns `null` when PR <= 0 or missing).
+ */
+export function resolveImpactRating(explicitRating: unknown, primaryPr: unknown): number | null {
+  if (typeof explicitRating === "number" && Number.isFinite(explicitRating)) {
+    return Math.max(0, Math.min(10, explicitRating));
+  }
+  if (typeof primaryPr === "number" && Number.isFinite(primaryPr) && primaryPr > 0) {
+    return Math.round(interpAnchors(primaryPr, PR_ANCHORS) * 100) / 100;
+  }
+  return null;
+}
+
+/**
+ * 0-10 Rating tier colour (mirrors server `RATING_TIERS`).
+ * Only honors `explicitColor` when `explicitIsAuthoritative` is true (i.e. backend provided a finite rating),
+ * so a server `#64748b` placeholder for a missing rating never paints a fallback rating grey.
+ */
+export function ratingTierColor(
+  score: number | null | undefined,
+  explicitColor?: string | null,
+  explicitIsAuthoritative = false
+): string {
+  if (explicitIsAuthoritative && explicitColor) return explicitColor;
+  if (score === null || score === undefined || !Number.isFinite(score)) return "#64748b";
+  return tierColorForValue(score, [9.5, 8.5, 7.5, 6.5, 5.5, 4.5, 3.0]);
 }

@@ -30,7 +30,6 @@ from wows_bot.services.mailer import MailerService
 from wows_bot.services.pr import ExpectedShipValues
 from wows_bot.services.queries import QueryService
 from wows_bot.services.radar import RadarService
-from wows_bot.services.rating import pr_to_rating
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -956,7 +955,13 @@ def test_stats_parity_v2_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             "covered_battles": 13, "total_battles": 15,
         }
         assert overview["class_summary"][0]["ship_norm_pr"] == overview["pvp"]["ship_norm_pr"]
-        assert overview["pvp"]["impact_rating"] == pr_to_rating(overview["pvp"]["ship_norm_pr"])
+        weighted_top = round(
+            sum(s["impact_rating"] * s["battles"] for s in overview["top_ships"])
+            / sum(s["battles"] for s in overview["top_ships"]),
+            2,
+        )
+        assert overview["pvp"]["impact_rating"] == pytest.approx(weighted_top, abs=0.01)
+        assert all(s["impact_rating"] is not None for s in overview["top_ships"])
         assert ship["pvp"]["impact_pr"] > 0
         assert ship["pvp"]["expected_source"] == "wows_numbers_exact"
         assert recent["pr_provenance"]["covered_battles"] == 3

@@ -1,3 +1,4 @@
+import { tierColorForValue } from "../../lib/radarMath";
 import type { RadarPlayer } from "../../types";
 
 /**
@@ -8,15 +9,7 @@ import type { RadarPlayer } from "../../types";
 export function statRatioColor(actual: number | null | undefined, baseline: number | null | undefined): string | undefined {
   if (actual === null || actual === undefined || !Number.isFinite(actual)) return undefined;
   if (baseline === null || baseline === undefined || !Number.isFinite(baseline) || baseline <= 0) return undefined;
-  const r = actual / baseline;
-  if (r >= 2.1) return "#8b0dc5";
-  if (r >= 1.75) return "#b832e6";
-  if (r >= 1.45) return "#00a699";
-  if (r >= 1.2) return "#2b7a0b";
-  if (r >= 1.0) return "#42a800";
-  if (r >= 0.85) return "#d48b00";
-  if (r >= 0.6) return "#ea580c";
-  return "#dc2626";
+  return tierColorForValue(actual / baseline, [2.1, 1.75, 1.45, 1.2, 1.0, 0.85, 0.6]);
 }
 
 export interface StatBaselines {

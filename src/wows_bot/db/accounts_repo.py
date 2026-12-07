@@ -1976,9 +1976,13 @@ class AccountsRepository:
         account_id: int,
         *,
         mode: str | None = None,
+        ship_id: int | None = None,
         model_version: str = "v2",
         since_ts: int | None = None,
         until_ts: int | None = None,
+        signal_tiers: tuple[str, ...] | None = None,
+        exclude_afk: bool = False,
+        require_rating_v2: bool = False,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         filters = ["realm = ?", "account_id = ?", "model_version = ?"]
@@ -1986,13 +1990,24 @@ class AccountsRepository:
         if mode is not None:
             filters.append("mode = ?")
             params.append(mode)
+        if ship_id is not None:
+            filters.append("ship_id = ?")
+            params.append(int(ship_id))
         if since_ts is not None:
             filters.append("played_at >= ?")
             params.append(since_ts)
         if until_ts is not None:
             filters.append("played_at <= ?")
             params.append(until_ts)
-        return self.db.query(
+        if signal_tiers:
+            placeholders = ", ".join("?" for _ in signal_tiers)
+            filters.append(f"signal_tier IN ({placeholders})")
+            params.extend(signal_tiers)
+        if exclude_afk:
+            filters.append("COALESCE(is_afk, 0) = 0")
+        if require_rating_v2:
+            filters.append("actual_rating_v2 IS NOT NULL AND actual_impact_pr IS NOT NULL")
+        rows = self.db.query(
             f"""
             WITH ranked AS (
                 SELECT rowid AS score_id, ROW_NUMBER() OVER (
@@ -2008,14 +2023,30 @@ class AccountsRepository:
             SELECT s.realm, s.roster_key, s.arena_unique_id, s.account_id, s.model_version,
                    s.played_at, s.ship_id, s.ship_type, s.tier, s.mode, s.signal_tier,
                    s.actual_raw_xp, s.actual_base_xp, s.actual_impact_pr, s.actual_classic_pr,
-                   s.actual_rating_v2, s.lobby_median_raw_xp, s.short_game, s.is_afk, s.snapshot_id
-            FROM ranked r JOIN radar_player_match_scores s ON s.rowid = r.score_id
+                   s.actual_rating_v2, s.lobby_median_raw_xp, s.short_game, s.is_afk, s.snapshot_id,
+                   rr.results_json AS _replay_results_blob
+            FROM ranked r
+            JOIN radar_player_match_scores s ON s.rowid = r.score_id
+            LEFT JOIN radar_replay_results rr
+              ON s.arena_unique_id > 0 AND rr.roster_key = s.roster_key AND rr.arena_unique_id = s.arena_unique_id
             WHERE r.position = 1
             ORDER BY s.played_at DESC, s.arena_unique_id DESC, s.roster_key
             LIMIT ?
             """,
             [*params, max(0, limit)],
         )
+        for row in rows:
+            blob = row.pop("_replay_results_blob", None)
+            duration_sec = 0
+            if blob is not None:
+                try:
+                    decoded = decode_history(blob)
+                    if isinstance(decoded, dict):
+                        duration_sec = max(0, int(decoded.get("duration_sec") or 0))
+                except Exception:
+                    duration_sec = 0
+            row["duration_sec"] = duration_sec
+        return rows
 
     def get_live_match_for_owner(
         self, match_id: str, owner_account_id: str, *, tx: Any | None = None
