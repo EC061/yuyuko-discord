@@ -83,7 +83,7 @@ class CardRenderer:
             if pr_f is None or pr_f <= 0:
                 return 0.0
             wr_f = _safe_float(wr)
-            if wr_f is not None and wr_f > 0:
+            if wr_f is not None and wr_f >= 0:
                 return round(0.70 * pr_to_rating(pr_f) + 0.30 * wr_to_rating(wr_f), 1)
             return round(pr_to_rating(pr_f), 1)
 

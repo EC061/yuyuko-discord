@@ -542,6 +542,24 @@ class QueryService:
         cur_snaps = {int(e["ship_id"]): compact_ship_snapshot(e) for e in raw_ships if e.get("ship_id")}
         ships_meta = self.repo.get_ships_map()
         expected_map = self.repo.get_pr_expected_map()
+        baseline_ships = baseline["ships"]
+        recent_ship_ids = [
+            sid
+            for sid, cur_ship in cur_snaps.items()
+            if int((cur_ship.get("pvp") or {}).get("battles") or 0)
+            > int(((baseline_ships.get(sid) or {}).get("pvp") or {}).get("battles") or 0)
+        ]
+        midnight_ts = int(datetime.fromisoformat(baseline["snapshot_date"]).replace(tzinfo=UTC).timestamp())
+        snap_last_bt = int((baseline.get("summary") or {}).get("last_battle_time") or 0)
+        # Keep a 20-min grace buffer before the baseline snapshot's last_battle_time for matches
+        # already queued/in-progress when the snapshot was captured.
+        since_ts = max(midnight_ts, snap_last_bt - 1200) if snap_last_bt > 0 else midnight_ts
+        recent_scores = self._public_match_scores(realm, account_id, since_ts=since_ts) if recent_ship_ids else []
+        pop_baselines = (
+            self.accounts.get_ship_population_baselines(recent_ship_ids)
+            if recent_ship_ids and hasattr(self.accounts, "get_ship_population_baselines")
+            else None
+        )
         view = build_recent_stats_view(
             realm=realm,
             account_id=account_id,
@@ -550,17 +568,23 @@ class QueryService:
             days=clamped_days,
             since_date=baseline["snapshot_date"],
             current_snapshots=cur_snaps,
-            baseline_ships=baseline["ships"],
+            baseline_ships=baseline_ships,
             ships_meta=ships_meta,
             expected_map=expected_map,
             lang=lang,
             baseline_meta=self.repo.get_pr_baseline_meta(),
+            population_baselines=pop_baselines,
+            match_scores=recent_scores,
         )
         if view is not None:
             view["cached_at"] = fetched_at
-            since_ts = int(datetime.fromisoformat(view["since_date"]).replace(tzinfo=UTC).timestamp())
             self._attach_replay_impact(
-                view, realm, account_id, view["summary"]["ship_norm_pr"], since_ts=since_ts
+                view,
+                realm,
+                account_id,
+                view["summary"]["ship_norm_pr"],
+                since_ts=since_ts,
+                scores=recent_scores,
             )
         return view
 
@@ -586,8 +610,10 @@ class QueryService:
         *,
         since_ts: int | None = None,
         ship_id: int | None = None,
+        scores: list[dict[str, Any]] | None = None,
     ) -> None:
-        scores = self._public_match_scores(realm, account_id, since_ts=since_ts)
+        if scores is None:
+            scores = self._public_match_scores(realm, account_id, since_ts=since_ts)
         replay, api = [], []
         for row in scores:
             if row["mode"] != "pvp" or row["actual_impact_pr"] is None or row["is_afk"]:
