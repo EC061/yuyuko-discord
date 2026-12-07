@@ -641,3 +641,163 @@ def test_v2_breakdown_exposes_only_single_ship_expected_raw_xp() -> None:
     )
     assert both["breakdown"]["expected_raw_xp"] == pytest.approx(1200.0)  # w = 60/120 = 0.5
     assert both["breakdown"]["expected_raw_xp_source"] == "ship_empirical"
+
+
+def test_recent_stats_uses_rating_v2_and_overlays_postgame_scores() -> None:
+    clausewitz_id, libertad_id, piemonte_id = 33001, 33002, 33003
+    meta = {
+        clausewitz_id: ShipMeta(clausewitz_id, "Clausewitz", "克劳塞维茨", 11, "Cruiser", "germany", False, True, "", "", ""),
+        libertad_id: ShipMeta(libertad_id, "Libertad", "自由", 10, "Battleship", "pan_america", False, False, "", "", ""),
+        piemonte_id: ShipMeta(piemonte_id, "Piemonte", "皮埃蒙特", 11, "Cruiser", "italy", False, True, "", "", ""),
+    }
+    expected = {
+        clausewitz_id: ExpectedShipValues(clausewitz_id, 78_000.0, 0.72, 50.0),
+        libertad_id: ExpectedShipValues(libertad_id, 95_000.0, 0.85, 50.0),
+        piemonte_id: ExpectedShipValues(piemonte_id, 98_000.0, 0.85, 50.0),
+    }
+    cur_snaps = {
+        clausewitz_id: {
+            "pvp": {
+                "battles": 1, "wins": 1, "survived_battles": 1,
+                "damage_dealt": 139_198, "frags": 3, "xp": 3_492,
+                "damage_scouting": 2_300, "art_agro": 1_200_000, "torpedo_agro": 280_000, "planes_killed": 0,
+            }
+        },
+        libertad_id: {
+            "pvp": {
+                "battles": 1, "wins": 0, "survived_battles": 0,
+                "damage_dealt": 161_467, "frags": 2, "xp": 2_159,
+                "damage_scouting": 20_000, "art_agro": 1_500_000, "torpedo_agro": 0, "planes_killed": 0,
+            }
+        },
+        piemonte_id: {
+            "pvp": {
+                "battles": 2, "wins": 1, "survived_battles": 1,
+                "damage_dealt": 281_444, "frags": 2, "xp": 4_980,
+                "damage_scouting": 35_000, "art_agro": 2_100_000, "torpedo_agro": 100_000, "planes_killed": 2,
+            }
+        },
+    }
+
+    # 1. API-only Rating v2 baseline (no stored Post-Game scores yet)
+    api_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh",
+    )
+    assert api_view is not None
+    by_id = {s["ship_id"]: s for s in api_view["ships"]}
+    # 1-game win with PR > 3000 must NOT inflate to 10.0 via fallback pr_to_rating + wr_to_rating
+    assert by_id[clausewitz_id]["pr"] > 3000
+    assert by_id[clausewitz_id]["impact_rating"] is not None
+    assert by_id[clausewitz_id]["impact_rating"] < 9.5
+    assert by_id[clausewitz_id]["impact_pr"] is not None
+    # 0% WR ship gets proper Rating v2 (not inflated to 9.3 by skipping 0% WR)
+    assert by_id[libertad_id]["win_rate"] == 0.0
+    assert by_id[libertad_id]["impact_rating"] < by_id[clausewitz_id]["impact_rating"]
+    assert api_view["summary"]["impact_rating"] < 9.5
+
+    # 2. Full Post-Game score overlay matches desktop Post-Game scores identically
+    cl_classic = by_id[clausewitz_id]["pr"]
+    lib_classic = by_id[libertad_id]["pr"]
+    postgame_scores = [
+        {"ship_id": clausewitz_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 8.9, "actual_impact_pr": 2317, "actual_classic_pr": cl_classic},
+        {"ship_id": libertad_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 7.2, "actual_impact_pr": 1710, "actual_classic_pr": lib_classic},
+        {"ship_id": piemonte_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 8.0, "actual_impact_pr": 2050, "actual_classic_pr": 1800},
+        {"ship_id": piemonte_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 6.1, "actual_impact_pr": 1410, "actual_classic_pr": 1240},
+    ]
+    overlay_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh", match_scores=postgame_scores,
+    )
+    assert overlay_view is not None
+    ov_by_id = {s["ship_id"]: s for s in overlay_view["ships"]}
+    assert ov_by_id[clausewitz_id]["impact_rating"] == pytest.approx(8.9)
+    assert ov_by_id[clausewitz_id]["impact_pr"] == 2317
+    assert ov_by_id[libertad_id]["impact_rating"] == pytest.approx(7.2)
+    assert ov_by_id[libertad_id]["impact_pr"] == 1710
+    assert ov_by_id[piemonte_id]["impact_rating"] == pytest.approx(7.05)
+    assert ov_by_id[piemonte_id]["impact_pr"] == 1730
+    assert overlay_view["summary"]["impact_rating"] == pytest.approx((8.9 + 7.2 + 2 * 7.05) / 4, abs=0.01)
+
+    # 3. Partial coverage (1 of 2 battles recorded) blends 50/50 with Rating v2 API baseline
+    partial_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh",
+        match_scores=[postgame_scores[2]],
+    )
+    assert partial_view is not None
+    p_piemonte = next(s for s in partial_view["ships"] if s["ship_id"] == piemonte_id)
+    expected_blend = round(0.5 * 8.0 + 0.5 * by_id[piemonte_id]["impact_rating"], 2)
+    assert p_piemonte["impact_rating"] == pytest.approx(expected_blend)
+
+    # 4. Stale pre-snapshot single-battle row with mismatched classic PR is ignored
+    stale_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh",
+        match_scores=[
+            {"ship_id": clausewitz_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+             "actual_rating_v2": 4.1, "actual_impact_pr": 900, "actual_classic_pr": 950},
+        ],
+    )
+    assert stale_view is not None
+    s_clausewitz = next(s for s in stale_view["ships"] if s["ship_id"] == clausewitz_id)
+    assert s_clausewitz["impact_rating"] == pytest.approx(by_id[clausewitz_id]["impact_rating"])
+
+
+def test_ship_stats_modes_include_rating_v2_and_zero_wr_fallback() -> None:
+    from wows_bot.config import Settings
+    from wows_bot.i18n import I18n
+    from wows_bot.services.renderer import CardRenderer
+    from wows_bot.services.stats_builder import build_ship_stats
+
+    ship = ShipMeta(33001, "Clausewitz", "克劳塞维茨", 11, "Cruiser", "germany", False, True, "", "", "")
+    expected = {33001: ExpectedShipValues(33001, 78_000.0, 0.72, 50.0)}
+    bucket = {
+        "battles": 1, "wins": 1, "survived_battles": 1,
+        "damage_dealt": 139_198, "frags": 3, "xp": 3_492,
+        "damage_scouting": 2_300, "art_agro": 1_200_000, "torpedo_agro": 280_000, "planes_killed": 0,
+        "main_battery": {"hits": 120, "shots": 280},
+    }
+    stats = build_ship_stats(
+        entry={"ship_id": 33001, "pvp": bucket, "pvp_solo": bucket},
+        ship=ship, expected_map=expected, ships_meta={33001: ship},
+    )
+    assert stats["modes"]["pvp_solo"]["impact_rating"] == pytest.approx(stats["pvp"]["impact_rating"])
+    assert stats["modes"]["pvp_solo"]["impact_rating"] < 9.5
+
+    settings = Settings()
+    renderer = CardRenderer(settings, I18n(settings.locales_dir, default_lang="zh"))
+    rfp = renderer._jinja.filters["rating_from_pr"]
+    assert rfp(2304, 0.0) < rfp(2304, None)
+    assert rfp(2304, 0.0) < 7.0
+
+    # Verify recent_summary.html renders Rating v2 impact_rating + impact_pr with WN sublabel
+    recent_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30",
+        current_snapshots={33001: {"pvp": bucket}},
+        baseline_ships={},
+        ships_meta={33001: ship},
+        expected_map=expected,
+        lang="zh",
+        match_scores=[
+            {"ship_id": 33001, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+             "actual_rating_v2": 8.9, "actual_impact_pr": 2317, "actual_classic_pr": 3621},
+        ],
+    )
+    assert recent_view is not None
+    html = renderer.render_html("recent_summary.html", {"view": recent_view}, lang="zh")
+    assert "8.9" in html
+    assert "2317" in html
+    assert "WN 3621" in html
+    assert "10.0" not in html
+
+

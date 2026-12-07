@@ -121,7 +121,9 @@
           <tbody>
             {% for key, m in view.modes.items() %}
             {% if m.battles > 0 %}
-            {% set m_pr = m.impact_pr if m.impact_pr is defined and m.impact_pr else m.pr %}
+            {% set m_has_impact = m.impact_pr is defined and m.impact_pr %}
+            {% set m_pr = m.impact_pr if m_has_impact else m.pr %}
+            {% set m_pr_col = (m.impact_pr_color if m.impact_pr_color is defined and m.impact_pr_color else (m_pr | pr_color)) if m_has_impact else m.pr_color %}
             {% set m_rating = m.impact_rating if m.impact_rating is defined and m.impact_rating is not none else (m_pr | rating_from_pr(m.win_rate)) %}
             <tr>
               <td><strong>{{ t("battle_types." + key) }}</strong></td>
@@ -131,7 +133,12 @@
               <td class="num">{{ m.avg_frags }}</td>
               <td class="num">{{ m.hit_ratio }}%</td>
               <td class="num"><span class="rating-chip-sm" style="background:{{ m.impact_rating_color | default(m_rating | rating_color) }};">{{ "%.1f" | format(m_rating) }}</span></td>
-              <td class="num"><span class="pr-chip" style="background:{{ m.pr_color }};">{{ m_pr }}</span></td>
+              <td class="num">
+                <span class="pr-chip" style="background:{{ m_pr_col }};">{{ m_pr }}</span>
+                {% if m_has_impact and (m.impact_pr - m.pr) | abs >= 15 %}
+                <div style="font-size:10px;color:#64748b;margin-top:2px;">WN {{ m.pr }}</div>
+                {% endif %}
+              </td>
             </tr>
             {% endif %}
             {% endfor %}

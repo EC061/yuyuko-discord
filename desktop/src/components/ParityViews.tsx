@@ -165,7 +165,7 @@ function resolveImpactRating(
   }
   if (typeof primaryPr === "number" && Number.isFinite(primaryPr) && primaryPr > 0) {
     const rPr = interpAnchors(primaryPr, PR_ANCHORS);
-    if (typeof winRate === "number" && Number.isFinite(winRate) && winRate > 0) {
+    if (typeof winRate === "number" && Number.isFinite(winRate) && winRate >= 0) {
       return Math.round((0.7 * rPr + 0.3 * interpAnchors(winRate, WR_ANCHORS)) * 100) / 100;
     }
     return Math.round(rPr * 100) / 100;

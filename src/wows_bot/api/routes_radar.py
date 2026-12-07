@@ -487,6 +487,32 @@ async def _stored_llm_summary(
     )
 
 
+async def _run_inprocess_summary_job(
+    llm_svc: LLMSummaryService,
+    payload: dict[str, Any],
+    *,
+    accounts_repo: Any,
+    events: Any | None = None,
+    max_attempts: int = 4,
+) -> None:
+    """Run an AI summary job in-process with bounded transient retries.
+
+    Used when no local worker consumes `wows_ai_summary` (no honker queue, or an API-only staging
+    replica sharing prod's DB/queue while running a newer prompt/schema version).
+    """
+    for attempt in range(1, max(1, max_attempts) + 1):
+        action, delay = await llm_svc.run_queued_job(
+            payload,
+            accounts_repo=accounts_repo,
+            events=events,
+            attempt=attempt,
+            max_attempts=max_attempts,
+        )
+        if action != "retry":
+            return
+        await asyncio.sleep(max(1, int(delay)))
+
+
 async def _enqueue_summary_job(
     container: ApiContainer,
     llm_svc: LLMSummaryService,
@@ -506,7 +532,9 @@ async def _enqueue_summary_job(
     """Claim the review row and enqueue its durable `wows_ai_summary` job atomically.
 
     The job survives restarts and the user leaving the page: a worker (on any replica) generates it and
-    the next visit reads the saved review. Without a queue (no honker) it runs in-process instead.
+    the next visit reads the saved review. Without a queue (no honker) or on an API-only staging
+    replica sharing prod's queue, it runs in-process so prod's older worker never drops newer staging
+    prompt versions and `radar.summary_ready` reaches staging's WebSocket clients.
     """
     request_token = uuid.uuid4().hex
     deadline_at = int(time.time()) + llm_svc.job_deadline_seconds
@@ -523,7 +551,10 @@ async def _enqueue_summary_job(
         deadline_at=deadline_at,
         forced=force,
     )
-    queue = container.repo.dbm.ai_summary_queue
+    run_in_process = (
+        container.settings.wg_auth_origin == "staging" and not container.settings.workers_enabled
+    )
+    queue = None if run_in_process else container.repo.dbm.ai_summary_queue
     claimed, existing = await asyncio.to_thread(
         container.accounts.claim_and_enqueue_ai_summary_job,
         queue=queue,
@@ -537,7 +568,11 @@ async def _enqueue_summary_job(
         audit_detail=audit_detail,
     )
     if claimed and queue is None:
-        _track_bg_task(llm_svc.run_queued_job(payload, accounts_repo=container.accounts, events=container.events))
+        _track_bg_task(
+            _run_inprocess_summary_job(
+                llm_svc, payload, accounts_repo=container.accounts, events=container.events
+            )
+        )
     return claimed, existing
 
 
