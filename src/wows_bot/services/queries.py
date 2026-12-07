@@ -17,15 +17,22 @@ from wows_bot.config import Language, Realm
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import DAILY_SNAPSHOT_RETENTION_DAYS, Repository, ShipMeta
 from wows_bot.services.pr import calculate_pr_single_ship, classify_pr
-from wows_bot.services.rating import classify_rating, compute_career_impact_pr, pr_to_rating
+from wows_bot.services.rating import (
+    classify_rating,
+    compute_career_impact_pr,
+    compute_career_impact_rating,
+    impact_pr_to_rating_v2,
+)
 from wows_bot.services.stats_builder import (
     MATCH_SCORE_FUTURE_WINDOW_SECONDS,
     MATCH_SCORE_PAST_WINDOW_SECONDS,
     MATCH_SCORE_TIGHT_WINDOW_SECONDS,
+    TRACKED_MODES,
     build_player_overview,
     build_recent_stats_view,
     build_ship_stats,
     compact_ship_snapshot,
+    deduplicate_match_scores,
     enrich_battle_records_with_scores,
 )
 
@@ -355,6 +362,26 @@ class QueryService:
 
         ships_meta = self.repo.get_ships_map()
         expected_map = self.repo.get_pr_expected_map()
+        played_ship_ids = [
+            int(e["ship_id"])
+            for e in ships_stats
+            if e.get("ship_id")
+            and any(int((e.get(m) or {}).get("battles") or 0) > 0 for m in ("pvp", *TRACKED_MODES))
+        ]
+        pop_baselines = (
+            self.accounts.get_ship_population_baselines(played_ship_ids)
+            if played_ship_ids and hasattr(self.accounts, "get_ship_population_baselines")
+            else None
+        )
+        scores = self._public_match_scores(realm, account_id) if played_ship_ids else []
+        ship_last_bt = {
+            int(e["ship_id"]): int(e["last_battle_time"])
+            for e in ships_stats
+            if e.get("ship_id") and int(e.get("last_battle_time") or 0) > 0
+        }
+        overlay_scores = self._filter_scores_for_snapshot(
+            scores, fetched_at=fetched_at, ship_last_battle_times=ship_last_bt
+        )
         view = build_player_overview(
             realm=realm,
             account_info=acc_info,
@@ -364,9 +391,18 @@ class QueryService:
             expected_map=expected_map,
             lang=lang,
             baseline_meta=self.repo.get_pr_baseline_meta(),
+            population_baselines=pop_baselines,
+            match_scores=overlay_scores,
         )
         view["cached_at"] = fetched_at
-        self._attach_replay_impact(view, realm, account_id, view["pvp"]["ship_norm_pr"])
+        self._attach_replay_impact(
+            view,
+            realm,
+            account_id,
+            view["pvp"]["ship_norm_pr"],
+            prior_rating=view["pvp"].get("api_impact_rating"),
+            scores=scores,
+        )
         return view
 
     async def get_ship_stats(
@@ -445,6 +481,13 @@ class QueryService:
                     raise
 
         expected_map = self.repo.get_pr_expected_map()
+        ship_scores = self._public_match_scores(realm, account_id, ship_id=ship.ship_id)
+        ship_lbt = int(entry.get("last_battle_time") or 0)
+        ship_overlay_scores = self._filter_scores_for_snapshot(
+            ship_scores,
+            fetched_at=fetched_at,
+            ship_last_battle_times={ship.ship_id: ship_lbt} if ship_lbt > 0 else None,
+        )
         view = {
             "realm": realm,
             "account_id": account_id,
@@ -463,9 +506,18 @@ class QueryService:
                 ships_meta=self.repo.get_ships_map(),
                 baseline_meta=self.repo.get_pr_baseline_meta(),
                 population_baselines=self.accounts.get_ship_population_baselines([ship.ship_id]),
+                match_scores=ship_overlay_scores,
             ),
         }
-        self._attach_replay_impact(view, realm, account_id, view["pvp"]["ship_norm_pr"], ship_id=ship.ship_id)
+        self._attach_replay_impact(
+            view,
+            realm,
+            account_id,
+            view["pvp"]["ship_norm_pr"],
+            ship_id=ship.ship_id,
+            prior_rating=view["pvp"].get("api_impact_rating"),
+            scores=ship_scores,
+        )
         return view
 
     async def get_recent_stats(
@@ -554,7 +606,19 @@ class QueryService:
         # Keep a 20-min grace buffer before the baseline snapshot's last_battle_time for matches
         # already queued/in-progress when the snapshot was captured.
         since_ts = max(midnight_ts, snap_last_bt - 1200) if snap_last_bt > 0 else midnight_ts
-        recent_scores = self._public_match_scores(realm, account_id, since_ts=since_ts) if recent_ship_ids else []
+        recent_scores = (
+            self._public_match_scores(realm, account_id, mode="pvp", since_ts=since_ts)
+            if recent_ship_ids
+            else []
+        )
+        recent_ship_lbt = {
+            int(e["ship_id"]): int(e["last_battle_time"])
+            for e in raw_ships
+            if e.get("ship_id") and int(e.get("last_battle_time") or 0) > 0
+        }
+        recent_overlay_scores = self._filter_scores_for_snapshot(
+            recent_scores, fetched_at=fetched_at, ship_last_battle_times=recent_ship_lbt
+        )
         pop_baselines = (
             self.accounts.get_ship_population_baselines(recent_ship_ids)
             if recent_ship_ids and hasattr(self.accounts, "get_ship_population_baselines")
@@ -574,7 +638,7 @@ class QueryService:
             lang=lang,
             baseline_meta=self.repo.get_pr_baseline_meta(),
             population_baselines=pop_baselines,
-            match_scores=recent_scores,
+            match_scores=recent_overlay_scores,
         )
         if view is not None:
             view["cached_at"] = fetched_at
@@ -584,12 +648,51 @@ class QueryService:
                 account_id,
                 view["summary"]["ship_norm_pr"],
                 since_ts=since_ts,
+                prior_rating=view["summary"].get("api_impact_rating"),
                 scores=recent_scores,
             )
         return view
 
+    @staticmethod
+    def _filter_scores_for_snapshot(
+        scores: list[dict[str, Any]],
+        *,
+        fetched_at: int,
+        ship_last_battle_times: dict[int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Keep only deduplicated battle scores that could have finished before `fetched_at`.
+
+        Deduplicates replay/API pairs (and battle-level AFK) FIRST so an unfinished replay's finish time
+        (`played_at + duration_sec`) also suppresses its paired `api_exact` row, rather than letting the
+        paired API row survive after the unfinished replay is discarded.
+        """
+        deduped = deduplicate_match_scores(scores, exclude_afk=True)
+        out: list[dict[str, Any]] = []
+        for row in deduped:
+            played_at = int(row.get("played_at") or 0)
+            duration_sec = max(0, int(row.get("duration_sec") or 0))
+            if played_at > fetched_at:
+                continue
+            if duration_sec > 0 and (played_at + duration_sec) > fetched_at:
+                continue
+            if ship_last_battle_times:
+                sid = int(row.get("ship_id") or 0)
+                ship_lbt = int(ship_last_battle_times.get(sid) or 0)
+                if ship_lbt > 0 and played_at > ship_lbt:
+                    continue
+            out.append(row)
+        return out
+
     def _public_match_scores(
-        self, realm: Realm, account_id: int, *, since_ts: int | None = None,
+        self,
+        realm: Realm,
+        account_id: int,
+        *,
+        mode: str | None = None,
+        ship_id: int | None = None,
+        since_ts: int | None = None,
+        until_ts: int | None = None,
+        limit: int = 200,
     ) -> list[dict[str, Any]]:
         tracked = self.repo.get_tracked_account(realm, account_id)
         if tracked and tracked.hidden_profile:
@@ -597,8 +700,19 @@ class QueryService:
             if callable(purge):
                 purge(realm, account_id)
             return []
+        # Keep AFK replay rows in the SQL result so `deduplicate_match_scores` can resolve AFK status
+        # at the battle level (letting an AFK replay suppress its paired `api_exact` row).
         return self.accounts.get_player_match_scores(
-            realm, account_id, since_ts=since_ts, limit=200,
+            realm,
+            account_id,
+            mode=mode,
+            ship_id=ship_id,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            signal_tiers=("replay_verified", "api_exact"),
+            exclude_afk=False,
+            require_rating_v2=True,
+            limit=limit,
         )
 
     def _attach_replay_impact(
@@ -610,25 +724,45 @@ class QueryService:
         *,
         since_ts: int | None = None,
         ship_id: int | None = None,
+        prior_rating: float | None = None,
         scores: list[dict[str, Any]] | None = None,
     ) -> None:
         if scores is None:
-            scores = self._public_match_scores(realm, account_id, since_ts=since_ts)
-        replay, api = [], []
-        for row in scores:
-            if row["mode"] != "pvp" or row["actual_impact_pr"] is None or row["is_afk"]:
-                continue
+            scores = self._public_match_scores(
+                realm, account_id, mode="pvp", ship_id=ship_id, since_ts=since_ts
+            )
+        deduped = deduplicate_match_scores(scores, mode="pvp", exclude_afk=True)
+        replay_pr: list[tuple[float, float]] = []
+        api_pr: list[float] = []
+        replay_r: list[tuple[float, float]] = []
+        api_r: list[float] = []
+        for row in deduped:
             if ship_id is not None and row["ship_id"] != ship_id:
                 continue
             if row["signal_tier"] == "replay_verified":
-                replay.append((row["actual_impact_pr"], 0.5 if row["short_game"] else 1.0))
+                w = 0.5 if row["short_game"] else 1.0
+                replay_pr.append((float(row["actual_impact_pr"]), w))
+                if row.get("actual_rating_v2") is not None:
+                    replay_r.append((float(row["actual_rating_v2"]), w))
             elif row["signal_tier"] == "api_exact":
-                api.append(row["actual_impact_pr"])
-        if replay or api:
+                api_pr.append(float(row["actual_impact_pr"]))
+                if row.get("actual_rating_v2") is not None:
+                    api_r.append(float(row["actual_rating_v2"]))
+        if replay_pr or api_pr:
             impact = compute_career_impact_pr(
-                replay_impact_prs=replay, api_impact_prs=api, ship_norm_pr=ship_norm_pr
+                replay_impact_prs=replay_pr, api_impact_prs=api_pr, ship_norm_pr=ship_norm_pr
             )
-            score = pr_to_rating(impact["impact_pr"])
+            if replay_r or api_r:
+                prior = (
+                    float(prior_rating)
+                    if prior_rating is not None
+                    else impact_pr_to_rating_v2(ship_norm_pr)
+                )
+                score = compute_career_impact_rating(
+                    replay_ratings=replay_r, api_ratings=api_r, prior_rating=prior
+                )
+            else:
+                score = impact_pr_to_rating_v2(impact["impact_pr"])
             view["replay_impact"] = {
                 **impact, "impact_rating": score, "impact_color": classify_rating(score)[1],
             }
