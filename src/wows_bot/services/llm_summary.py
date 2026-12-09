@@ -38,6 +38,21 @@ AI_JOB_TYPE = "generate_ai_summary"
 
 class TransientLLMError(Exception):
     """Upstream LLM hiccup (429/5xx, timeout, connection error, open circuit) worth retrying."""
+
+
+def parse_llm_json(content: str) -> Any:
+    """Parse model output as JSON, accepting one surrounding Markdown code fence.
+
+    Backends without native `response_format` enforcement often wrap the object in ```json ... ```.
+    """
+    text = content.strip()
+    if text.startswith("```"):
+        first, newline, rest = text.partition("\n")
+        body, newline_end, last = rest.rpartition("\n")
+        if newline and newline_end and first.strip().lower() in ("```", "```json") and last.strip() == "```":
+            text = body.strip()
+    return json.loads(text)
+
 _CONTROL_AND_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _HTML_TAG_RE = re.compile(r"<[^>]{1,80}>")
 _NEG_ZH = re.compile(r"(没有|无|未带|无法|不能|不具备|缺少|没带|并非|无烟|没有烟|非)")
@@ -636,7 +651,7 @@ class LLMSummaryService:
                     self._record_failure()
                     return build_deterministic_summary_v2(fact_sheet, profile), "deterministic_v2"
 
-                parsed = json.loads(content)
+                parsed = parse_llm_json(content)
                 validated, issues = validate_llm_summary(parsed, fact_sheet)
                 if validated is None:
                     logger.warning("LLM summary rejected by grounding gate: {}", issues)
