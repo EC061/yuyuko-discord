@@ -172,8 +172,10 @@ class Settings(BaseSettings):
     llm_job_deadline_seconds: int = Field(default=600, ge=120, le=3600)
     llm_max_concurrency: int = Field(default=1, ge=1, le=8)
     llm_temperature: float = Field(default=0.6, ge=0.0, le=1.5)
-    llm_reasoning_effort: Literal["default", "none", "low", "medium", "high"] = "default"
-    llm_max_tokens: int = Field(default=1800, ge=256, le=4096)
+    # Thinking budget sent as `reasoning_effort` ("default" omits it). Reasoning tokens count against
+    # llm_max_tokens, so keep the cap well above the ~200-token JSON when thinking is on.
+    llm_reasoning_effort: Literal["default", "none", "low", "medium", "high"] = "low"
+    llm_max_tokens: int = Field(default=4096, ge=256, le=8192)
     llm_auto_generate_self: bool = True
     llm_discord_blurb_enabled: bool = False
 

@@ -18,7 +18,7 @@ from wows_bot.config import ALLOWED_WG_ICON_SUFFIXES, Settings
 from wows_bot.db.repository import ShipMeta
 from wows_bot.i18n import I18n
 from wows_bot.services.pr import classify_pr, win_rate_color
-from wows_bot.services.rating import classify_rating, pr_to_rating, wr_to_rating
+from wows_bot.services.rating import classify_rating, impact_pr_to_rating_v2, pr_to_rating
 
 ROMAN_TIERS: dict[int, str] = {
     1: "I",
@@ -78,13 +78,11 @@ class CardRenderer:
                 return None
             return f
 
-        def _rating_from_pr_filter(v: Any, wr: Any = None) -> float:
+        def _rating_from_pr_filter(v: Any, _wr: Any = None) -> float:
+            """PR-only fallback rating matching backend `pr_to_rating` (never blends WR)."""
             pr_f = _safe_float(v)
             if pr_f is None or pr_f <= 0:
                 return 0.0
-            wr_f = _safe_float(wr)
-            if wr_f is not None and wr_f > 0:
-                return round(0.70 * pr_to_rating(pr_f) + 0.30 * wr_to_rating(wr_f), 1)
             return round(pr_to_rating(pr_f), 1)
 
         self._jinja.filters["intcomma"] = lambda v: f"{int(round(_safe_float(v) or 0)):,}"
@@ -223,11 +221,22 @@ class CardRenderer:
 
             raw_impact_rating = rec.get("impact_rating")
             if raw_impact_rating is not None:
-                eff_rating = round(float(raw_impact_rating), 1)
+                raw_eff_rating = float(raw_impact_rating)
+                eff_rating = round(raw_eff_rating, 1)
+            elif raw_impact_pr is not None:
+                raw_eff_rating = impact_pr_to_rating_v2(float(raw_impact_pr))
+                eff_rating = round(raw_eff_rating, 1)
+            elif classic_raw > 0:
+                raw_eff_rating = pr_to_rating(classic_raw)
+                eff_rating = round(raw_eff_rating, 1)
             else:
-                base_pr_for_rating = float(raw_impact_pr) if raw_impact_pr is not None else classic_raw
-                eff_rating = round(pr_to_rating(base_pr_for_rating), 1) if base_pr_for_rating > 0 else None
-            eff_rating_color = rec.get("impact_rating_color") or (classify_rating(eff_rating)[1] if eff_rating is not None else "#64748b")
+                raw_eff_rating = None
+                eff_rating = None
+            eff_rating_color = (
+                rec.get("impact_rating_color")
+                if raw_impact_rating is not None and rec.get("impact_rating_color")
+                else (classify_rating(raw_eff_rating)[1] if raw_eff_rating is not None else "#64748b")
+            )
 
             hit_pct = (
                 round(rec["main_hits_delta"] / rec["main_shots_delta"] * 100.0, 1)
@@ -243,8 +252,8 @@ class CardRenderer:
                 pr_vals.append(classic_raw)
             if impact_pr_info is not None:
                 impact_pr_vals.append(float(impact_pr_info.value))
-            if eff_rating is not None:
-                impact_rating_vals.append(eff_rating)
+            if raw_eff_rating is not None:
+                impact_rating_vals.append(raw_eff_rating)
 
             signal_tier = rec.get("signal_tier") or ("api_diluted" if b_cnt > 1 else "api_exact")
 

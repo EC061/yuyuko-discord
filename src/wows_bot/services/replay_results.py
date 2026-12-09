@@ -47,12 +47,68 @@ KEEP_KEYS = (
 CONSTANTS_CACHE_SUBDIR = "v2"
 _SAFE_CONSTANTS_IDENT_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
-DEATH_REASON_ALLOWLIST: frozenset[str] = frozenset({
-    "NONE", "ARTILLERY", "ATBA", "TORPEDO", "BOMB", "TBOMB", "BURNING", "RAM",
-    "TERRAIN", "FLOOD", "MIRROR", "SEA_MINE", "SPECIAL", "DBOMB", "ROCKET",
-    "DETONATE", "HEALTH", "AP_SHELL", "HE_SHELL", "CS_SHELL", "SKIP_BOMB",
-    "SECTOR_WAVE", "ADBOMB", "MISSILE",
-})
+# `playersPublicInfo[...][killer_weapon]` uses WoWS's `DamageStatWeapon` (`enum_weapon`) IDs, NOT
+# `DEATH_REASONS` (which is the in-battle kill-feed packet enum where e.g. 2=ATBA and 17=AP_SHELL,
+# whereas in `DamageStatWeapon` 1=MAIN_AP, 2=MAIN_HE, 4=ATBA_HE, 7=TORPEDO, 11=BOMBER_HE, 17=BURN,
+# 32=MAIN_CS/SAP, 59=TORPEDO_DEEP). Mapped to canonical weapon names consumed by postgame_analyzer.
+KILLER_WEAPON_ID_MAP: dict[int, str] = {
+    1: "AP_SHELL",               # MAIN_AP
+    2: "HE_SHELL",               # MAIN_HE
+    3: "ATBA_AP",                # ATBA_AP
+    4: "ATBA_HE",                # ATBA_HE
+    5: "AP_SHELL",               # MAIN_AI_AP
+    6: "HE_SHELL",               # MAIN_AI_HE
+    7: "TORPEDO",                # TORPEDO
+    10: "BOMB_AP",               # BOMBER_AP
+    11: "BOMB_HE",               # BOMBER_HE
+    12: "TBOMB",                 # TBOMBER
+    17: "BURNING",               # BURN
+    18: "RAM",                   # RAM
+    19: "TERRAIN",               # TERRAIN
+    20: "FLOOD",                 # FLOOD
+    21: "MIRROR",                # MIRROR
+    25: "SEA_MINE",              # SEA_MINE
+    27: "DBOMB",                 # DBOMB (ship depth charge)
+    28: "ROCKET_HE",             # ROCKET_HE
+    32: "CS_SHELL",              # MAIN_CS (main battery SAP)
+    33: "ATBA_CS",               # ATBA_CS (secondary SAP)
+    35: "TORPEDO_HOMING",        # TORPEDO_ACC (sub homing torp)
+    36: "TORPEDO_HOMING",        # TORPEDO_MAG
+    40: "TORPEDO_SUB",           # TORPEDO_ACC_OFF
+    41: "ROCKET_AP",             # ROCKET_AP
+    42: "SKIP_BOMB_HE",          # SKIP_HE
+    43: "SKIP_BOMB_AP",          # SKIP_AP
+    45: "SECTOR_WAVE",           # SECTOR_WAVE
+    51: "AIRSTRIKE_AP",          # BOMBER_AP_ASUP
+    52: "AIRSTRIKE_HE",          # BOMBER_HE_ASUP (Dutch airstrike)
+    53: "AIRSTRIKE_TBOMB",       # TBOMBER_ASUP
+    54: "AIRSTRIKE_ROCKET_HE",   # ROCKET_HE_ASUP
+    55: "AIRSTRIKE_ROCKET_AP",   # ROCKET_AP_ASUP
+    56: "AIRSTRIKE_SKIP_HE",     # SKIP_HE_ASUP
+    57: "AIRSTRIKE_SKIP_AP",     # SKIP_AP_ASUP
+    58: "ADBOMB",                # DBOMB_ASUP (ASW airstrike)
+    59: "TORPEDO_DEEP",          # TORPEDO_DEEP
+    60: "TORPEDO_SUB",           # TORPEDO_ALTER
+    61: "AIRSTRIKE",             # AIR_SUPPORT
+    62: "BOMB_AP",               # BOMBER_AP_ALTER
+    63: "BOMB_HE",               # BOMBER_HE_ALTER
+    64: "TBOMB",                 # TBOMBER_ALTER
+    65: "ROCKET_HE",             # ROCKET_HE_ALTER
+    66: "ROCKET_AP",             # ROCKET_AP_ALTER
+    67: "SKIP_BOMB_HE",          # SKIP_HE_ALTER
+    68: "SKIP_BOMB_AP",          # SKIP_AP_ALTER
+    69: "DBOMB",                 # DBOMB_ALTER
+    71: "BOMB_AP",               # BOMBER_AP_TC
+    72: "BOMB_HE",               # BOMBER_HE_TC
+    73: "TBOMB",                 # TBOMBER_TC
+    74: "ROCKET_HE",             # ROCKET_HE_TC
+    75: "ROCKET_AP",             # ROCKET_AP_TC
+    76: "SKIP_BOMB_HE",          # SKIP_HE_TC
+    77: "SKIP_BOMB_AP",          # SKIP_AP_TC
+    78: "DBOMB",                 # DBOMB_TC
+    82: "TORPEDO",               # TORPEDO_PHOTON
+    83: "MISSILE",               # MISSILE
+}
 FINISH_REASON_ALLOWLIST: frozenset[str] = frozenset({
     "MAIN_TASK_COMPLETE", "SCORE_EXCESS", "TECHNICAL", "UNKNOWN",
     "MAIN_TASK_FAILED", "TARGET_PULLED_TO_DESTINATION", "EXTERMINATION",
@@ -116,7 +172,10 @@ RAW_XP_TOLERANCE = 2
 #     received_threat_subtypes (sub homing torp / Dutch & ASW airstrikes / DoT), healed_hp_min,
 #     killer_veh_id, killer_weapon, received_module_crits, Tier A kill_feed / team_alive_curve,
 #     finish_reason, and perspective-scoped validated interactions_dealt.
-NORMALIZATION_VERSION = 5
+# v6: Fixed killer_weapon decoding to use WoWS DamageStatWeapon (`enum_weapon`) instead of
+#     DEATH_REASONS (e.g. 2=HE_SHELL not ATBA, 17=BURNING not AP_SHELL, 59=TORPEDO_DEEP), and
+#     categorized received_damage_dbomb under depth_charge instead of other.
+NORMALIZATION_VERSION = 6
 
 # Public per-player fields first extracted in v2; merge_results() backfills them into v1 rows.
 V2_PLAYER_BACKFILL_FIELDS = (
@@ -156,6 +215,7 @@ V4_FINGERPRINT_PLAYER_FIELDS = (
 # Derived fields whose newer definition supersedes older versions (same raw inputs, corrected rollup).
 V2_PLAYER_RECOMPUTED_FIELDS = ("potential",)
 V3_PLAYER_RECOMPUTED_FIELDS = ("damage_breakdown", "damage_received")
+V6_PLAYER_RECOMPUTED_FIELDS = ("killer_weapon", "received_damage_breakdown")
 _COMMON_CONTEXT_INT_FIELDS = (
     "game_mode",
     "team_build_type_id",
@@ -195,7 +255,7 @@ DAMAGE_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fire", ("damage_fire",)),
     ("flood", ("damage_flood",)),
     ("ram", ("damage_ram",)),
-    ("depth_charge", ("damage_dbomb_direct", "damage_dbomb_splash", "damage_dbomb_airsupport", "damage_adbomb")),
+    ("depth_charge", ("damage_dbomb", "damage_adbomb")),
     (
         "aircraft",
         ("damage_bomb", "damage_tbomb", "damage_rocket", "damage_skip"),
@@ -535,20 +595,10 @@ def _received_category(key: str) -> str:
     return _category(key.removeprefix("received_"))
 
 
-def _resolve_death_reason(weapon_id: Any, constants: dict[str, Any]) -> str | None:
-    if weapon_id is None or isinstance(weapon_id, bool):
+def _resolve_killer_weapon(weapon_id: Any) -> str | None:
+    if weapon_id is None or isinstance(weapon_id, bool) or not isinstance(weapon_id, int):
         return None
-    reasons = constants.get("DEATH_REASONS")
-    if not isinstance(reasons, dict):
-        return None
-    entry = reasons.get(str(weapon_id))
-    if isinstance(entry, dict):
-        name = str(entry.get("name") or "").upper()
-    elif isinstance(entry, str):
-        name = entry.upper()
-    else:
-        return None
-    return name if name in DEATH_REASON_ALLOWLIST else None
+    return KILLER_WEAPON_ID_MAP.get(weapon_id)
 
 
 def _resolve_finish_reason(win_type_id: int | None, constants: dict[str, Any]) -> str | None:
@@ -882,8 +932,11 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
             if "killer_veh_id" in indices
             else None
         )
+        is_alive = bool(g("is_alive"))
         killer_weapon = (
-            _resolve_death_reason(g("killer_weapon"), constants) if "killer_weapon" in indices else None
+            _resolve_killer_weapon(g("killer_weapon"))
+            if (not is_alive and "killer_weapon" in indices)
+            else None
         )
         account_db_id_val = _bounded_int(
             g("account_db_id"),
@@ -924,7 +977,7 @@ def normalize_results(raw: dict[str, Any], constants: dict[str, Any]) -> dict[st
                 ),
                 "potential_breakdown": potential_breakdown,
                 "planes": _bounded_sum([g(k) for k in plane_keys], field="planes", max_val=MAX_PLAYER_PLANES),
-                "survived": bool(g("is_alive")),
+                "survived": is_alive,
                 "life_time_sec": _bounded_int(
                     g("life_time_sec"), field="life_time_sec", max_val=MAX_BATTLE_DURATION_SEC
                 ),
@@ -1531,6 +1584,10 @@ def _backfill_newer_normalization(
                 inc_val = src.get(field)
                 if inc_val is not None and (cur_val is None or (isinstance(cur_val, dict) and not cur_val and inc_val)):
                     out[field] = copy.deepcopy(inc_val) if isinstance(inc_val, (dict, list)) else inc_val
+        if old_ver < 6 <= new_ver:
+            for field in V6_PLAYER_RECOMPUTED_FIELDS:
+                if field in src:
+                    out[field] = copy.deepcopy(src[field]) if isinstance(src[field], dict) else src[field]
         players.append(out)
     merged["players"] = players
     if old_ver < 3 <= new_ver and "damage_mismatches" in incoming:
@@ -1548,7 +1605,7 @@ def _backfill_newer_normalization(
             "finish_reason": incoming["battle_context"]["finish_reason"],
         }
     for key in ("kill_feed", "first_blood", "team_alive_curve"):
-        if not merged.get(key) and incoming.get(key):
+        if (not merged.get(key) or (old_ver < 6 <= new_ver and key in ("kill_feed", "first_blood"))) and incoming.get(key):
             merged[key] = copy.deepcopy(incoming[key])
     if "xp_verified" in incoming:
         merged["xp_verified"] = incoming["xp_verified"]

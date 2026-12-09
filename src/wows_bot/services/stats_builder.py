@@ -17,7 +17,6 @@ from wows_bot.services.pr import (
 )
 from wows_bot.services.rating import (
     classify_rating,
-    pr_to_rating,
     rate_actual_match_v2,
     resolve_expected_values,
 )
@@ -225,15 +224,285 @@ def _pr_provenance(
 
 def _ship_norm_fields(result: ShipNormalizedPRResult) -> dict[str, Any]:
     normalized = classify_pr(result.ship_norm_pr)
-    score = pr_to_rating(normalized.value)
-    tier_key, color = classify_rating(score)
     return {
         "ship_norm_pr": normalized.value,
         "ship_norm_pr_color": normalized.color,
         "ship_norm_pr_tier_key": normalized.tier_key,
-        "impact_rating": score,
-        "impact_rating_color": color,
-        "impact_rating_tier_key": tier_key,
+    }
+
+
+def _weighted_rating_value(pairs: list[tuple[float | None, int]]) -> float | None:
+    weighted_sum = 0.0
+    total_battles = 0
+    for rating, battles in pairs:
+        if rating is None or battles <= 0:
+            continue
+        weighted_sum += float(rating) * int(battles)
+        total_battles += int(battles)
+    if total_battles <= 0:
+        return None
+    return round(weighted_sum / total_battles, 2)
+
+
+def _apply_weighted_impact_rating(
+    target: dict[str, Any], pairs: list[tuple[float | None, int]]
+) -> float | None:
+    """Set battle-weighted Rating v2 (`impact_rating`, color, tier_key) on `target`."""
+    weighted_rating = _weighted_rating_value(pairs)
+    if weighted_rating is None:
+        target["impact_rating"] = None
+        target["impact_rating_color"] = "#64748b"
+        target["impact_rating_tier_key"] = "hidden"
+        return None
+    tier_key, color = classify_rating(weighted_rating)
+    target["impact_rating"] = weighted_rating
+    target["impact_rating_color"] = color
+    target["impact_rating_tier_key"] = tier_key
+    return weighted_rating
+
+
+def deduplicate_match_scores(
+    match_scores: list[dict[str, Any]] | None,
+    *,
+    mode: str | None = None,
+    exclude_afk: bool = True,
+) -> list[dict[str, Any]]:
+    """Deduplicate paired replay/API battle scores while preserving distinct battles and battle-level AFK status.
+
+    - Distinct positive `arena_unique_id` rows are NEVER collapsed even if their `roster_key` matches
+      (rematches with the same lobby share a roster hash).
+    - A `replay_verified` row (even when `is_afk=True`) suppresses its paired `api_exact` (`arena_unique_id == 0`)
+      row on the same `(ship_id, mode)` when either `roster_key` matches within ±180s or timestamps are
+      within ±90s (so rematches 10–20 minutes later with the same roster are never collapsed).
+    - Battle-level AFK filtering runs AFTER pairing so an AFK replay suppresses its paired API row.
+    """
+    pair_window_s = 180
+    eligible: list[dict[str, Any]] = []
+    for row in match_scores or ():
+        row_mode = str(row.get("mode") or "")
+        if mode is not None and row_mode != mode:
+            continue
+        if row.get("actual_rating_v2") is None or row.get("actual_impact_pr") is None:
+            continue
+        if str(row.get("signal_tier") or "") not in ("replay_verified", "api_exact"):
+            continue
+        eligible.append(row)
+
+    # Separate replay rows (positive arena_unique_id or replay_verified) from arena-0 API rows.
+    # Include AFK replays during pairing so they suppress their paired radar API rows.
+    replays_by_bucket: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    seen_arenas: set[tuple[int, str, int]] = set()
+    kept_replays: list[dict[str, Any]] = []
+    api_rows: list[dict[str, Any]] = []
+
+    ordered = sorted(
+        eligible,
+        key=lambda r: (
+            0 if str(r.get("signal_tier") or "") == "replay_verified" else 1,
+            -int(r.get("played_at") or 0),
+            -int(r.get("arena_unique_id") or 0),
+        ),
+    )
+    for row in ordered:
+        sid = int(row.get("ship_id") or 0)
+        row_mode = str(row.get("mode") or "")
+        arena_id = int(row.get("arena_unique_id") or 0)
+        tier = str(row.get("signal_tier") or "")
+        if tier == "replay_verified" or arena_id > 0:
+            if arena_id > 0:
+                akey = (sid, row_mode, arena_id)
+                if akey in seen_arenas:
+                    continue
+                seen_arenas.add(akey)
+            replays_by_bucket.setdefault((sid, row_mode), []).append(row)
+            kept_replays.append(row)
+        else:
+            api_rows.append(row)
+
+    kept_api: list[dict[str, Any]] = []
+    seen_api_by_bucket: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for row in api_rows:
+        sid = int(row.get("ship_id") or 0)
+        row_mode = str(row.get("mode") or "")
+        rk = str(row.get("roster_key") or "")
+        played_at = int(row.get("played_at") or 0)
+        bucket_replays = replays_by_bucket.get((sid, row_mode), [])
+        paired_with_replay = False
+        for rep in bucket_replays:
+            rep_rk = str(rep.get("roster_key") or "")
+            rep_ts = int(rep.get("played_at") or 0)
+            same_roster = bool(rk and rk == rep_rk)
+            if same_roster and (
+                played_at <= 0 or rep_ts <= 0 or abs(played_at - rep_ts) <= pair_window_s
+            ):
+                paired_with_replay = True
+                break
+            if played_at > 0 and rep_ts > 0 and abs(played_at - rep_ts) <= 90:
+                paired_with_replay = True
+                break
+        if paired_with_replay:
+            continue
+
+        # Also collapse duplicate arena-0 API rows for the same roster within the tight start window.
+        prior_apis = seen_api_by_bucket.setdefault((sid, row_mode), [])
+        dup_api = any(
+            rk
+            and rk == str(prev.get("roster_key") or "")
+            and (
+                played_at <= 0
+                or int(prev.get("played_at") or 0) <= 0
+                or abs(played_at - int(prev.get("played_at") or 0)) <= pair_window_s
+            )
+            for prev in prior_apis
+        )
+        if dup_api:
+            continue
+        prior_apis.append(row)
+        kept_api.append(row)
+
+    merged = [*kept_replays, *kept_api]
+    if exclude_afk:
+        merged = [r for r in merged if not r.get("is_afk")]
+    merged.sort(
+        key=lambda r: (int(r.get("played_at") or 0), int(r.get("arena_unique_id") or 0)),
+        reverse=True,
+    )
+    return merged
+
+
+def _group_match_scores(
+    match_scores: list[dict[str, Any]] | None, *, mode: str = "pvp"
+) -> dict[int, list[dict[str, Any]]]:
+    """Group deduplicated single-battle Post-Game scores (newest-first) by ship_id."""
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for row in deduplicate_match_scores(match_scores, mode=mode, exclude_afk=True):
+        row_sid = int(row.get("ship_id") or 0)
+        if row_sid > 0:
+            grouped.setdefault(row_sid, []).append(row)
+    return grouped
+
+
+def _select_ship_match_scores(
+    scores_by_ship: dict[int, list[dict[str, Any]]] | None,
+    ship_id: int,
+    battles: int,
+    *,
+    v2_classic_pr: int | None,
+) -> list[dict[str, Any]]:
+    if not scores_by_ship or battles <= 0:
+        return []
+    candidates = scores_by_ship.get(ship_id, [])
+    if not candidates:
+        return []
+    if battles == 1:
+        for cand in candidates:
+            cand_classic = cand.get("actual_classic_pr")
+            if v2_classic_pr is not None and v2_classic_pr > 0:
+                if cand_classic is None:
+                    continue
+                if not _classic_pr_agrees({"classic_pr": v2_classic_pr}, cand):
+                    continue
+            return [cand]
+        return []
+    return candidates[:battles]
+
+
+def _rate_ship_bucket(
+    *,
+    ship_id: int,
+    battles: int,
+    wins: int,
+    damage: int,
+    frags: int,
+    spotting: int,
+    potential: int,
+    planes: int,
+    survived: int,
+    expected_map: dict[int, ExpectedShipValues],
+    ships_meta: dict[int, ShipMeta],
+    population_baselines: dict[int, dict[str, float]] | None = None,
+    capture_points: float | None = None,
+    dropped_capture_points: float | None = None,
+    scores_by_ship: dict[int, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Rate one ship/mode bucket with Rating v2 and overlay matching Post-Game scores when available."""
+    record_in: dict[str, Any] = {
+        "ship_id": ship_id,
+        "battles_delta": battles,
+        "wins_delta": wins,
+        "damage_delta": damage,
+        "frags_delta": frags,
+        "spotting_delta": spotting,
+        "potential_delta": potential,
+        "planes_delta": planes,
+        "survived_delta": survived,
+    }
+    if capture_points is not None:
+        record_in["capture_points"] = capture_points
+    if dropped_capture_points is not None:
+        record_in["dropped_capture_points"] = dropped_capture_points
+
+    rated = enrich_battle_record_rating(
+        record_in,
+        expected_map=expected_map,
+        ships_meta=ships_meta,
+        population_baselines=population_baselines,
+    )
+    api_impact_pr = int(rated["impact_pr"]) if rated.get("impact_pr") is not None else None
+    api_rating = float(rated["impact_rating"]) if rated.get("impact_rating") is not None else None
+    v2_classic_pr = int(rated["classic_pr"]) if rated.get("classic_pr") is not None else None
+
+    matched_scores = _select_ship_match_scores(
+        scores_by_ship, ship_id, battles, v2_classic_pr=v2_classic_pr
+    )
+    impact_pr = api_impact_pr
+    impact_rating = api_rating
+    signal_tier = rated.get("signal_tier")
+    n_matched = len(matched_scores)
+    if matched_scores:
+        rec_rating = sum(float(r["actual_rating_v2"]) for r in matched_scores) / n_matched
+        rec_ipr = sum(float(r["actual_impact_pr"]) for r in matched_scores) / n_matched
+        w = min(1.0, n_matched / battles)
+        impact_rating = round(
+            w * rec_rating + (1.0 - w) * impact_rating if impact_rating is not None else rec_rating,
+            2,
+        )
+        impact_pr = int(
+            round(w * rec_ipr + (1.0 - w) * impact_pr if impact_pr is not None else rec_ipr)
+        )
+        if n_matched >= battles:
+            signal_tier = (
+                "replay_verified"
+                if all(str(r.get("signal_tier") or "") == "replay_verified" for r in matched_scores)
+                else "api_exact"
+            )
+        else:
+            signal_tier = "api_diluted"
+
+    impact_pr_info = classify_pr(impact_pr) if impact_pr is not None else None
+    rating_tier_key, rating_color = classify_rating(impact_rating)
+    return {
+        "impact_pr": impact_pr_info.value if impact_pr_info is not None else None,
+        "impact_pr_color": impact_pr_info.color if impact_pr_info is not None else "#64748b",
+        "impact_pr_tier_key": impact_pr_info.tier_key if impact_pr_info is not None else "bad",
+        "impact_rating": impact_rating,
+        "impact_rating_color": rating_color,
+        "impact_rating_tier_key": rating_tier_key,
+        "api_impact_rating": api_rating,
+        "signal_tier": signal_tier,
+        "expected_source": rated.get("expected_source"),
+        "matched_battles": n_matched,
+    }
+
+
+def _bucket_utility_averages(bucket: dict[str, int]) -> dict[str, float]:
+    battles = bucket["battles"]
+    if battles <= 0:
+        return {}
+    return {
+        field: bucket[field] / battles
+        for field in ("capture_points", "dropped_capture_points")
+        if field in bucket
     }
 
 
@@ -579,6 +848,7 @@ def build_ship_stats(
     ships_meta: dict[int, ShipMeta],
     baseline_meta: dict[str, Any] | None = None,
     population_baselines: dict[int, dict[str, float]] | None = None,
+    match_scores: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     pvp = summarize_mode_across_ships([entry], "pvp", expected_map)
     bucket = extract_mode_bucket(entry, "pvp")
@@ -587,51 +857,83 @@ def build_ship_stats(
         [(ship.ship_id, battles, bucket["damage_dealt"], bucket["frags"], bucket["wins"])],
         expected_map, ships_meta,
     )
-    utility = {
-        field: bucket[field] / battles
-        for field in ("capture_points", "dropped_capture_points")
-        if battles > 0 and field in bucket
-    }
-    rated = enrich_battle_record_rating(
-        {
-            "ship_id": ship.ship_id,
-            "battles_delta": battles,
-            "wins_delta": bucket["wins"],
-            "damage_delta": bucket["damage_dealt"],
-            "frags_delta": bucket["frags"],
-            "spotting_delta": bucket["damage_scouting"],
-            "potential_delta": bucket["art_agro"] + bucket["torpedo_agro"],
-            "planes_delta": bucket["planes_killed"],
-            "survived_delta": bucket["survived_battles"],
-            **utility,
-        },
+    pvp_scores = _group_match_scores(match_scores, mode="pvp")
+    rank_scores = _group_match_scores(match_scores, mode="rank_solo")
+    pvp_rated = _rate_ship_bucket(
+        ship_id=ship.ship_id,
+        battles=battles,
+        wins=bucket["wins"],
+        damage=bucket["damage_dealt"],
+        frags=bucket["frags"],
+        spotting=bucket["damage_scouting"],
+        potential=bucket["art_agro"] + bucket["torpedo_agro"],
+        planes=bucket["planes_killed"],
+        survived=bucket["survived_battles"],
         expected_map=expected_map,
         ships_meta=ships_meta,
         population_baselines=population_baselines,
-    )
-    has_impact = rated["impact_pr"] is not None
-    impact = classify_pr(rated["impact_pr"]) if has_impact else None
-    rating = rated["impact_rating"] if rated.get("impact_rating") is not None else (
-        pr_to_rating(impact.value) if impact is not None and impact.value > 0 else None
+        scores_by_ship=pvp_scores,
+        **_bucket_utility_averages(bucket),
     )
     pvp.update(
         pr_int=pvp["pr"],
         ship_norm_pr=round(result.ship_norm_pr),
-        impact_pr=impact.value if impact is not None else None,
-        impact_pr_color=impact.color if impact is not None else "#64748b",
-        impact_pr_tier_key=impact.tier_key if impact is not None else pvp["pr_tier_key"],
-        impact_rating=rating,
-        impact_rating_color=classify_rating(rating)[1],
-        expected_source=rated["expected_source"],
+        impact_pr=pvp_rated["impact_pr"],
+        impact_pr_color=pvp_rated["impact_pr_color"],
+        impact_pr_tier_key=(
+            pvp_rated["impact_pr_tier_key"]
+            if pvp_rated["impact_pr"] is not None
+            else pvp["pr_tier_key"]
+        ),
+        impact_rating=pvp_rated["impact_rating"],
+        impact_rating_color=pvp_rated["impact_rating_color"],
+        api_impact_rating=pvp_rated["api_impact_rating"],
+        signal_tier=pvp_rated["signal_tier"],
+        expected_source=pvp_rated["expected_source"],
+        matched_battles=pvp_rated["matched_battles"],
     )
+    modes: dict[str, dict[str, Any]] = {}
+    for mode in TRACKED_MODES:
+        m_summary = summarize_mode_across_ships([entry], mode, expected_map)
+        m_bucket = extract_mode_bucket(entry, mode)
+        m_battles = m_bucket["battles"]
+        if m_battles > 0:
+            if mode.startswith("pvp") and m_battles == battles:
+                m_rated = pvp_rated
+            else:
+                mode_scores = rank_scores if mode == "rank_solo" else None
+                m_rated = _rate_ship_bucket(
+                    ship_id=ship.ship_id,
+                    battles=m_battles,
+                    wins=m_bucket["wins"],
+                    damage=m_bucket["damage_dealt"],
+                    frags=m_bucket["frags"],
+                    spotting=m_bucket["damage_scouting"],
+                    potential=m_bucket["art_agro"] + m_bucket["torpedo_agro"],
+                    planes=m_bucket["planes_killed"],
+                    survived=m_bucket["survived_battles"],
+                    expected_map=expected_map,
+                    ships_meta=ships_meta,
+                    population_baselines=population_baselines,
+                    scores_by_ship=mode_scores,
+                    **_bucket_utility_averages(m_bucket),
+                )
+            m_summary.update(
+                impact_pr=m_rated["impact_pr"],
+                impact_pr_color=m_rated["impact_pr_color"],
+                impact_rating=m_rated["impact_rating"],
+                impact_rating_color=m_rated["impact_rating_color"],
+                signal_tier=m_rated["signal_tier"],
+                expected_source=m_rated["expected_source"],
+                matched_battles=m_rated["matched_battles"],
+            )
+        modes[mode] = m_summary
     return {
         "pvp": pvp,
-        "modes": {
-            mode: summarize_mode_across_ships([entry], mode, expected_map) for mode in TRACKED_MODES
-        },
+        "modes": modes,
         "max_damage": bucket["max_damage_dealt"],
         "max_frags": bucket["max_frags_battle"],
-        "expected_source": rated["expected_source"],
+        "expected_source": pvp_rated["expected_source"],
         "pr_provenance": _pr_provenance(result, baseline_meta),
     }
 
@@ -646,64 +948,138 @@ def build_player_overview(
     expected_map: dict[int, ExpectedShipValues],
     lang: str = "zh",
     baseline_meta: dict[str, Any] | None = None,
+    population_baselines: dict[int, dict[str, float]] | None = None,
+    match_scores: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     pvp = summarize_mode_across_ships(ships_stats, "pvp", expected_map)
     modes = {
         m: summarize_mode_across_ships(ships_stats, m, expected_map)
-        for m in ("pvp_solo", "pvp_div2", "pvp_div3", "rank_solo")
+        for m in TRACKED_MODES
     }
+    pvp_scores = _group_match_scores(match_scores, mode="pvp")
+    rank_scores = _group_match_scores(match_scores, mode="rank_solo")
 
-    # Ship class & tier breakdown for PVP
+    # Ship class & tier breakdown for PVP + mode-level Rating v2 & ship-normalized PR
     by_type: dict[str, dict[str, Any]] = {}
     by_tier: dict[int, int] = {t: 0 for t in range(1, 12)}
     top_ships: list[dict[str, Any]] = []
+    pvp_rating_pairs: list[tuple[float | None, int]] = []
+    pvp_api_rating_pairs: list[tuple[float | None, int]] = []
+    mode_pr_rows: dict[str, list[tuple[int, int, float, float, float]]] = {m: [] for m in TRACKED_MODES}
+    mode_rating_pairs: dict[str, list[tuple[float | None, int]]] = {m: [] for m in TRACKED_MODES}
 
     for entry in ships_stats:
         sid = int(entry.get("ship_id") or 0)
-        b = extract_mode_bucket(entry, "pvp")
-        if b["battles"] <= 0:
-            continue
         meta = ships_meta.get(sid)
         stype = meta.ship_type if meta else "Unknown"
         tier = meta.tier if meta else 0
-        if 1 <= tier <= 11:
-            by_tier[tier] += b["battles"]
 
-        acc = by_type.setdefault(
-            stype, {"battles": 0, "wins": 0, "damage": 0, "frags": 0, "pr_rows": []}
-        )
-        acc["battles"] += b["battles"]
-        acc["wins"] += b["wins"]
-        acc["damage"] += b["damage_dealt"]
-        acc["frags"] += b["frags"]
-        acc["pr_rows"].append((sid, b["battles"], b["damage_dealt"], b["frags"], b["wins"]))
+        b = extract_mode_bucket(entry, "pvp")
+        pvp_battles = b["battles"]
+        pvp_rated: dict[str, Any] | None = None
+        if pvp_battles > 0:
+            if 1 <= tier <= 11:
+                by_tier[tier] += pvp_battles
 
-        ship_pr = classify_pr(
-            calculate_pr_single_ship(
-                b["battles"], b["damage_dealt"], b["frags"], b["wins"], expected_map.get(sid)
+            pvp_rated = _rate_ship_bucket(
+                ship_id=sid,
+                battles=pvp_battles,
+                wins=b["wins"],
+                damage=b["damage_dealt"],
+                frags=b["frags"],
+                spotting=b["damage_scouting"],
+                potential=b["art_agro"] + b["torpedo_agro"],
+                planes=b["planes_killed"],
+                survived=b["survived_battles"],
+                expected_map=expected_map,
+                ships_meta=ships_meta,
+                population_baselines=population_baselines,
+                scores_by_ship=pvp_scores,
+                **_bucket_utility_averages(b),
             )
-        )
-        wr = b["wins"] / b["battles"] * 100.0
-        top_ships.append(
-            {
-                "ship_id": sid,
-                "name": meta.display_name(lang) if meta else f"#{sid}",
-                "tier": tier,
-                "ship_type": stype,
-                "battles": b["battles"],
-                "win_rate": round(wr, 2),
-                "win_rate_color": win_rate_color(wr),
-                "avg_damage": int(round(b["damage_dealt"] / b["battles"])),
-                "avg_frags": round(b["frags"] / b["battles"], 2),
-                "pr": ship_pr.value,
-                "pr_color": ship_pr.color,
-            }
-        )
+            pvp_rating_pairs.append((pvp_rated["impact_rating"], pvp_battles))
+            pvp_api_rating_pairs.append((pvp_rated["api_impact_rating"], pvp_battles))
+
+            acc = by_type.setdefault(
+                stype, {"battles": 0, "wins": 0, "damage": 0, "frags": 0, "pr_rows": [], "rating_pairs": []}
+            )
+            acc["battles"] += pvp_battles
+            acc["wins"] += b["wins"]
+            acc["damage"] += b["damage_dealt"]
+            acc["frags"] += b["frags"]
+            acc["pr_rows"].append((sid, pvp_battles, b["damage_dealt"], b["frags"], b["wins"]))
+            acc["rating_pairs"].append((pvp_rated["impact_rating"], pvp_battles))
+
+            ship_pr = classify_pr(
+                calculate_pr_single_ship(
+                    pvp_battles, b["damage_dealt"], b["frags"], b["wins"], expected_map.get(sid)
+                )
+            )
+            wr = b["wins"] / pvp_battles * 100.0
+            top_ships.append(
+                {
+                    "ship_id": sid,
+                    "name": meta.display_name(lang) if meta else f"#{sid}",
+                    "tier": tier,
+                    "ship_type": stype,
+                    "battles": pvp_battles,
+                    "win_rate": round(wr, 2),
+                    "win_rate_color": win_rate_color(wr),
+                    "avg_damage": int(round(b["damage_dealt"] / pvp_battles)),
+                    "avg_frags": round(b["frags"] / pvp_battles, 2),
+                    "pr": ship_pr.value,
+                    "pr_color": ship_pr.color,
+                    "impact_pr": pvp_rated["impact_pr"],
+                    "impact_pr_color": pvp_rated["impact_pr_color"],
+                    "impact_rating": pvp_rated["impact_rating"],
+                    "impact_rating_color": pvp_rated["impact_rating_color"],
+                    "signal_tier": pvp_rated["signal_tier"],
+                    "expected_source": pvp_rated["expected_source"],
+                    "matched_battles": pvp_rated["matched_battles"],
+                }
+            )
+
+        for mode in TRACKED_MODES:
+            mb = extract_mode_bucket(entry, mode)
+            mb_battles = mb["battles"]
+            if mb_battles <= 0:
+                continue
+            mode_pr_rows[mode].append((sid, mb_battles, mb["damage_dealt"], mb["frags"], mb["wins"]))
+            if mode.startswith("pvp") and pvp_rated is not None and mb_battles == pvp_battles:
+                mode_rating_pairs[mode].append((pvp_rated["impact_rating"], mb_battles))
+            else:
+                mode_scores = rank_scores if mode == "rank_solo" else None
+                m_rated = _rate_ship_bucket(
+                    ship_id=sid,
+                    battles=mb_battles,
+                    wins=mb["wins"],
+                    damage=mb["damage_dealt"],
+                    frags=mb["frags"],
+                    spotting=mb["damage_scouting"],
+                    potential=mb["art_agro"] + mb["torpedo_agro"],
+                    planes=mb["planes_killed"],
+                    survived=mb["survived_battles"],
+                    expected_map=expected_map,
+                    ships_meta=ships_meta,
+                    population_baselines=population_baselines,
+                    scores_by_ship=mode_scores,
+                    **_bucket_utility_averages(mb),
+                )
+                mode_rating_pairs[mode].append((m_rated["impact_rating"], mb_battles))
 
     normalized = summarize_ship_normalized_pr(
         [row for group in by_type.values() for row in group["pr_rows"]], expected_map, ships_meta
     )
     pvp.update(pr_int=pvp["pr"], **_ship_norm_fields(normalized))
+    _apply_weighted_impact_rating(pvp, pvp_rating_pairs)
+    pvp["api_impact_rating"] = _weighted_rating_value(pvp_api_rating_pairs)
+
+    for mode in TRACKED_MODES:
+        m_summary = modes[mode]
+        if m_summary["battles"] > 0 and mode_pr_rows[mode]:
+            m_norm = summarize_ship_normalized_pr(mode_pr_rows[mode], expected_map, ships_meta)
+            m_summary.update(**_ship_norm_fields(m_norm))
+            _apply_weighted_impact_rating(m_summary, mode_rating_pairs[mode])
 
     class_summary = []
     for stype in ("Battleship", "Cruiser", "Destroyer", "AirCarrier", "Submarine"):
@@ -714,19 +1090,19 @@ def build_player_overview(
         wr = acc["wins"] / b_cnt * 100.0
         pr_info = classify_pr(calculate_pr_aggregate(acc["pr_rows"], expected_map))
         class_normalized = summarize_ship_normalized_pr(acc["pr_rows"], expected_map, ships_meta)
-        class_summary.append(
-            {
-                "ship_type": stype,
-                "battles": b_cnt,
-                "win_rate": round(wr, 2),
-                "win_rate_color": win_rate_color(wr),
-                "avg_damage": int(round(acc["damage"] / b_cnt)),
-                "avg_frags": round(acc["frags"] / b_cnt, 2),
-                "pr": pr_info.value,
-                "pr_color": pr_info.color,
-                **_ship_norm_fields(class_normalized),
-            }
-        )
+        row_out = {
+            "ship_type": stype,
+            "battles": b_cnt,
+            "win_rate": round(wr, 2),
+            "win_rate_color": win_rate_color(wr),
+            "avg_damage": int(round(acc["damage"] / b_cnt)),
+            "avg_frags": round(acc["frags"] / b_cnt, 2),
+            "pr": pr_info.value,
+            "pr_color": pr_info.color,
+            **_ship_norm_fields(class_normalized),
+        }
+        _apply_weighted_impact_rating(row_out, acc["rating_pairs"])
+        class_summary.append(row_out)
 
     top_ships.sort(key=lambda s: s["battles"], reverse=True)
     max_tier_battles = max(by_tier.values()) if by_tier else 1
@@ -772,16 +1148,22 @@ def build_recent_stats_view(
     expected_map: dict[int, ExpectedShipValues],
     lang: str = "zh",
     baseline_meta: dict[str, Any] | None = None,
+    population_baselines: dict[int, dict[str, float]] | None = None,
+    match_scores: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Compute recent delta across ships between baseline snapshot and current cumulative stats."""
     total_battles = total_wins = total_surv = total_dmg = total_frags = total_xp = 0
     pr_rows: list[tuple[int, int, float, float, float]] = []
     ship_rows: list[dict[str, Any]] = []
+    rating_pairs: list[tuple[float | None, int]] = []
+    api_rating_pairs: list[tuple[float | None, int]] = []
+    scores_by_ship = _group_match_scores(match_scores, mode="pvp")
 
     for sid, cur_ship in current_snapshots.items():
         cur_pvp = cur_ship.get("pvp") or {}
         base_pvp = (baseline_ships.get(sid) or {}).get("pvp") or {}
-        b_delta = int(cur_pvp.get("battles") or 0) - int(base_pvp.get("battles") or 0)
+        base_battles = int(base_pvp.get("battles") or 0)
+        b_delta = int(cur_pvp.get("battles") or 0) - base_battles
         if b_delta <= 0:
             continue
         w_delta = max(0, int(cur_pvp.get("wins") or 0) - int(base_pvp.get("wins") or 0))
@@ -789,6 +1171,33 @@ def build_recent_stats_view(
         d_delta = max(0, int(cur_pvp.get("damage_dealt") or 0) - int(base_pvp.get("damage_dealt") or 0))
         f_delta = max(0, int(cur_pvp.get("frags") or 0) - int(base_pvp.get("frags") or 0))
         x_delta = max(0, int(cur_pvp.get("xp") or 0) - int(base_pvp.get("xp") or 0))
+
+        # Only subtract utility/objective counters when the baseline snapshot also recorded them
+        # (or the ship had 0 baseline battles), so legacy sparse snapshots never inject lifetime totals.
+        spot_delta = (
+            max(0, int(cur_pvp.get("damage_scouting") or 0) - int(base_pvp.get("damage_scouting") or 0))
+            if (base_battles == 0 or "damage_scouting" in base_pvp)
+            else 0
+        )
+        pot_delta = (
+            max(
+                0,
+                (int(cur_pvp.get("art_agro") or 0) + int(cur_pvp.get("torpedo_agro") or 0))
+                - (int(base_pvp.get("art_agro") or 0) + int(base_pvp.get("torpedo_agro") or 0)),
+            )
+            if (base_battles == 0 or "art_agro" in base_pvp or "torpedo_agro" in base_pvp)
+            else 0
+        )
+        planes_delta = (
+            max(0, int(cur_pvp.get("planes_killed") or 0) - int(base_pvp.get("planes_killed") or 0))
+            if (base_battles == 0 or "planes_killed" in base_pvp)
+            else 0
+        )
+        utility_avg: dict[str, float] = {}
+        for field in ("capture_points", "dropped_capture_points"):
+            if field in cur_pvp and (base_battles == 0 or field in base_pvp):
+                delta_val = max(0, int(cur_pvp.get(field) or 0) - int(base_pvp.get(field) or 0))
+                utility_avg[field] = delta_val / b_delta
 
         total_battles += b_delta
         total_wins += w_delta
@@ -801,6 +1210,24 @@ def build_recent_stats_view(
         meta = ships_meta.get(sid)
         spr = classify_pr(calculate_pr_single_ship(b_delta, d_delta, f_delta, w_delta, expected_map.get(sid)))
         swr = w_delta / b_delta * 100.0
+        ship_rated = _rate_ship_bucket(
+            ship_id=sid,
+            battles=b_delta,
+            wins=w_delta,
+            damage=d_delta,
+            frags=f_delta,
+            spotting=spot_delta,
+            potential=pot_delta,
+            planes=planes_delta,
+            survived=s_delta,
+            expected_map=expected_map,
+            ships_meta=ships_meta,
+            population_baselines=population_baselines,
+            scores_by_ship=scores_by_ship,
+            **utility_avg,
+        )
+        rating_pairs.append((ship_rated["impact_rating"], b_delta))
+        api_rating_pairs.append((ship_rated["api_impact_rating"], b_delta))
         ship_rows.append(
             {
                 "ship_id": sid,
@@ -815,6 +1242,13 @@ def build_recent_stats_view(
                 "avg_xp": int(round(x_delta / b_delta)),
                 "pr": spr.value,
                 "pr_color": spr.color,
+                "impact_pr": ship_rated["impact_pr"],
+                "impact_pr_color": ship_rated["impact_pr_color"],
+                "impact_rating": ship_rated["impact_rating"],
+                "impact_rating_color": ship_rated["impact_rating_color"],
+                "signal_tier": ship_rated["signal_tier"],
+                "expected_source": ship_rated["expected_source"],
+                "matched_battles": ship_rated["matched_battles"],
             }
         )
 
@@ -824,6 +1258,10 @@ def build_recent_stats_view(
     ship_rows.sort(key=lambda r: (r["battles"], r["avg_damage"]), reverse=True)
     pr_info = classify_pr(calculate_pr_aggregate(pr_rows, expected_map))
     normalized = summarize_ship_normalized_pr(pr_rows, expected_map, ships_meta)
+    summary_norm = _ship_norm_fields(normalized)
+    _apply_weighted_impact_rating(summary_norm, rating_pairs)
+    summary_norm["api_impact_rating"] = _weighted_rating_value(api_rating_pairs)
+
     wr = total_wins / total_battles * 100.0
     deaths = max(1, total_battles - total_surv)
     return {
@@ -849,7 +1287,7 @@ def build_recent_stats_view(
             "pr_color": pr_info.color,
             "pr_next": pr_info.next_value,
             "pr_int": pr_info.value,
-            **_ship_norm_fields(normalized),
+            **summary_norm,
         },
         "ships": ship_rows[:12],
     }

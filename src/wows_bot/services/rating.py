@@ -772,6 +772,15 @@ def v2_composite_to_score(composite: float) -> float:
     return round(max(0.0, min(10.0, _piecewise_linear(max(0.0, composite), _COMBAT_RATIO_ANCHORS))), 2)
 
 
+def impact_pr_to_rating_v2(impact_pr: float) -> float:
+    """Invert `impact_pr_from_composite` and map onto the Rating v2 0-10 scale.
+
+    Used only as an estimate when an Impact PR is present without a stored Rating v2 score.
+    """
+    composite = max(0.0, 1.0 + (float(impact_pr) - 1150.0) / 1500.0)
+    return v2_composite_to_score(composite)
+
+
 def resolve_ship_expected_raw_xp(
     ship_id: int,
     *,
@@ -1089,6 +1098,21 @@ def compute_career_impact_pr(
         "api_battles": len(api_impact_prs),
         "provisional": len(replay_impact_prs) < CAREER_MIN_REPLAY_BATTLES,
     }
+
+
+def compute_career_impact_rating(
+    *,
+    replay_ratings: list[tuple[float, float]],
+    api_ratings: list[float],
+    prior_rating: float,
+) -> float:
+    """Blend per-battle Rating v2 scores with the same replay/API/prior weights as `compute_career_impact_pr`."""
+    sum_w_a = sum(max(0.0, w) for _, w in replay_ratings)
+    sum_a = sum(r * max(0.0, w) for r, w in replay_ratings)
+    sum_b = sum(api_ratings)
+    num = sum_a + CAREER_API_WEIGHT * sum_b + CAREER_PRIOR_BATTLES * prior_rating
+    den = sum_w_a + CAREER_API_WEIGHT * len(api_ratings) + CAREER_PRIOR_BATTLES
+    return round(max(0.0, min(10.0, num / den)), 2)
 
 
 def summarize_teams_and_briefing(

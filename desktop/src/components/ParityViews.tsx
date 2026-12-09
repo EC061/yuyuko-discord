@@ -30,7 +30,16 @@ import {
   serverSecondsToMs,
   writeViewCache,
 } from "../lib/viewCache";
-import { formatCompactNumber, formatTier, prColor, winRateColor } from "../lib/radarMath";
+import {
+  formatCompactNumber,
+  formatTier,
+  nonNegativePrOrNull,
+  positivePrOrNull,
+  prColor,
+  ratingTierColor,
+  resolveImpactRating,
+  winRateColor,
+} from "../lib/radarMath";
 import { SignalQualityBadge, describeExpectedSource, usePrFocus } from "./SignalQualityBadge";
 import {
   RECENT_MAX_DAYS,
@@ -115,76 +124,7 @@ const RANGE_ERROR_TEXT: Record<string, { zh: string; en: string }> = {
   too_old: { zh: `起始日期最多只能追溯 ${RECENT_MAX_DAYS} 天`, en: `Start date can be at most ${RECENT_MAX_DAYS} days ago` },
 };
 
-const PR_ANCHORS: Array<[number, number]> = [
-  [0, 0.5],
-  [400, 1.5],
-  [750, 3.0],
-  [1100, 5.0],
-  [1350, 6.0],
-  [1550, 7.0],
-  [1750, 8.0],
-  [2100, 9.0],
-  [2450, 9.6],
-  [3000, 10.0],
-];
-
-const WR_ANCHORS: Array<[number, number]> = [
-  [35, 0.5],
-  [43, 2.0],
-  [47, 3.0],
-  [49, 5.0],
-  [52, 6.0],
-  [54, 7.0],
-  [56, 8.0],
-  [60, 9.0],
-  [65, 9.7],
-  [72, 10.0],
-];
-
-function interpAnchors(x: number, anchors: Array<[number, number]>): number {
-  if (x <= anchors[0][0]) return anchors[0][1];
-  if (x >= anchors[anchors.length - 1][0]) return anchors[anchors.length - 1][1];
-  for (let i = 0; i < anchors.length - 1; i++) {
-    const [x0, y0] = anchors[i];
-    const [x1, y1] = anchors[i + 1];
-    if (x >= x0 && x <= x1) {
-      return y0 + ((x - x0) / Math.max(1e-9, x1 - x0)) * (y1 - y0);
-    }
-  }
-  return anchors[anchors.length - 1][1];
-}
-
-/** Resolve 0-10 Impact Rating from explicit backend field or calibrated PR+WR fallback. */
-function resolveImpactRating(
-  explicitRating: unknown,
-  primaryPr: unknown,
-  winRate?: unknown
-): number | null {
-  if (typeof explicitRating === "number" && Number.isFinite(explicitRating)) {
-    return Math.max(0, Math.min(10, explicitRating));
-  }
-  if (typeof primaryPr === "number" && Number.isFinite(primaryPr) && primaryPr > 0) {
-    const rPr = interpAnchors(primaryPr, PR_ANCHORS);
-    if (typeof winRate === "number" && Number.isFinite(winRate) && winRate > 0) {
-      return Math.round((0.7 * rPr + 0.3 * interpAnchors(winRate, WR_ANCHORS)) * 100) / 100;
-    }
-    return Math.round(rPr * 100) / 100;
-  }
-  return null;
-}
-
-function ratingTierColor(score: number | null | undefined, explicitColor?: string | null): string {
-  if (explicitColor) return explicitColor;
-  if (score === null || score === undefined || !Number.isFinite(score)) return "#64748b";
-  if (score >= 9.5) return "#8b0dc5";
-  if (score >= 8.5) return "#b832e6";
-  if (score >= 7.5) return "#00a699";
-  if (score >= 6.5) return "#2b7a0b";
-  if (score >= 5.5) return "#42a800";
-  if (score >= 4.5) return "#d48b00";
-  if (score >= 3.0) return "#ea580c";
-  return "#dc2626";
-}
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
 const SHIP_CLASS_DISPLAY: Record<string, { zh: string; en: string }> = {
   Battleship: { zh: "战列舰 (BB)", en: "Battleship (BB)" },
@@ -757,11 +697,16 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
       </thead>
       <tbody className="divide-y divide-[var(--border-color)]">
         {rows.map((s: any, i: number) => {
-          const sImpactPr = typeof s?.impact_pr === "number" && s.impact_pr > 0 ? Math.round(s.impact_pr) : null;
-          const sClassicPr = typeof s?.pr === "number" && s.pr > 0 ? Math.round(s.pr) : null;
-          const sRating = resolveImpactRating(s?.impact_rating, sImpactPr ?? sClassicPr, s?.win_rate);
-          const sRatingCol = ratingTierColor(sRating, s?.impact_rating_color);
+          const sImpactPr = nonNegativePrOrNull(s?.impact_pr);
+          const sClassicPr = positivePrOrNull(s?.pr);
+          const sRating = resolveImpactRating(s?.impact_rating, sImpactPr ?? sClassicPr);
+          const sRatingCol = ratingTierColor(sRating, s?.impact_rating_color, isFiniteNum(s?.impact_rating));
           const impactFirst = prFocus === "impact" && sImpactPr !== null;
+          const showImpactOnly = sImpactPr !== null && (sClassicPr === null || Math.abs(sImpactPr - sClassicPr) < 15);
+          const singlePrVal = showImpactOnly ? sImpactPr : (sClassicPr ?? s?.pr);
+          const singlePrCol = showImpactOnly
+            ? s?.impact_pr_color || prColor(sImpactPr)
+            : s?.pr_color || prColor(sClassicPr);
           return (
             <tr key={s?.ship_id ?? i} className="row-hover">
               <td className="px-3 py-2 font-semibold">
@@ -792,7 +737,13 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
               <td className="px-3 py-2 text-right font-bold tnum">
                 {sImpactPr !== null && sClassicPr !== null && Math.abs(sImpactPr - sClassicPr) >= 15 ? (
                   <div className="leading-tight">
-                    <div style={{ color: prColor(impactFirst ? sImpactPr : sClassicPr) }}>
+                    <div
+                      style={{
+                        color: impactFirst
+                          ? s?.impact_pr_color || prColor(sImpactPr)
+                          : s?.pr_color || prColor(sClassicPr),
+                      }}
+                    >
                       {impactFirst ? sImpactPr : sClassicPr}
                     </div>
                     <div className="text-[10px] font-normal text-[var(--text-muted)]">
@@ -800,8 +751,8 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                     </div>
                   </div>
                 ) : (
-                  <span style={{ color: s?.pr_color || prColor(sImpactPr ?? sClassicPr) }}>
-                    {fmt(sImpactPr ?? s?.pr)}
+                  <span style={{ color: singlePrCol }}>
+                    {fmt(singlePrVal)}
                   </span>
                 )}
               </td>
@@ -1043,17 +994,14 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                 </div>
               </div>
               {(() => {
-                const shipNormPr =
-                  typeof data.pvp?.ship_norm_pr === "number" && data.pvp.ship_norm_pr > 0
-                    ? Math.round(data.pvp.ship_norm_pr)
-                    : null;
+                const shipNormPr = positivePrOrNull(data.pvp?.ship_norm_pr);
                 const classicPr = data.pvp?.pr ?? data.pvp?.pr_int ?? null;
-                const ratingVal = resolveImpactRating(
-                  data.pvp?.impact_rating,
-                  shipNormPr ?? classicPr,
-                  data.pvp?.win_rate
+                const ratingVal = resolveImpactRating(data.pvp?.impact_rating, shipNormPr ?? classicPr);
+                const ratingCol = ratingTierColor(
+                  ratingVal,
+                  data.pvp?.impact_rating_color,
+                  isFiniteNum(data.pvp?.impact_rating)
                 );
-                const ratingCol = ratingTierColor(ratingVal, data.pvp?.impact_rating_color);
                 const prBlocks =
                   shipNormPr !== null
                     ? prFocus === "classic"
@@ -1097,10 +1045,14 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
             {(["pvp_solo", "pvp_div2", "pvp_div3", "rank_solo"] as const).map((m) => {
               const row = data.modes?.[m];
               if (!row) return null;
-              const mShipNorm = typeof row.ship_norm_pr === "number" && row.ship_norm_pr > 0 ? Math.round(row.ship_norm_pr) : null;
+              const mShipNorm = positivePrOrNull(row.ship_norm_pr);
               const mClassic = row.pr ?? null;
-              const mRating = resolveImpactRating(row.impact_rating, mShipNorm ?? mClassic, row.win_rate);
-              const mRatingCol = ratingTierColor(mRating, row.impact_rating_color);
+              const mRating = resolveImpactRating(row.impact_rating, mShipNorm ?? mClassic);
+              const mRatingCol = ratingTierColor(
+                mRating,
+                row.impact_rating_color,
+                isFiniteNum(row.impact_rating)
+              );
               return (
                 <div key={m} className="card p-3">
                   <div className="flex items-center justify-between">
@@ -1164,11 +1116,14 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                       zh: fmt(c?.ship_type),
                       en: fmt(c?.ship_type),
                     };
-                    const cShipNorm =
-                      typeof c?.ship_norm_pr === "number" && c.ship_norm_pr > 0 ? Math.round(c.ship_norm_pr) : null;
-                    const cClassic = typeof c?.pr === "number" && c.pr > 0 ? Math.round(c.pr) : null;
-                    const cRating = resolveImpactRating(c?.impact_rating, cShipNorm ?? cClassic, c?.win_rate);
-                    const cRatingCol = ratingTierColor(cRating, c?.impact_rating_color);
+                    const cShipNorm = positivePrOrNull(c?.ship_norm_pr);
+                    const cClassic = positivePrOrNull(c?.pr);
+                    const cRating = resolveImpactRating(c?.impact_rating, cShipNorm ?? cClassic);
+                    const cRatingCol = ratingTierColor(
+                      cRating,
+                      c?.impact_rating_color,
+                      isFiniteNum(c?.impact_rating)
+                    );
                     return (
                       <tr key={c?.ship_type ?? idx} className="row-hover">
                         <td className="px-3 py-2 font-medium">{zh ? clsMeta.zh : clsMeta.en}</td>
@@ -1185,7 +1140,12 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                         </td>
                         <td
                           className="px-3 py-2 text-right font-semibold num"
-                          style={{ color: c?.ship_norm_pr_color || prColor(cShipNorm ?? cClassic) }}
+                          style={{
+                            color:
+                              cShipNorm !== null
+                                ? c?.ship_norm_pr_color || prColor(cShipNorm)
+                                : c?.pr_color || prColor(cClassic),
+                          }}
                         >
                           {cShipNorm !== null ? fmtNum(cShipNorm) : fmt(c?.pr)}
                         </td>
@@ -1225,19 +1185,23 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
               </div>
             </div>
             {(() => {
-              const sImpactPr =
-                typeof data.pvp?.impact_pr === "number" && data.pvp.impact_pr > 0
-                  ? Math.round(data.pvp.impact_pr)
-                  : typeof data.impact_pr === "number" && data.impact_pr > 0
-                    ? Math.round(data.impact_pr)
-                    : null;
+              const pvpImpactPr = nonNegativePrOrNull(data.pvp?.impact_pr);
+              const topImpactPr = nonNegativePrOrNull(data.impact_pr);
+              const sImpactPr = pvpImpactPr ?? topImpactPr;
+              const sImpactPrCol =
+                pvpImpactPr !== null
+                  ? data.pvp?.impact_pr_color || prColor(pvpImpactPr)
+                  : topImpactPr !== null
+                    ? data.impact_pr_color || prColor(topImpactPr)
+                    : prColor(null);
               const sClassicPr = data.pvp?.pr ?? null;
-              const sRating = resolveImpactRating(
-                data.pvp?.impact_rating ?? data.impact_rating,
-                sImpactPr ?? sClassicPr,
-                data.pvp?.win_rate
+              const explicitShipRating = data.pvp?.impact_rating ?? data.impact_rating;
+              const sRating = resolveImpactRating(explicitShipRating, sImpactPr ?? sClassicPr);
+              const sRatingCol = ratingTierColor(
+                sRating,
+                data.pvp?.impact_rating_color ?? data.impact_rating_color,
+                isFiniteNum(explicitShipRating)
               );
-              const sRatingCol = ratingTierColor(sRating, data.pvp?.impact_rating_color ?? data.impact_rating_color);
               return (
                 <div className="flex flex-wrap items-center gap-5 tnum">
                   {statBlock(
@@ -1247,7 +1211,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                     true
                   )}
                   {sImpactPr !== null && prFocus === "impact" && (
-                    statBlock(zh ? "贡献 PR" : "Impact PR", fmtNum(sImpactPr), prColor(sImpactPr), true)
+                    statBlock(zh ? "贡献 PR" : "Impact PR", fmtNum(sImpactPr), sImpactPrCol, true)
                   )}
                   <div className="text-right">
                     <div
@@ -1264,7 +1228,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                     </div>
                   </div>
                   {sImpactPr !== null && prFocus === "classic" && (
-                    statBlock(zh ? "贡献 PR" : "Impact PR", fmtNum(sImpactPr), prColor(sImpactPr))
+                    statBlock(zh ? "贡献 PR" : "Impact PR", fmtNum(sImpactPr), sImpactPrCol)
                   )}
                 </div>
               );
@@ -1313,17 +1277,14 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                 </div>
               </div>
               {(() => {
-                const rShipNorm =
-                  typeof data.summary?.ship_norm_pr === "number" && data.summary.ship_norm_pr > 0
-                    ? Math.round(data.summary.ship_norm_pr)
-                    : null;
+                const rShipNorm = positivePrOrNull(data.summary?.ship_norm_pr);
                 const rClassic = data.summary?.pr ?? null;
-                const rRating = resolveImpactRating(
-                  data.summary?.impact_rating,
-                  rShipNorm ?? rClassic,
-                  data.summary?.win_rate
+                const rRating = resolveImpactRating(data.summary?.impact_rating, rShipNorm ?? rClassic);
+                const rRatingCol = ratingTierColor(
+                  rRating,
+                  data.summary?.impact_rating_color,
+                  isFiniteNum(data.summary?.impact_rating)
                 );
-                const rRatingCol = ratingTierColor(rRating, data.summary?.impact_rating_color);
                 return (
                   <div className="flex flex-wrap items-center gap-5">
                     {statBlock(
@@ -1456,19 +1417,20 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                     const rSignal =
                       r?.signal_tier ||
                       (typeof r?.battles_delta === "number" && r.battles_delta > 1 ? "api_diluted" : "api_exact");
-                    const rImpactPr =
-                      typeof r?.impact_pr === "number" && r.impact_pr > 0 ? Math.round(r.impact_pr) : null;
-                    const rClassicPr =
-                      typeof r?.classic_pr === "number" && r.classic_pr > 0
-                        ? Math.round(r.classic_pr)
-                        : typeof r?.pr_value === "number" && r.pr_value > 0
-                          ? Math.round(r.pr_value)
-                          : null;
+                    const rImpactPr = nonNegativePrOrNull(r?.impact_pr);
+                    const rClassicPr = positivePrOrNull(r?.classic_pr) ?? positivePrOrNull(r?.pr_value);
                     const rRating = resolveImpactRating(r?.impact_rating, rImpactPr ?? rClassicPr);
-                    const rRatingCol = ratingTierColor(rRating, r?.impact_rating_color);
+                    const rRatingCol = ratingTierColor(
+                      rRating,
+                      r?.impact_rating_color,
+                      isFiniteNum(r?.impact_rating)
+                    );
                     const impactFirst = prFocus === "impact" ? rImpactPr !== null : rClassicPr === null;
                     const pVal = impactFirst ? rImpactPr : rClassicPr;
                     const sVal = impactFirst ? rClassicPr : rImpactPr;
+                    const pCol = impactFirst
+                      ? r?.impact_pr_color || prColor(pVal)
+                      : r?.pr_color || prColor(pVal);
                     return (
                       <div key={r?.id ?? ri} className="py-2 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 flex-wrap min-w-0">
@@ -1511,12 +1473,7 @@ export const ParityViews: React.FC<Props> = ({ lang, tab, defaultRealm, accountI
                           <div className="text-right leading-tight min-w-[56px]">
                             <div
                               className="font-bold"
-                              style={{
-                                color:
-                                  impactFirst && r?.impact_pr_color
-                                    ? r.impact_pr_color
-                                    : prColor(pVal),
-                              }}
+                              style={{ color: pCol }}
                             >
                               {pVal !== null ? pVal.toLocaleString() : DASH}{" "}
                               <span className="text-[10px] font-semibold">

@@ -43,8 +43,9 @@
       {% set r_primary_pr = r_ship_norm if r_ship_norm else view.summary.pr %}
       {% set r_pr_col = (r_ship_norm | pr_color) if r_ship_norm else view.summary.pr_color %}
       {% set r_pr_tier = (view.summary.ship_norm_pr_tier_key if view.summary.ship_norm_pr_tier_key is defined and view.summary.ship_norm_pr_tier_key else (r_ship_norm | pr_tier_key)) if r_ship_norm else view.summary.pr_tier_key %}
-      {% set r_rating = view.summary.impact_rating if view.summary.impact_rating is defined and view.summary.impact_rating is not none else (r_primary_pr | rating_from_pr) %}
-      {% set r_rating_col = view.summary.impact_rating_color | default(r_rating | rating_color) %}
+      {% set r_has_rating = view.summary.impact_rating is defined and view.summary.impact_rating is not none %}
+      {% set r_rating = view.summary.impact_rating if r_has_rating else (r_primary_pr | rating_from_pr) %}
+      {% set r_rating_col = (view.summary.impact_rating_color if r_has_rating and view.summary.impact_rating_color else (r_rating | rating_color)) %}
       <div class="pr-hero" style="--pr-color: {{ r_pr_col }};">
         <div class="pr-hero-left">
           <div class="rating-pill" style="--rating-color: {{ r_rating_col }};">
@@ -108,8 +109,12 @@
           </thead>
           <tbody>
             {% for s in view.ships %}
-            {% set s_pr = s.impact_pr if s.impact_pr is defined and s.impact_pr else s.pr %}
-            {% set s_rating = s.impact_rating if s.impact_rating is defined and s.impact_rating is not none else (s_pr | rating_from_pr(s.win_rate)) %}
+            {% set s_has_impact = s.impact_pr is defined and s.impact_pr is not none %}
+            {% set s_pr = s.impact_pr if s_has_impact else s.pr %}
+            {% set s_pr_col = (s.impact_pr_color if s.impact_pr_color is defined and s.impact_pr_color else (s_pr | pr_color)) if s_has_impact else s.pr_color %}
+            {% set s_has_rating = s.impact_rating is defined and s.impact_rating is not none %}
+            {% set s_rating = s.impact_rating if s_has_rating else (s_pr | rating_from_pr) %}
+            {% set s_rating_col = (s.impact_rating_color if s_has_rating and s.impact_rating_color else (s_rating | rating_color)) %}
             <tr>
               <td><span class="tier-tag">{{ s.tier | roman }}</span><strong>{{ s.name }}</strong></td>
               <td class="num">{{ s.battles }}</td>
@@ -117,8 +122,13 @@
               <td class="num">{{ s.avg_damage | intcomma }}</td>
               <td class="num">{{ s.avg_frags }}</td>
               <td class="num">{{ s.avg_xp | intcomma }}</td>
-              <td class="num"><span class="rating-chip-sm" style="background:{{ s.impact_rating_color | default(s_rating | rating_color) }};">{{ "%.1f" | format(s_rating) }}</span></td>
-              <td class="num"><span class="pr-chip" style="background:{{ s.pr_color }};">{{ s_pr }}</span></td>
+              <td class="num"><span class="rating-chip-sm" style="background:{{ s_rating_col }};">{{ "%.1f" | format(s_rating) }}</span></td>
+              <td class="num">
+                <span class="pr-chip" style="background:{{ s_pr_col }};">{{ s_pr }}</span>
+                {% if s_has_impact and (s.impact_pr - s.pr) | abs >= 15 %}
+                <div style="font-size:10px;color:#64748b;margin-top:2px;">WN {{ s.pr }}</div>
+                {% endif %}
+              </td>
             </tr>
             {% endfor %}
           </tbody>

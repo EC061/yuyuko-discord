@@ -641,3 +641,470 @@ def test_v2_breakdown_exposes_only_single_ship_expected_raw_xp() -> None:
     )
     assert both["breakdown"]["expected_raw_xp"] == pytest.approx(1200.0)  # w = 60/120 = 0.5
     assert both["breakdown"]["expected_raw_xp_source"] == "ship_empirical"
+
+
+def test_recent_stats_uses_rating_v2_and_overlays_postgame_scores() -> None:
+    clausewitz_id, libertad_id, piemonte_id = 33001, 33002, 33003
+    meta = {
+        clausewitz_id: ShipMeta(clausewitz_id, "Clausewitz", "克劳塞维茨", 11, "Cruiser", "germany", False, True, "", "", ""),
+        libertad_id: ShipMeta(libertad_id, "Libertad", "自由", 10, "Battleship", "pan_america", False, False, "", "", ""),
+        piemonte_id: ShipMeta(piemonte_id, "Piemonte", "皮埃蒙特", 11, "Cruiser", "italy", False, True, "", "", ""),
+    }
+    expected = {
+        clausewitz_id: ExpectedShipValues(clausewitz_id, 78_000.0, 0.72, 50.0),
+        libertad_id: ExpectedShipValues(libertad_id, 95_000.0, 0.85, 50.0),
+        piemonte_id: ExpectedShipValues(piemonte_id, 98_000.0, 0.85, 50.0),
+    }
+    cur_snaps = {
+        clausewitz_id: {
+            "pvp": {
+                "battles": 1, "wins": 1, "survived_battles": 1,
+                "damage_dealt": 139_198, "frags": 3, "xp": 3_492,
+                "damage_scouting": 2_300, "art_agro": 1_200_000, "torpedo_agro": 280_000, "planes_killed": 0,
+            }
+        },
+        libertad_id: {
+            "pvp": {
+                "battles": 1, "wins": 0, "survived_battles": 0,
+                "damage_dealt": 161_467, "frags": 2, "xp": 2_159,
+                "damage_scouting": 20_000, "art_agro": 1_500_000, "torpedo_agro": 0, "planes_killed": 0,
+            }
+        },
+        piemonte_id: {
+            "pvp": {
+                "battles": 2, "wins": 1, "survived_battles": 1,
+                "damage_dealt": 281_444, "frags": 2, "xp": 4_980,
+                "damage_scouting": 35_000, "art_agro": 2_100_000, "torpedo_agro": 100_000, "planes_killed": 2,
+            }
+        },
+    }
+
+    # 1. API-only Rating v2 baseline (no stored Post-Game scores yet)
+    api_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh",
+    )
+    assert api_view is not None
+    by_id = {s["ship_id"]: s for s in api_view["ships"]}
+    # 1-game win with PR > 3000 must NOT inflate to 10.0 via fallback pr_to_rating + wr_to_rating
+    assert by_id[clausewitz_id]["pr"] > 3000
+    assert by_id[clausewitz_id]["impact_rating"] is not None
+    assert by_id[clausewitz_id]["impact_rating"] < 9.5
+    assert by_id[clausewitz_id]["impact_pr"] is not None
+    # 0% WR ship gets proper Rating v2 (not inflated to 9.3 by skipping 0% WR)
+    assert by_id[libertad_id]["win_rate"] == 0.0
+    assert by_id[libertad_id]["impact_rating"] < by_id[clausewitz_id]["impact_rating"]
+    assert api_view["summary"]["impact_rating"] < 9.5
+
+    # 2. Full Post-Game score overlay matches desktop Post-Game scores identically
+    cl_classic = by_id[clausewitz_id]["pr"]
+    lib_classic = by_id[libertad_id]["pr"]
+    postgame_scores = [
+        {"ship_id": clausewitz_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 8.9, "actual_impact_pr": 2317, "actual_classic_pr": cl_classic},
+        {"ship_id": libertad_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 7.2, "actual_impact_pr": 1710, "actual_classic_pr": lib_classic},
+        {"ship_id": piemonte_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 8.0, "actual_impact_pr": 2050, "actual_classic_pr": 1800},
+        {"ship_id": piemonte_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "actual_rating_v2": 6.1, "actual_impact_pr": 1410, "actual_classic_pr": 1240},
+    ]
+    overlay_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh", match_scores=postgame_scores,
+    )
+    assert overlay_view is not None
+    ov_by_id = {s["ship_id"]: s for s in overlay_view["ships"]}
+    assert ov_by_id[clausewitz_id]["impact_rating"] == pytest.approx(8.9)
+    assert ov_by_id[clausewitz_id]["impact_pr"] == 2317
+    assert ov_by_id[libertad_id]["impact_rating"] == pytest.approx(7.2)
+    assert ov_by_id[libertad_id]["impact_pr"] == 1710
+    assert ov_by_id[piemonte_id]["impact_rating"] == pytest.approx(7.05)
+    assert ov_by_id[piemonte_id]["impact_pr"] == 1730
+    assert overlay_view["summary"]["impact_rating"] == pytest.approx((8.9 + 7.2 + 2 * 7.05) / 4, abs=0.01)
+
+    # 3. Partial coverage (1 of 2 battles recorded) blends 50/50 with Rating v2 API baseline
+    partial_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh",
+        match_scores=[postgame_scores[2]],
+    )
+    assert partial_view is not None
+    p_piemonte = next(s for s in partial_view["ships"] if s["ship_id"] == piemonte_id)
+    expected_blend = round(0.5 * 8.0 + 0.5 * by_id[piemonte_id]["impact_rating"], 2)
+    assert p_piemonte["impact_rating"] == pytest.approx(expected_blend)
+
+    # 4. Stale pre-snapshot single-battle row with mismatched classic PR is ignored
+    stale_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30", current_snapshots=cur_snaps, baseline_ships={},
+        ships_meta=meta, expected_map=expected, lang="zh",
+        match_scores=[
+            {"ship_id": clausewitz_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+             "actual_rating_v2": 4.1, "actual_impact_pr": 900, "actual_classic_pr": 950},
+        ],
+    )
+    assert stale_view is not None
+    s_clausewitz = next(s for s in stale_view["ships"] if s["ship_id"] == clausewitz_id)
+    assert s_clausewitz["impact_rating"] == pytest.approx(by_id[clausewitz_id]["impact_rating"])
+
+
+def test_ship_stats_modes_include_rating_v2_and_pr_only_fallback() -> None:
+    from wows_bot.config import Settings
+    from wows_bot.i18n import I18n
+    from wows_bot.services.rating import impact_pr_to_rating_v2
+    from wows_bot.services.renderer import CardRenderer
+    from wows_bot.services.stats_builder import build_ship_stats
+
+    ship = ShipMeta(33001, "Clausewitz", "克劳塞维茨", 11, "Cruiser", "germany", False, True, "", "", "")
+    expected = {33001: ExpectedShipValues(33001, 78_000.0, 0.72, 50.0)}
+    bucket = {
+        "battles": 1, "wins": 1, "survived_battles": 1,
+        "damage_dealt": 139_198, "frags": 3, "xp": 3_492,
+        "damage_scouting": 2_300, "art_agro": 1_200_000, "torpedo_agro": 280_000, "planes_killed": 0,
+        "main_battery": {"hits": 120, "shots": 280},
+    }
+    stats = build_ship_stats(
+        entry={"ship_id": 33001, "pvp": bucket, "pvp_solo": bucket},
+        ship=ship, expected_map=expected, ships_meta={33001: ship},
+    )
+    assert stats["modes"]["pvp_solo"]["impact_rating"] == pytest.approx(stats["pvp"]["impact_rating"])
+    assert stats["modes"]["pvp_solo"]["impact_rating"] < 9.5
+
+    # Post-Game score overlay applies identically to pvp and matching single-submode pvp_solo
+    stats_ov = build_ship_stats(
+        entry={"ship_id": 33001, "pvp": bucket, "pvp_solo": bucket},
+        ship=ship, expected_map=expected, ships_meta={33001: ship},
+        match_scores=[
+            {"ship_id": 33001, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+             "actual_rating_v2": 8.9, "actual_impact_pr": 2317, "actual_classic_pr": 3621, "played_at": 1000},
+        ],
+    )
+    assert stats_ov["pvp"]["impact_rating"] == pytest.approx(8.9)
+    assert stats_ov["pvp"]["impact_pr"] == 2317
+    assert stats_ov["modes"]["pvp_solo"]["impact_rating"] == pytest.approx(8.9)
+    assert stats_ov["modes"]["pvp_solo"]["impact_pr"] == 2317
+
+    # Zero Impact PR is preserved explicitly (never treated as missing)
+    stats_zero = build_ship_stats(
+        entry={"ship_id": 33001, "pvp": bucket, "pvp_solo": bucket},
+        ship=ship, expected_map=expected, ships_meta={33001: ship},
+        match_scores=[
+            {"ship_id": 33001, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+             "actual_rating_v2": 0.9, "actual_impact_pr": 0, "actual_classic_pr": 3621, "played_at": 1000},
+        ],
+    )
+    assert stats_zero["pvp"]["impact_pr"] == 0
+    assert stats_zero["pvp"]["impact_rating"] == pytest.approx(0.9)
+
+    assert impact_pr_to_rating_v2(1150) == pytest.approx(5.0)
+    assert impact_pr_to_rating_v2(2317) == pytest.approx(8.9, abs=0.05)
+
+    settings = Settings()
+    renderer = CardRenderer(settings, I18n(settings.locales_dir, default_lang="zh"))
+    rfp = renderer._jinja.filters["rating_from_pr"]
+    # PR-only fallback matches backend pr_to_rating regardless of optional wr argument
+    assert rfp(1100, 0.0) == pytest.approx(5.0)
+    assert rfp(1550, 0.0) == pytest.approx(7.0)
+    assert rfp(2450, 100.0) == pytest.approx(9.6)
+    assert rfp(2304, 0.0) == pytest.approx(rfp(2304, None))
+
+    # Verify recent_summary.html renders Rating v2 impact_rating + impact_pr with WN sublabel
+    recent_view = build_recent_stats_view(
+        realm="na", account_id=1049454182, nickname="Player_1159465670", clan_tag="SQ8",
+        days=7, since_date="2026-11-30",
+        current_snapshots={33001: {"pvp": bucket}},
+        baseline_ships={},
+        ships_meta={33001: ship},
+        expected_map=expected,
+        lang="zh",
+        match_scores=[
+            {"ship_id": 33001, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+             "actual_rating_v2": 8.9, "actual_impact_pr": 2317, "actual_classic_pr": 3621},
+        ],
+    )
+    assert recent_view is not None
+    html = renderer.render_html("recent_summary.html", {"view": recent_view}, lang="zh")
+    assert "8.9" in html
+    assert "2317" in html
+    assert "WN 3621" in html
+    assert "10.0" not in html
+
+
+def test_player_overview_unifies_rating_v2_modes_top_ships_and_dedup_overlay() -> None:
+    from wows_bot.config import Settings
+    from wows_bot.i18n import I18n
+    from wows_bot.services.renderer import CardRenderer
+    from wows_bot.services.stats_builder import build_player_overview
+
+    cl_id, mix_id, rk_id = 33001, 33002, 33003
+    meta = {
+        cl_id: ShipMeta(cl_id, "Clausewitz", "克劳塞维茨", 11, "Cruiser", "germany", False, True, "", "", ""),
+        mix_id: ShipMeta(mix_id, "Libertad", "自由", 10, "Battleship", "pan_america", False, False, "", "", ""),
+        rk_id: ShipMeta(rk_id, "Smolensk", "斯摩棱斯克", 10, "Cruiser", "ussr", False, False, "", "", ""),
+    }
+    expected = {
+        cl_id: ExpectedShipValues(cl_id, 78_000.0, 0.72, 50.0),
+        mix_id: ExpectedShipValues(mix_id, 95_000.0, 0.85, 50.0),
+        rk_id: ExpectedShipValues(rk_id, 82_000.0, 0.80, 50.0),
+    }
+    cl_bucket = {
+        "battles": 1, "wins": 1, "survived_battles": 1,
+        "damage_dealt": 139_198, "frags": 3, "xp": 3_492,
+        "damage_scouting": 2_300, "art_agro": 1_200_000, "torpedo_agro": 280_000, "planes_killed": 0,
+    }
+    mix_pvp = {
+        "battles": 2, "wins": 1, "survived_battles": 1,
+        "damage_dealt": 240_000, "frags": 2, "xp": 4_000,
+        "damage_scouting": 25_000, "art_agro": 2_200_000, "torpedo_agro": 0, "planes_killed": 0,
+    }
+    mix_solo = {**mix_pvp, "battles": 1, "wins": 1, "damage_dealt": 130_000, "frags": 1}
+    mix_div2 = {**mix_pvp, "battles": 1, "wins": 0, "damage_dealt": 110_000, "frags": 1}
+    rk_bucket = {
+        "battles": 1, "wins": 1, "survived_battles": 1,
+        "damage_dealt": 120_000, "frags": 2, "xp": 2_500,
+        "damage_scouting": 15_000, "art_agro": 800_000, "torpedo_agro": 0, "planes_killed": 4,
+    }
+    ships_stats = [
+        {"ship_id": cl_id, "pvp": cl_bucket, "pvp_solo": cl_bucket},
+        {"ship_id": mix_id, "pvp": mix_pvp, "pvp_solo": mix_solo, "pvp_div2": mix_div2},
+        {"ship_id": rk_id, "rank_solo": rk_bucket},
+    ]
+    rk_classic = round(calculate_pr_single_ship(1, 120_000, 2, 1, expected[rk_id]))
+    # Include paired replay_verified + api_exact rows sharing the same roster_key to verify dedup
+    match_scores = [
+        {"ship_id": cl_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "roster_key": "rk-cl", "arena_unique_id": 100, "played_at": 2000,
+         "actual_rating_v2": 8.9, "actual_impact_pr": 2317, "actual_classic_pr": 3621},
+        {"ship_id": cl_id, "mode": "pvp", "signal_tier": "api_exact", "is_afk": 0,
+         "roster_key": "rk-cl", "arena_unique_id": 0, "played_at": 2010,
+         "actual_rating_v2": 8.1, "actual_impact_pr": 2000, "actual_classic_pr": 3621},
+        {"ship_id": mix_id, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "roster_key": "rk-m1", "arena_unique_id": 101, "played_at": 1900,
+         "actual_rating_v2": 7.4, "actual_impact_pr": 1800, "actual_classic_pr": 1500},
+        {"ship_id": mix_id, "mode": "pvp", "signal_tier": "api_exact", "is_afk": 0,
+         "roster_key": "rk-m1", "arena_unique_id": 0, "played_at": 1905,
+         "actual_rating_v2": 5.0, "actual_impact_pr": 1150, "actual_classic_pr": 1500},
+        {"ship_id": rk_id, "mode": "rank_solo", "signal_tier": "replay_verified", "is_afk": 0,
+         "roster_key": "rk-rank", "arena_unique_id": 102, "played_at": 2100,
+         "actual_rating_v2": 8.3, "actual_impact_pr": 2100, "actual_classic_pr": rk_classic},
+    ]
+    ov = build_player_overview(
+        realm="na",
+        account_info={"account_id": 1001, "nickname": "Admiral", "last_battle_time": 2100},
+        ships_stats=ships_stats,
+        clan_info={"tag": "SQ8", "name": "Squad"},
+        ships_meta=meta,
+        expected_map=expected,
+        lang="zh",
+        match_scores=match_scores,
+    )
+    by_id = {s["ship_id"]: s for s in ov["top_ships"]}
+    # Clausewitz 1-battle top ship matches Post-Game 8.9 / 2317 (not 10.0)
+    assert by_id[cl_id]["impact_rating"] == pytest.approx(8.9)
+    assert by_id[cl_id]["impact_pr"] == 2317
+    assert by_id[cl_id]["signal_tier"] == "replay_verified"
+    assert by_id[cl_id]["matched_battles"] == 1
+    # Libertad 2-battle ship only matched 1 unique battle after roster_key dedup -> partial coverage ("api_diluted")
+    assert by_id[mix_id]["matched_battles"] == 1
+    assert by_id[mix_id]["signal_tier"] == "api_diluted"
+    # Modes have ship_norm_pr and Rating v2 impact_rating; rank_solo uses rank_solo score directly
+    assert ov["modes"]["pvp_solo"]["ship_norm_pr"] > 0
+    assert ov["modes"]["pvp_solo"]["impact_rating"] is not None
+    assert ov["modes"]["pvp_div2"]["impact_rating"] is not None
+    assert ov["modes"]["rank_solo"]["impact_rating"] == pytest.approx(8.3)
+    # Hero pvp & class_summary use battle-weighted Rating v2
+    expected_pvp = round((8.9 * 1 + by_id[mix_id]["impact_rating"] * 2) / 3, 2)
+    assert ov["pvp"]["impact_rating"] == pytest.approx(expected_pvp)
+    cruiser_row = next(c for c in ov["class_summary"] if c["ship_type"] == "Cruiser")
+    assert cruiser_row["impact_rating"] == pytest.approx(8.9)
+
+    # Render player_overview.html to confirm top_ships rating chip & modes render cleanly
+    settings = Settings()
+    renderer = CardRenderer(settings, I18n(settings.locales_dir, default_lang="zh"))
+    html = renderer.render_html("player_overview.html", {"view": ov}, lang="zh")
+    assert "8.9" in html
+    assert "2317" in html
+    assert "8.3" in html
+
+
+def test_get_player_match_scores_filters_before_limit(tmp_path: Any) -> None:
+    from wows_bot.db.accounts_repo import AccountsRepository
+    from wows_bot.db.schema import DatabaseManager
+
+    dbm = DatabaseManager(tmp_path / "scores_filter.db").open()
+    try:
+        accounts = AccountsRepository(dbm)
+        rows = [
+            {
+                "realm": "na", "roster_key": f"rk-a-{i}", "arena_unique_id": 100 + i,
+                "account_id": 42, "played_at": 2000 + i * 10, "ship_id": 111,
+                "ship_type": "Cruiser", "tier": 10, "mode": "pvp",
+                "signal_tier": "replay_verified", "actual_impact_pr": 1500, "actual_rating_v2": 6.5,
+            }
+            for i in range(5)
+        ] + [
+            {
+                "realm": "na", "roster_key": "rk-b", "arena_unique_id": 99,
+                "account_id": 42, "played_at": 1000, "ship_id": 222,
+                "ship_type": "Destroyer", "tier": 10, "mode": "pvp",
+                "signal_tier": "replay_verified", "actual_impact_pr": 2100, "actual_rating_v2": 8.5,
+            },
+            {
+                "realm": "na", "roster_key": "rk-afk", "arena_unique_id": 150,
+                "account_id": 42, "played_at": 3000, "ship_id": 222,
+                "ship_type": "Destroyer", "tier": 10, "mode": "pvp",
+                "signal_tier": "replay_verified", "actual_impact_pr": 0, "actual_rating_v2": 0.0,
+                "is_afk": True,
+            },
+        ]
+        accounts.upsert_player_match_scores(rows)
+        # Filtering by ship_id & exclude_afk BEFORE LIMIT=1 returns the older non-AFK ship 222 row
+        got = accounts.get_player_match_scores(
+            "na", 42, mode="pvp", ship_id=222, exclude_afk=True, require_rating_v2=True, limit=1,
+        )
+        assert len(got) == 1
+        assert got[0]["ship_id"] == 222
+        assert got[0]["arena_unique_id"] == 99
+    finally:
+        dbm.close()
+
+
+def test_deduplicate_match_scores_preserves_distinct_arenas_and_battle_level_afk() -> None:
+    from wows_bot.services.stats_builder import deduplicate_match_scores
+
+    rows = [
+        # Two distinct replay battles with the SAME roster_key (e.g. rematch with identical lobby)
+        {"ship_id": 111, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "roster_key": "same-lobby", "arena_unique_id": 100, "played_at": 1000,
+         "actual_rating_v2": 8.0, "actual_impact_pr": 2000},
+        {"ship_id": 111, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 0,
+         "roster_key": "same-lobby", "arena_unique_id": 200, "played_at": 2200,
+         "actual_rating_v2": 6.0, "actual_impact_pr": 1400},
+        # Paired radar API row for battle 200 -> suppressed by replay 200
+        {"ship_id": 111, "mode": "pvp", "signal_tier": "api_exact", "is_afk": 0,
+         "roster_key": "same-lobby", "arena_unique_id": 0, "played_at": 2210,
+         "actual_rating_v2": 5.5, "actual_impact_pr": 1250},
+        # AFK replay row + its paired radar API row (stored with is_afk=0) -> BOTH suppressed at battle level
+        {"ship_id": 222, "mode": "pvp", "signal_tier": "replay_verified", "is_afk": 1,
+         "roster_key": "afk-battle", "arena_unique_id": 300, "played_at": 3000,
+         "actual_rating_v2": 0.0, "actual_impact_pr": 0},
+        {"ship_id": 222, "mode": "pvp", "signal_tier": "api_exact", "is_afk": 0,
+         "roster_key": "afk-battle", "arena_unique_id": 0, "played_at": 3015,
+         "actual_rating_v2": 0.5, "actual_impact_pr": 100},
+        # Distinct API-only rematch on the SAME ship and roster_key 20 minutes later -> MUST BE KEPT!
+        {"ship_id": 222, "mode": "pvp", "signal_tier": "api_exact", "is_afk": 0,
+         "roster_key": "afk-battle", "arena_unique_id": 0, "played_at": 4200,
+         "actual_rating_v2": 7.8, "actual_impact_pr": 1900},
+    ]
+    deduped = deduplicate_match_scores(rows, mode="pvp", exclude_afk=True)
+    assert [(r["ship_id"], r["arena_unique_id"], r["played_at"]) for r in deduped] == [
+        (222, 0, 4200),
+        (111, 200, 2200),
+        (111, 100, 1000),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replay_impact_uses_api_prior_and_cached_snapshot_ignores_later_score(tmp_path: Any) -> None:
+    import time
+    from unittest.mock import AsyncMock
+
+    from wows_bot.db.accounts_repo import AccountsRepository
+    from wows_bot.db.repository import Repository
+    from wows_bot.db.schema import DatabaseManager
+    from wows_bot.services.queries import QueryService
+
+    dbm = DatabaseManager(tmp_path / "cached_overlay.db").open()
+    try:
+        # Exercise zstd-compressed radar_replay_results blobs (same as production history compaction)
+        dbm.compact_history = True
+        repo = Repository(dbm)
+        accounts = AccountsRepository(dbm)
+        sid = 33001
+        aid = 9001
+        ship = ShipMeta(sid, "Clausewitz", "克劳塞维茨", 11, "Cruiser", "germany", False, True, "", "", "")
+        repo.upsert_ships([ship])
+        repo.upsert_pr_expected_snapshot({sid: ExpectedShipValues(sid, 80_000.0, 0.80, 50.0)}, fetched_at=1000)
+
+        # Hold a cached stats bundle fixed at t_cache (12:00) WITHOUT per-ship last_battle_time so
+        # the paired api_exact row can ONLY be excluded by pairing with the unfinished replay BEFORE filtering.
+        t_cache = int(time.time()) - 60
+        bucket = {
+            "battles": 1, "wins": 1, "survived_battles": 1,
+            "damage_dealt": 80_000, "frags": 1, "xp": 1500,
+            "damage_scouting": 26_000, "art_agro": 1_050_000, "torpedo_agro": 0, "planes_killed": 0,
+        }
+        repo.upsert_account_stats_cache(
+            "na",
+            aid,
+            account_info={"account_id": aid, "nickname": "CachedCap", "last_battle_time": t_cache},
+            ships_stats=[{"ship_id": sid, "pvp": bucket, "pvp_solo": bucket}],
+            clan=None,
+            fetched_at=t_cache,
+        )
+        repo.save_ship_snapshots(
+            "na", aid, {}, last_battle_time=t_cache - 3600, daily_snapshot_date="2026-11-30"
+        )
+
+        # Battle started BEFORE fetch (11:55 = t_cache - 300) and finished AFTER fetch (12:08, dur=780s).
+        later_classic = round(calculate_pr_single_ship(1, 80_000, 1, 1, ExpectedShipValues(sid, 80_000.0, 0.80, 50.0)))
+        accounts.save_replay_results(
+            roster_key="rk-inprogress",
+            realm="na",
+            arena_unique_id=500,
+            match_started_at=t_cache - 300,
+            game_build=1,
+            constants_build=1,
+            results={"duration_sec": 780},
+        )
+        accounts.upsert_player_match_scores([
+            {
+                "realm": "na", "roster_key": "rk-inprogress", "arena_unique_id": 500,
+                "account_id": aid, "played_at": t_cache - 300, "ship_id": sid,
+                "ship_type": "Cruiser", "tier": 11, "mode": "pvp",
+                "signal_tier": "replay_verified", "actual_impact_pr": 2317,
+                "actual_classic_pr": later_classic, "actual_rating_v2": 8.9,
+            },
+            # Paired arena-0 API row for the same unfinished match — must be suppressed by pairing
+            # BEFORE snapshot filtering even without per-ship last_battle_time!
+            {
+                "realm": "na", "roster_key": "rk-inprogress", "arena_unique_id": 0,
+                "account_id": aid, "played_at": t_cache - 295, "ship_id": sid,
+                "ship_type": "Cruiser", "tier": 11, "mode": "pvp",
+                "signal_tier": "api_exact", "actual_impact_pr": 2100,
+                "actual_classic_pr": later_classic, "actual_rating_v2": 8.2,
+            },
+        ])
+
+        wg = AsyncMock()
+        qs = QueryService(repo=repo, accounts_repo=accounts, wg=wg, yuyuko_rank=AsyncMock())
+
+        ov = await qs.get_player_overview("na", aid, lang="zh")
+        sp = await qs.get_ship_stats("na", aid, "CachedCap", ship, lang="zh")
+        rc = await qs.get_recent_stats("na", aid, "CachedCap", days=7, lang="zh")
+        assert rc is not None
+
+        # None of the 12:00 cached views should overlay the 12:02 battle onto their ship totals
+        assert ov["top_ships"][0]["matched_battles"] == 0
+        assert ov["top_ships"][0]["impact_rating"] == pytest.approx(ov["pvp"]["api_impact_rating"])
+        assert sp["pvp"]["matched_battles"] == 0
+        assert sp["pvp"]["impact_rating"] == pytest.approx(sp["pvp"]["api_impact_rating"])
+        assert rc["ships"][0]["matched_battles"] == 0
+        assert rc["ships"][0]["impact_rating"] == pytest.approx(rc["summary"]["api_impact_rating"])
+
+        # And replay_impact deduplicates the paired rows (1 replay, 0 api) AND uses pre-overlay api prior!
+        api_prior = ov["pvp"]["api_impact_rating"]
+        expected_career_r = round((8.9 * 1 + api_prior * 30.0) / 31.0, 2)
+        assert ov["replay_impact"]["replay_battles"] == 1
+        assert ov["replay_impact"]["api_battles"] == 0
+        assert ov["replay_impact"]["impact_rating"] == pytest.approx(expected_career_r)
+        assert sp["replay_impact"]["impact_rating"] == pytest.approx(expected_career_r)
+        assert rc["replay_impact"]["impact_rating"] == pytest.approx(expected_career_r)
+    finally:
+        dbm.close()
+
+

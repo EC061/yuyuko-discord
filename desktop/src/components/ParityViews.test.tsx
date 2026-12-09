@@ -430,4 +430,74 @@ describe("ParityViews tab isolation", () => {
       expect(apiMock).toHaveBeenCalledWith("GET", "/api/v1/stats/ship?ship_query=Satsuma&lang=en&refresh=true");
     });
   });
+
+  it("renders backend Rating v2 on overview top_ships & modes and respects impact_pr_color", async () => {
+    const overviewWithV2 = {
+      ...OVERVIEW_PAYLOAD,
+      modes: {
+        pvp_solo: {
+          battles: 20,
+          win_rate: 60.0,
+          avg_damage: 110000,
+          pr: 1700,
+          pr_color: "#2b7a0b",
+          ship_norm_pr: 1850,
+          ship_norm_pr_color: "#00a699",
+          impact_rating: 8.1,
+          impact_rating_color: "#00a699",
+        },
+      },
+      top_ships: [
+        {
+          ship_id: 33001,
+          tier: 11,
+          name: "Clausewitz",
+          battles: 1,
+          win_rate: 100.0,
+          avg_damage: 139198,
+          pr: 3170,
+          pr_color: "#8b0dc5",
+          impact_pr: 2317,
+          impact_pr_color: "#b832e6",
+          impact_rating: 8.9,
+          impact_rating_color: "#b832e6",
+        },
+        {
+          ship_id: 33002,
+          tier: 10,
+          name: "ClosePrShip",
+          battles: 5,
+          win_rate: 52.0,
+          avg_damage: 80000,
+          pr: 1350,
+          pr_color: "#42a800",
+          impact_pr: 1345,
+          impact_pr_color: "#d48b00",
+          impact_rating: null,
+          impact_rating_color: "#64748b",
+        },
+      ],
+    };
+    apiMock.mockImplementation(async (_m, path: string) => {
+      if (path.startsWith("/api/v1/stats/overview")) return ok(overviewWithV2) as any;
+      throw new Error(`unexpected ${path}`);
+    });
+
+    render(<ParityViews lang="en" tab="overview" defaultRealm="na" accountId="u-v2" />);
+    await screen.findByTestId("overview-result");
+
+    // Modes card shows backend Rating v2 + Ship-Norm PR
+    expect(screen.getByText("8.1")).toBeTruthy();
+    expect(screen.getByText(/1850 PR/)).toBeTruthy();
+    // Top ship shows backend Rating v2 (8.9, never inflated 10.0) and dual PR stack
+    expect(screen.getByText("8.9")).toBeTruthy();
+    expect(screen.getByText("2317")).toBeTruthy();
+    expect(screen.getByText("WN 3170")).toBeTruthy();
+    // When |impact_pr - pr| < 15, renders impact_pr with impact_pr_color (not classic pr_color)
+    const closePrEl = screen.getByText("1345");
+    expect(closePrEl.style.color).toBe("rgb(212, 139, 0)");
+    // Fallback rating for impact_rating: null ignores server #64748b grey placeholder
+    const fallbackBadge = screen.getByText("6.0");
+    expect(fallbackBadge.style.background).not.toBe("rgb(100, 116, 139)");
+  });
 });

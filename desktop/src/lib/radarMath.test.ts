@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { damageRatioColor,
+import {
   buildKdeSeries,
   buildSortedComparisonSeries,
   computeRosterMetrics,
-  formatCompactNumber,
+  damageRatioColor,
   formatCompactBattles,
+  formatCompactNumber,
   formatTier,
+  nonNegativePrOrNull,
+  positivePrOrNull,
   prColor,
+  ratingTierColor,
+  resolveImpactRating,
   shipStatState,
   showsPrediction,
   sortTeamPlayers,
@@ -191,5 +196,50 @@ describe("damageRatioColor", () => {
     expect(damageRatioColor(80_000, 0)).toBeNull();
     expect(damageRatioColor(null, 60_000)).toBeNull();
     expect(damageRatioColor(80_000, "x")).toBeNull();
+  });
+});
+
+describe("resolveImpactRating / ratingTierColor / PR normalizers", () => {
+  it("prefers explicit backend rating and falls back to PR-only anchors matching backend pr_to_rating", () => {
+    expect(resolveImpactRating(8.9, 3170)).toBe(8.9);
+    expect(resolveImpactRating(0, 2000)).toBe(0);
+    expect(resolveImpactRating(12, 2000)).toBe(10);
+    expect(resolveImpactRating(null, 1100)).toBe(5.0);
+    expect(resolveImpactRating(undefined, 1550)).toBe(7.0);
+    expect(resolveImpactRating(null, 2450)).toBe(9.6);
+    expect(resolveImpactRating(null, 0)).toBeNull();
+    expect(resolveImpactRating(null, null)).toBeNull();
+  });
+
+  it("maps ratingTierColor across every server RATING_TIERS cutoff and ignores grey placeholders for fallbacks", () => {
+    expect(ratingTierColor(9.5)).toBe("#8b0dc5");
+    expect(ratingTierColor(9.49)).toBe("#b832e6");
+    expect(ratingTierColor(8.5)).toBe("#b832e6");
+    expect(ratingTierColor(8.49)).toBe("#00a699");
+    expect(ratingTierColor(7.5)).toBe("#00a699");
+    expect(ratingTierColor(7.49)).toBe("#2b7a0b");
+    expect(ratingTierColor(6.5)).toBe("#2b7a0b");
+    expect(ratingTierColor(6.49)).toBe("#42a800");
+    expect(ratingTierColor(5.5)).toBe("#42a800");
+    expect(ratingTierColor(5.49)).toBe("#d48b00");
+    expect(ratingTierColor(4.5)).toBe("#d48b00");
+    expect(ratingTierColor(4.49)).toBe("#ea580c");
+    expect(ratingTierColor(3.0)).toBe("#ea580c");
+    expect(ratingTierColor(2.99)).toBe("#dc2626");
+    expect(ratingTierColor(null)).toBe("#64748b");
+    expect(ratingTierColor(Number.NaN)).toBe("#64748b");
+    // Grey server placeholder for missing rating must NOT override a fallback score's tier color
+    expect(ratingTierColor(8.0, "#64748b", false)).toBe("#00a699");
+    // Authoritative backend color IS honored when backend rating is finite
+    expect(ratingTierColor(8.0, "#123456", true)).toBe("#123456");
+  });
+
+  it("normalizes positive PR and non-negative Impact PR (preserving 0)", () => {
+    expect(positivePrOrNull(1749.6)).toBe(1750);
+    expect(positivePrOrNull(0)).toBeNull();
+    expect(positivePrOrNull(-5)).toBeNull();
+    expect(nonNegativePrOrNull(0)).toBe(0);
+    expect(nonNegativePrOrNull(2317.2)).toBe(2317);
+    expect(nonNegativePrOrNull(-1)).toBeNull();
   });
 });

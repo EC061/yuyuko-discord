@@ -128,7 +128,7 @@ def _make_raw_battle(
         "201": mk_row(
             aid=2001, name="EnemyDD", ship_id=4179605458, team_id=1, dmg_ap=12_000, frags=0, xp=600,
             alive=False, life_sec=320, max_hp=20_000, rem_hp=0,
-            killer_veh_id=101, killer_weapon=17,  # AP_SHELL
+            killer_veh_id=101, killer_weapon=1,  # DamageStatWeapon.MainAp -> AP_SHELL
         ),
     }
     common = [0] * len(const["COMMON_RESULTS"])
@@ -148,7 +148,7 @@ def _make_raw_battle(
 def test_tier_a_v5_deep_extraction_and_threat_subtypes() -> None:
     const = _bundled_constants()
     out = normalize_results(_make_raw_battle(), const)
-    assert out["normalization_version"] == NORMALIZATION_VERSION == 5
+    assert out["normalization_version"] == NORMALIZATION_VERSION == 6
     assert out["battle_context"]["finish_reason"] == "SCORE"
     assert len(out["kill_feed"]) == 1
     assert out["first_blood"]["weapon"] == "AP_SHELL"
@@ -446,25 +446,25 @@ def test_role_labels_cover_all_overrides_and_localize_deterministic_summary() ->
     assert custom_prof.role_label("zh") == "战列舰"
     assert custom_prof.role_label("en") == "Battleship"
 
-    # Killer weapon internal enum (ATBA) is localized before reaching the LLM fact sheet
+    # Killer weapon DamageStatWeapon enum (4 = ATBA_HE, 2 = HE_SHELL, 17 = BURNING) is localized before reaching the LLM fact sheet
     raw_atba = _make_raw_battle()
     const = _bundled_constants()
     idx = const["CLIENT_PUBLIC_RESULTS_INDICES"]
     raw_atba["playersPublicInfo"]["101"][idx["is_alive"]] = False
     raw_atba["playersPublicInfo"]["101"][idx["killer_veh_id"]] = 201
-    raw_atba["playersPublicInfo"]["101"][idx["killer_weapon"]] = 2  # ATBA
+    raw_atba["playersPublicInfo"]["101"][idx["killer_weapon"]] = 4  # DamageStatWeapon.AtbaHe -> ATBA_HE
     norm_atba = normalize_results(raw_atba, const)
     fs_death_zh, _, _, _ = build_match_fact_sheet(
         match_doc=match_doc, player_view=player_view, replay_results=norm_atba, timeline_row=None, ships_meta={99: hannover}, lang="zh"
     )
     death_ev_zh = next(e for e in fs_death_zh["evidence"] if e["kind"] == "death")
-    assert death_ev_zh["killer_weapon"] == "副炮"
+    assert death_ev_zh["killer_weapon"] == "副炮HE"
 
     fs_death_en, _, _, _ = build_match_fact_sheet(
         match_doc=match_doc, player_view=player_view, replay_results=norm_atba, timeline_row=None, ships_meta={99: hannover}, lang="en"
     )
     death_ev_en = next(e for e in fs_death_en["evidence"] if e["kind"] == "death")
-    assert death_ev_en["killer_weapon"] == "secondaries"
+    assert death_ev_en["killer_weapon"] == "HE secondaries"
 
 
 def test_tier_b_rejects_above_cap_hp_curve_while_tier_a_buffed_hp_attaches() -> None:
@@ -857,3 +857,228 @@ async def test_auto_generate_self_summary_triggers_on_replay_and_broadcasts_ws(t
         await svc.aclose()
     finally:
         dbm.close()
+
+
+def test_grounding_gate_rejects_fire_claims_on_sap_match_and_allows_passive_fire_taken() -> None:
+    """Regression: pure SAP damage (e.g. Conte Verde / 绿伯爵) must never be described as fire/roasting."""
+    conte_verde = ShipMeta(
+        ship_id=3539941104, name_en="Conte Verde", name_zh="绿伯爵", tier=10,
+        ship_type="Battleship", nation="italy", is_premium=False, is_special=True,
+        icon_small="", icon_medium="", icon_large="",
+    )
+    latouche = ShipMeta(
+        ship_id=3539908432, name_en="Latouche-Tréville", name_zh="拉图什·特雷维尔", tier=10,
+        ship_type="Cruiser", nation="france", is_premium=False, is_special=True,
+        icon_small="", icon_medium="", icon_large="",
+    )
+    replay = {
+        "arena_unique_id": 42,
+        "duration_sec": 700,
+        "winner_team_id": 1,
+        "battle_context": {"game_mode": 7, "finish_reason": "SCORE"},
+        "uploader_account_db_id": 1001,
+        "players": [
+            {
+                "account_db_id": 1001, "vehicle_id": 1001, "name": "USSJacksonville",
+                "ship_id": 3539941104, "team_id": 0, "damage": 152_000, "frags": 0,
+                "xp": 1353, "raw_xp": 1353, "spotting": 18_100, "potential": 1_380_000,
+                "planes": 14, "survived": False, "life_time_sec": 662,
+                "damage_received": 134_000, "max_health": 80_000, "remained_hp": 0,
+                "capture_points": 0, "dropped_capture_points": 0,
+                "cp_capture_points": 0.0, "cp_dropped_points": 80.0,
+                "killer_db_id": 2001, "killer_veh_id": 320185, "killer_weapon": "BURNING",
+                "damage_breakdown": {"sap": 151_035, "secondary": 965},
+                "received_damage_breakdown": {"he": 70_000, "fire": 44_000, "ap": 20_000},
+                "received_threat_subtypes": {"fire": 44_000},
+                "ribbons": {"crit": 1, "base_defense": 8, "assist": 1, "plane": 14, "secondary_caliber": 2},
+                "shots_main": 100, "hits_main": 39,
+            },
+            {
+                "account_db_id": 2001, "vehicle_id": 2001, "name": "EnemyCruiser",
+                "ship_id": 3539908432, "team_id": 1, "damage": 90_000, "frags": 1,
+                "survived": True, "life_time_sec": 700,
+            },
+        ],
+        "kill_feed": [
+            {
+                "t": 662, "victim_veh_id": 1001, "victim_account_db_id": 1001,
+                "victim_ship_id": 3539941104, "victim_team_id": 0,
+                "killer_veh_id": 320185, "killer_db_id": 2001, "weapon": "BURNING",
+            }
+        ],
+        "team_alive_curve": [{"t": 0, "teams": {"0": 1, "1": 1}}, {"t": 662, "teams": {"0": 0, "1": 1}}],
+        "perspectives": {
+            "1001": {
+                "interactions_dealt": {
+                    "1001": [
+                        {
+                            "target_veh_id": 2001, "damage_total": 85_000,
+                            "damage_by_type": {"sap": 85_000}, "killed": False,
+                        }
+                    ]
+                }
+            }
+        },
+    }
+    match_doc = {"id": "m_sap", "realm": "na", "correlation_key": "c_sap", "match_group": "pvp", "outcome": "loss"}
+    player_view = {
+        "account_id": 1001, "ship_id": 3539941104, "is_self": True,
+        "actual_rating": 6.3, "post_status": "exact",
+    }
+    fs_zh, _, _, _ = build_match_fact_sheet(
+        match_doc=match_doc, player_view=player_view, replay_results=replay,
+        timeline_row=None, ships_meta={3539941104: conte_verde, 3539908432: latouche}, lang="zh",
+    )
+    # Domination defense points (cp_dropped_points) are preserved in utility evidence
+    util_ev = next(e for e in fs_zh["evidence"] if e["kind"] == "utility")
+    assert util_ev["def_pts"] == 80
+    # Death weapon localized accurately as fire (BURNING)
+    death_ev = next(e for e in fs_zh["evidence"] if e["kind"] == "death")
+    assert death_ev["killer_ship"] == "拉图什·特雷维尔"
+    assert death_ev["killer_weapon"] == "起火"
+
+    # Exact broken output from screenshot must be rejected even though Conte Verde isn't in overrides
+    bad_screenshot = {
+        "headline": "烤穿对面没人头，后期被巡洋送走",
+        "summary": "你这把拿绿伯爵一路烤人，对面巡洋战列都被你烧到冒烟，还顺手打下一堆飞机，就是死活收不到人头。后期被拉图什·特雷维尔送走，最后点数输了。",
+        "claims": [{"text": "全场打出15.2万伤害且零击杀", "fact_refs": ["E1"]}],
+        "tone": "neutral",
+    }
+    out_bad, reasons_bad = validate_llm_summary(bad_screenshot, fs_zh)
+    assert out_bad is None
+    assert "ungrounded_fire_claim" in reasons_bad
+
+    # Claiming HE damage when only SAP + secondary dealt damage is rejected
+    bad_he = {
+        "headline": "高爆洗穿全场，零击杀惜败",
+        "summary": "你拿绿伯爵一路高爆洗甲板，可惜一个头都没收到。",
+        "claims": [{"text": "全场打出15.2万伤害", "fact_refs": ["E1"]}],
+        "tone": "neutral",
+    }
+    out_he, reasons_he = validate_llm_summary(bad_he, fs_zh)
+    assert out_he is None
+    assert "ungrounded_he_claim" in reasons_he
+
+    # Passive description of fire TAKEN by the player passes cleanly
+    good_passive = {
+        "headline": "半穿甲砸穿全场，后期被起火带走",
+        "summary": "你这把拿绿伯爵靠半穿甲一路狂砸输出，还顺手打下一堆飞机，可惜死活收不到人头。后期被拉图什·特雷维尔烧到残血最终被起火带走，最后点数输了。",
+        "claims": [{"text": "全场打出15.2万伤害且零击杀", "fact_refs": ["E1"]}],
+        "tone": "neutral",
+    }
+    out_ok, reasons_ok = validate_llm_summary(good_passive, fs_zh)
+    assert out_ok is not None and reasons_ok == []
+
+    # English: offensive BBQ/roast rejected, passive enemy fire allowed
+    fs_en, _, _, _ = build_match_fact_sheet(
+        match_doc=match_doc, player_view=player_view, replay_results=replay,
+        timeline_row=None, ships_meta={3539941104: conte_verde, 3539908432: latouche}, lang="en",
+    )
+    bad_en = {
+        "headline": "Grilled their line, zero kills",
+        "summary": "You roasted enemy cruisers all game and still walked away with no kills.",
+        "claims": [{"text": "Dealt 152k damage with 0 frags", "fact_refs": ["E1"]}],
+        "tone": "neutral",
+    }
+    out_bad_en, reasons_bad_en = validate_llm_summary(bad_en, fs_en)
+    assert out_bad_en is None and "ungrounded_fire_claim" in reasons_bad_en
+
+    good_en = {
+        "headline": "Chunked everyone with SAP, lost on points",
+        "summary": "Your SAP salvos hammered their cruisers all game, until you got burned down by enemy fire late and lost on points.",
+        "claims": [{"text": "Dealt 152k damage with 0 frags", "fact_refs": ["E1"]}],
+        "tone": "neutral",
+    }
+    out_ok_en, reasons_ok_en = validate_llm_summary(good_en, fs_en)
+    assert out_ok_en is not None and reasons_ok_en == []
+
+    # Curated no_he_shells ship (Cristoforo Colombo / San Martín) catches roasting even on wg_api_exact
+    colombo = ShipMeta(
+        ship_id=11, name_en="Cristoforo Colombo", name_zh="哥伦布", tier=10,
+        ship_type="Battleship", nation="italy", is_premium=False, is_special=False,
+        icon_small="", icon_medium="", icon_large="",
+    )
+    fs_col, prof_col, _, _ = build_match_fact_sheet(
+        match_doc=match_doc,
+        player_view={"account_id": 1001, "ship_id": 11, "is_self": True, "actual_rating": 6.5, "actual_damage": 140_000, "post_status": "exact"},
+        replay_results=None, timeline_row=None, ships_meta={11: colombo}, lang="zh",
+    )
+    assert "no_he_shells" in prof_col.anti_capabilities
+    out_col, reasons_col = validate_llm_summary(bad_screenshot, fs_col)
+    assert out_col is None and "anti_cap_he" in reasons_col
+
+    san_martin = ShipMeta(
+        ship_id=12, name_en="San Martín", name_zh="圣马丁", tier=10,
+        ship_type="Cruiser", nation="pan_america", is_premium=False, is_special=False,
+        icon_small="", icon_medium="", icon_large="",
+    )
+    assert "no_he_shells" in resolve_ship_profile(san_martin).anti_capabilities
+
+
+def test_killer_lookup_ignores_zero_ids_and_resolves_sibling_veh_and_unspotted_own_kills() -> None:
+    """killer_db_id == 0 must not match a bot row with account_db_id == 0, and unspotted kills appear in battle_arc."""
+    ships = {
+        1: ShipMeta(ship_id=1, name_en="Yamato", name_zh="大和", tier=10, ship_type="Battleship", nation="japan", is_premium=False, is_special=False, icon_small="", icon_medium="", icon_large=""),
+        2: ShipMeta(ship_id=2, name_en="Des Moines", name_zh="得梅因", tier=10, ship_type="Cruiser", nation="usa", is_premium=False, is_special=False, icon_small="", icon_medium="", icon_large=""),
+        3: ShipMeta(ship_id=3, name_en="BotShip", name_zh="人机船", tier=10, ship_type="Cruiser", nation="usa", is_premium=False, is_special=False, icon_small="", icon_medium="", icon_large=""),
+    }
+    replay = {
+        "arena_unique_id": 99,
+        "duration_sec": 600,
+        "winner_team_id": 1,
+        "battle_context": {"game_mode": 7, "finish_reason": "SCORE"},
+        "uploader_account_db_id": 1001,
+        "players": [
+            {
+                "account_db_id": 1001, "vehicle_id": 1001, "name": "Me", "ship_id": 1, "team_id": 0,
+                "damage": 80_000, "frags": 1, "survived": False, "life_time_sec": 500,
+                "killer_db_id": 0, "killer_veh_id": 320185, "killer_weapon": "HE_SHELL",
+                "damage_breakdown": {"ap": 80_000},
+            },
+            {
+                "account_db_id": 1002, "vehicle_id": 1002, "name": "Ally", "ship_id": 1, "team_id": 0,
+                "damage": 10_000, "frags": 0, "survived": False, "life_time_sec": 300,
+                "killer_db_id": 2001, "killer_veh_id": 320185, "killer_weapon": "HE_SHELL",
+            },
+            {
+                "account_db_id": 0, "vehicle_id": 0, "name": ":Bot:", "ship_id": 3, "team_id": 1,
+                "damage": 0, "frags": 0, "survived": True, "life_time_sec": 600,
+            },
+            {
+                "account_db_id": 2001, "vehicle_id": 2001, "name": "EnemyCA", "ship_id": 2, "team_id": 1,
+                "damage": 90_000, "frags": 2, "survived": True, "life_time_sec": 600,
+            },
+            {
+                "account_db_id": 2002, "vehicle_id": 2002, "name": "EnemyVictim", "ship_id": 2, "team_id": 1,
+                "damage": 0, "frags": 0, "survived": False, "life_time_sec": 250,
+                "killer_db_id": 0, "killer_veh_id": 320151, "killer_weapon": "AP_SHELL",
+            },
+        ],
+        "kill_feed": [
+            {"t": 250, "victim_veh_id": 2002, "victim_account_db_id": 2002, "victim_ship_id": 2, "victim_team_id": 1, "killer_db_id": 0, "killer_veh_id": 320151, "weapon": "AP_SHELL"},
+            {"t": 300, "victim_veh_id": 1002, "victim_account_db_id": 1002, "victim_ship_id": 1, "victim_team_id": 0, "killer_db_id": 2001, "killer_veh_id": 320185, "weapon": "HE_SHELL"},
+            {"t": 500, "victim_veh_id": 1001, "victim_account_db_id": 1001, "victim_ship_id": 1, "victim_team_id": 0, "killer_db_id": 0, "killer_veh_id": 320185, "weapon": "HE_SHELL"},
+        ],
+        "team_alive_curve": [{"t": 0, "teams": {"0": 2, "1": 3}}, {"t": 250, "teams": {"0": 2, "1": 2}}, {"t": 500, "teams": {"0": 0, "1": 2}}],
+        "perspectives": {
+            "1001": {
+                "interactions_dealt": {
+                    "1001": [{"target_veh_id": 2002, "damage_total": 50_000, "damage_by_type": {"ap": 50_000}, "killed": True}]
+                }
+            }
+        },
+    }
+    fs, _, _, _ = build_match_fact_sheet(
+        match_doc={"id": "m_zero", "realm": "na", "correlation_key": "c_z", "match_group": "pvp", "outcome": "loss"},
+        player_view={"account_id": 1001, "ship_id": 1, "is_self": True, "actual_rating": 5.0, "post_status": "exact"},
+        replay_results=replay, timeline_row=None, ships_meta=ships, lang="zh",
+    )
+    death_ev = next(e for e in fs["evidence"] if e["kind"] == "death")
+    # Resolved via sibling killer_veh_id=320185 -> account_db_id=2001 (Des Moines), NOT bot account_db_id=0!
+    assert death_ev["killer_ship"] == "得梅因"
+    assert death_ev["killer_weapon"] == "主炮HE"
+    # Unspotted own kill (2002, killer_db_id=0 in kill_feed, killed=True in interactions_dealt) appears in arc & victim!
+    victim_ev = next(e for e in fs["evidence"] if e["kind"] == "victim")
+    assert victim_ev["kill_t_sec"] == 250
+    arc_ev = next(e for e in fs["evidence"] if e["kind"] == "battle_arc")["events"]
+    assert any(a["event"] == "you_sank" and a["t_sec"] == 250 and a["ship"] == "得梅因" for a in arc_ev)

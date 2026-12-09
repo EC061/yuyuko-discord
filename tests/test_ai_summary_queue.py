@@ -268,3 +268,40 @@ async def test_consumer_loop_claims_runs_and_stops(tmp_path: Path) -> None:
         await svc.aclose()
     finally:
         dbm.close()
+
+
+@pytest.mark.asyncio
+async def test_staging_api_only_replica_runs_in_process_without_shared_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from wows_bot.api import routes_radar
+
+    container, dbm, svc, acc = _container(tmp_path)
+    container.settings = container.settings.model_copy(
+        update={"wg_auth_origin": "staging", "workers_enabled": False}
+    )
+
+    async def _no_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(routes_radar.asyncio, "sleep", _no_sleep)
+    try:
+        async with container.events.subscribe(acc.id) as queue_events:
+            with respx.mock:
+                respx.post(LLM_URL).mock(side_effect=[httpx.Response(503), _ok()])
+                resp, body = await _trigger(container, acc)
+                assert resp.status_code == 202 and body["status"] == "pending"
+                # Staging API-only replica must NOT enqueue into the shared prod worker queue.
+                assert dbm.ai_summary_queue.claim_one("prod-worker") is None
+                if routes_radar._SUMMARY_BG_TASKS:
+                    await asyncio.gather(*list(routes_radar._SUMMARY_BG_TASKS))
+            assert _row(container.accounts)["status"] == "ready"
+            evts = []
+            while not queue_events.empty():
+                evts.append(queue_events.get_nowait())
+            assert any(e.get("type") == "radar.summary_ready" and e.get("status") == "ready" for e in evts)
+        await svc.aclose()
+    finally:
+        dbm.close()
