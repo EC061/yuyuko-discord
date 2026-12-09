@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-PROMPT_VERSION = "v3.4"
+PROMPT_VERSION = "v3.5"
 
 POSTGAME_SUMMARY_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -122,6 +122,12 @@ def build_llm_messages(fact_sheet: dict[str, Any], lang: str) -> list[dict[str, 
         f"根据下面这场对局的真实事实 JSON，用损友开麦的口吻讲讲这把发生了什么（别报数据），输出严格 JSON：\n{blob}"
         if zh
         else f"Using the verified MatchFactSheet JSON below, roast or hype what happened this battle like a div mate on voice (no stat dumps), in strict JSON:\n{blob}"
+    )
+    # Some OpenAI-compatible backends ignore `response_format`, so the schema also rides in the prompt.
+    schema = json.dumps(POSTGAME_SUMMARY_JSON_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+    sys_msg = (
+        f"{sys_msg}\n\nReturn exactly one raw JSON object with every required field. "
+        f"Begin with {{ and end with }}; no markdown fences or commentary. JSON Schema:\n{schema}"
     )
     return [
         {"role": "system", "content": sys_msg},
