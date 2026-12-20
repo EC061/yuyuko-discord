@@ -30,7 +30,7 @@ rand = "0.10"
 url = "2"
 chrono = "0.4"
 tauri-plugin-window-state = "2"
-blowfish = "0.9"
+blowfish = "0.10"
 flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
