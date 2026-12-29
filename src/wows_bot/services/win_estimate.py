@@ -27,8 +27,8 @@ PR_BOUNDS = (300.0, 2600.0)
 MEAN_LOGIT_WR = 0.0415
 # Team gap (sum of thetas) -> match logit.
 TEAM_SLOPE = 1.3
-# Win rate alone (stage 1, before PR loads) separates teams slightly less well.
-TEAM_SLOPE_WR_ONLY = 1.2
+# The live model in the desktop client (liveWin.ts) uses the same slope and limit, so that a battle starts
+# at its forecast. Change them together.
 MAX_LOGIT = 3.0
 # Mean (damage / ship expected damage) by strength: 0.975 + 1.34 * theta.
 DAMAGE_RATIO_AVERAGE = 0.975
@@ -58,8 +58,8 @@ def _sigmoid(z: float) -> float:
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def _win_probability(gap: float, slope: float) -> float:
-    return _sigmoid(max(-MAX_LOGIT, min(MAX_LOGIT, slope * gap)))
+def _win_probability(gap: float) -> float:
+    return _sigmoid(max(-MAX_LOGIT, min(MAX_LOGIT, TEAM_SLOPE * gap)))
 
 
 def player_strength(player: dict[str, Any]) -> float | None:
@@ -80,7 +80,7 @@ def player_strength(player: dict[str, Any]) -> float | None:
 
 
 def _damage_goal(
-    me: dict[str, Any], theta: float, win_probability: float, gap: float, slope: float
+    me: dict[str, Any], theta: float, win_probability: float, gap: float
 ) -> tuple[str, float | None, int | None]:
     """Own damage that lifts the estimate to 50% (or to 75% once already ahead).
 
@@ -96,7 +96,7 @@ def _damage_goal(
     expected = _finite(breakdown.get("expected_damage"))
     if expected is None or expected <= 0 or breakdown.get("expected_source") == "prior_fallback":
         return "unavailable", target, None
-    needed_theta = theta + _logit(target) / slope - gap
+    needed_theta = theta + _logit(target) / TEAM_SLOPE - gap
     ratio = max(0.0, DAMAGE_RATIO_AVERAGE + DAMAGE_RATIO_PER_THETA * needed_theta)
     if ratio > OUT_OF_REACH_DAMAGE_RATIO:
         state = "out_of_reach"
@@ -134,17 +134,13 @@ def estimate_match(players: list[dict[str, Any]], *, match_group: str) -> dict[s
     preliminary = any(
         not p.get("hidden_profile") and p.get("predicted_tier") == "pending" for p in players
     )
-    has_pr = any(
-        (_finite(p.get("account_pr")) or 0.0) > 0 and player_strength(p) is not None for p in players
-    )
-    slope = TEAM_SLOPE if has_pr else TEAM_SLOPE_WR_ONLY
-    win_probability = _win_probability(gap, slope)
+    win_probability = _win_probability(gap)
     me = next((p for p in teams["friendly"] if p.get("is_self")), None)
     theta = player_strength(me) if me is not None else None
-    room_probability = _win_probability(gap - (theta or 0.0), slope)
+    room_probability = _win_probability(gap - (theta or 0.0))
     state, target, goal = "unavailable", None, None
     if me is not None and theta is not None and not preliminary:
-        state, target, goal = _damage_goal(me, theta, win_probability, gap, slope)
+        state, target, goal = _damage_goal(me, theta, win_probability, gap)
     return {
         "model_version": WIN_ESTIMATE_MODEL_VERSION,
         "preliminary": preliminary,

@@ -23,6 +23,15 @@ const RevealWindowOnMount: React.FC<{ children: React.ReactNode }> = ({ children
 
 async function mount() {
   const root = ReactDOM.createRoot(document.getElementById("root")!);
+  if (new URLSearchParams(window.location.search).get("view") === "mini") {
+    const { MiniView } = await import("./components/MiniView");
+    root.render(
+      <React.StrictMode>
+        <MiniView />
+      </React.StrictMode>
+    );
+    return;
+  }
   const fixture = import.meta.env.DEV ? new URLSearchParams(window.location.search).get("fixture") : null;
   if (fixture === "radar") {
     const { RadarFixture } = await import("./dev/RadarFixture");

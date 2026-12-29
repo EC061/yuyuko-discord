@@ -5,7 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRequest } from "../lib/bridge";
 import { luckSentence, recapPath, roomTint, sigmaText } from "../lib/recap";
 import type { BattleRecap, RecapLuck, RecapMatch, RecapTotals } from "../types/recap";
-import { RecapView } from "./RecapView";
+import { RecapView as View, type RecapPlace } from "./RecapView";
+
+let place: RecapPlace;
+/** Holds the place like the app does, also across unmounting. */
+function RecapView(props: { lang: "zh" | "en"; onOpenMatch: (id: string) => void }) {
+  const [, redraw] = React.useState(0);
+  return <View {...props} place={place} onChangePlace={(p) => { place = p; redraw((n) => n + 1); }} />;
+}
 
 vi.mock("../lib/bridge", () => ({ apiRequest: vi.fn() }));
 const api = vi.mocked(apiRequest);
@@ -36,7 +43,10 @@ const recap: BattleRecap = {
 };
 const reply = (body: unknown, status = 200) => ({ ok: status === 200, status, body }) as never;
 
-beforeEach(() => api.mockReset());
+beforeEach(() => {
+  api.mockReset();
+  place = { days: 7, date: null };
+});
 afterEach(cleanup);
 
 describe("RecapView", () => {
@@ -61,6 +71,17 @@ describe("RecapView", () => {
     expect(screen.getByTestId("luck-strip").textContent).toContain("–胜");
     fireEvent.change(screen.getByLabelText("时间范围"), { target: { value: "30" } });
     await waitFor(() => expect(api.mock.calls.at(-1)?.[1]).toContain("days=30"));
+  });
+
+  it("comes back to the same range and day", async () => {
+    api.mockResolvedValue(reply(recap));
+    const { unmount } = render(<RecapView lang="zh" onOpenMatch={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("时间范围"), { target: { value: "30" } });
+    fireEvent.click(await screen.findByText("2026-12-25"));
+    unmount(); // a battle was opened
+    render(<RecapView lang="zh" onOpenMatch={vi.fn()} />);
+    expect((await screen.findByTestId("recap-day")).textContent).toBe("2026-12-25");
+    expect(api.mock.calls.at(-1)?.[1]).toContain("days=30");
   });
 
   it("explains an empty period and a failed request", async () => {

@@ -266,8 +266,28 @@ async def get_match_detail(
     missing_xp = await asyncio.to_thread(container.radar.hydrate_ship_xp_baselines, match)
     if missing_xp and match.get("realm"):
         container.radar.schedule_vortex_xp_sampling(match["realm"], match.get("players") or [])
+    sinkings = await asyncio.to_thread(_battle_sinkings, container, match)
     # Strip internal pre_ship_snapshot dict and enemy earnings before returning to client
-    return {"match": serialize_match_for_client(match)}
+    return {"match": {**serialize_match_for_client(match), "sinkings": sinkings}}
+
+
+def _battle_sinkings(container: ApiContainer, match: dict[str, Any]) -> list[dict[str, int | None]] | None:
+    """Who sank when, in order, from the stored replay; None when no replay recorded it."""
+    arena_id = (match.get("coverage") or {}).get("replay_arena_unique_id")
+    if not arena_id:
+        return None
+    results = container.accounts.get_replay_results(match_roster_key(match), int(arena_id))
+    feed = (results or {}).get("kill_feed")
+    if not isinstance(feed, list) or not feed:
+        return None
+    return [
+        {
+            "t": int(k["t"]),
+            "victim_account_id": k.get("victim_account_db_id"),
+            "killer_account_id": k.get("killer_db_id"),
+        }
+        for k in sorted(feed, key=lambda k: int(k["t"]))
+    ]
 
 
 @router.post("/matches/{match_id}/finalize")

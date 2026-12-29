@@ -388,7 +388,9 @@ export const PostGameFixture: React.FC = () => {
   const withReplay = params.get("replay") !== "0";
   const withShell = params.get("shell") !== "0";
 
-  const [match] = useState<LiveMatch>(() => buildFixtureMatch(withReplay));
+  // Real data for screenshots: see RadarFixture.
+  const injected = (window as unknown as { __FIXTURE__?: { match: LiveMatch } }).__FIXTURE__;
+  const [match] = useState<LiveMatch>(() => injected?.match ?? buildFixtureMatch(withReplay));
   const [history] = useState<MatchSummaryItem[]>(() => [
     {
       id: match.id,

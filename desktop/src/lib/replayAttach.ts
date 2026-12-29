@@ -252,8 +252,11 @@ export function mergeMatchPreferReplay(cur: LiveMatch | null, next: LiveMatch): 
     return cur;
   }
   const mergedCov = mergeConcludedCoverage(cur.coverage, next.coverage);
-  if (mergedCov === next.coverage) return next;
-  return { ...next, coverage: mergedCov };
+  // Only the match detail carries sinkings; a live update without them must not drop the curve.
+  // "None" from before the replay arrived says nothing about the replay: leave it open to be asked again.
+  const sinkings = next.sinkings !== undefined ? next.sinkings : nextHasReplay && !curHasReplay ? undefined : cur.sinkings;
+  if (mergedCov === next.coverage && sinkings === next.sinkings) return next;
+  return { ...next, coverage: mergedCov, sinkings };
 }
 
 /** Self player's displayable 0–10 rating for the history rail (null unless exact/diluted). */

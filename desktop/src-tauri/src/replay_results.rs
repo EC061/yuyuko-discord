@@ -39,9 +39,8 @@ fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Parse the replay bytes. `Ok(None)` = valid replay without a results packet
-/// (left before the battle ended, or the replay is still being written).
-pub fn extract_from_bytes(bytes: &[u8]) -> Result<Option<ReplayBattleResults>, String> {
+/// Client version and decrypted, inflated packet stream (empty when the replay has none yet).
+fn packets_from_bytes(bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
     if bytes.len() < 12 || bytes[0..4] != REPLAY_MAGIC {
         return Err("Invalid .wowsreplay magic header".to_string());
     }
@@ -75,7 +74,7 @@ pub fn extract_from_bytes(bytes: &[u8]) -> Result<Option<ReplayBattleResults>, S
     let body = bytes.get(off..).unwrap_or_default();
     let usable = body.len() - body.len() % 8;
     if usable < 16 {
-        return Ok(None);
+        return Ok((client_version, Vec::new()));
     }
     let cipher: Blowfish =
         Blowfish::new_from_slice(&REPLAY_KEY).map_err(|e| format!("Blowfish key: {e}"))?;
@@ -94,22 +93,16 @@ pub fn extract_from_bytes(bytes: &[u8]) -> Result<Option<ReplayBattleResults>, S
     }
 
     let mut packets = Vec::new();
-    // A replay still being written ends mid-stream; treat that as "no results yet".
-    if ZlibDecoder::new(plain.as_slice())
-        .take(MAX_DECOMPRESSED_BYTES)
-        .read_to_end(&mut packets)
-        .is_err()
-        && packets.is_empty()
-    {
-        return Ok(None);
-    }
+    // A replay still being written ends mid-stream; keep whatever did inflate.
+    let _ = ZlibDecoder::new(plain.as_slice()).take(MAX_DECOMPRESSED_BYTES).read_to_end(&mut packets);
+    Ok((client_version, packets))
+}
 
-    Ok(
-        find_results_packet(&packets).map(|results| ReplayBattleResults {
-            client_version,
-            results,
-        }),
-    )
+/// Parse the replay bytes. `Ok(None)` = valid replay without a results packet
+/// (left before the battle ended, or the replay is still being written).
+pub fn extract_from_bytes(bytes: &[u8]) -> Result<Option<ReplayBattleResults>, String> {
+    let (client_version, packets) = packets_from_bytes(bytes)?;
+    Ok(find_results_packet(&packets).map(|results| ReplayBattleResults { client_version, results }))
 }
 
 /// Scan the packet stream for the battle-results payload (newest wins).
@@ -156,8 +149,21 @@ impl ExtractError {
     }
 }
 
+/// Decrypted packet stream of a finished replay, to run the live decoder on real battles.
+#[cfg(test)]
+pub fn packets_from_file(path: &Path) -> Result<Vec<u8>, String> {
+    let _guard = EXTRACT_BUFFER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = read_replay_file(path).map_err(ExtractError::into_string)?;
+    packets_from_bytes(&bytes).map(|(_, packets)| packets)
+}
+
 pub fn extract_from_file_detailed(path: &Path) -> Result<Option<ReplayBattleResults>, ExtractError> {
     let _guard = EXTRACT_BUFFER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = read_replay_file(path)?;
+    extract_from_bytes(&bytes).map_err(ExtractError::Other)
+}
+
+fn read_replay_file(path: &Path) -> Result<Vec<u8>, ExtractError> {
     let file = File::open(path).map_err(|e| {
         if e.raw_os_error() == Some(32) {
             ExtractError::SharingViolation(format!("Replay file is locked by another process: {e}"))
@@ -186,7 +192,7 @@ pub fn extract_from_file_detailed(path: &Path) -> Result<Option<ReplayBattleResu
                 ExtractError::Other(format!("Failed to read replay: {e}"))
             }
         })?;
-    extract_from_bytes(&bytes).map_err(ExtractError::Other)
+    Ok(bytes)
 }
 
 pub fn extract_from_file(path: &Path) -> Result<Option<ReplayBattleResults>, String> {

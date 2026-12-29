@@ -20,9 +20,11 @@ import {
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
+import { loadLivePref, saveLivePref, useLiveBattle } from "./lib/useLiveBattle";
+import { useMiniWindow } from "./lib/useMiniWindow";
 import { PlayerNotesProvider } from "./lib/playerNotes";
 import { NotebookView } from "./components/NotebookView";
-import { RecapView } from "./components/RecapView";
+import { RecapView, type RecapPlace } from "./components/RecapView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
 import { FestiveView } from "./components/festive/FestiveView";
 import { PostGameView } from "./components/PostGameView";
@@ -237,6 +239,19 @@ export const App: React.FC = () => {
   const handleChangeAutoScanReplay = useCallback((enabled: boolean) => {
     setAutoScanReplay(enabled);
     saveAutoScanReplayPref(enabled);
+  }, []);
+
+  /** Kept here so that opening a battle from the recap and coming back returns to the same day. */
+  const [recapPlace, setRecapPlace] = useState<RecapPlace>({ days: 7, date: null });
+  const [liveEnabled, setLiveEnabled] = useState<boolean>(() => loadLivePref());
+  const live = useLiveBattle(liveEnabled, pathStatus.valid ? pathStatus.path : null, liveMatch, lang);
+
+  // Without an approved account there is no radar, so nothing could control the overlay.
+  const mini = useMiniWindow(liveEnabled && !!account?.is_approved, { lang, view: live?.view ?? null, event: live?.events[0] ?? null });
+
+  const handleChangeLive = useCallback((enabled: boolean) => {
+    setLiveEnabled(enabled);
+    saveLivePref(enabled);
   }, []);
 
   const pushLog = useCallback((message: string) => {
@@ -900,6 +915,21 @@ export const App: React.FC = () => {
     }
   }, [tab]);
 
+  // Results that arrive by upload or push carry no sinkings; the match detail has them. Ask once per battle.
+  const sinkingsAskedRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!activeMatch || activeMatch.sinkings !== undefined || activeMatch.coverage?.result_source !== "replay") return;
+    if (sinkingsAskedRef.current.has(activeMatch.id)) return;
+    const id = activeMatch.id;
+    sinkingsAskedRef.current.add(id);
+    void apiRequest<{ match: LiveMatch }>("GET", `/api/v1/radar/matches/${id}`)
+      .then((res) => {
+        const sinkings = res.ok ? res.body?.match?.sinkings : undefined;
+        if (sinkings !== undefined) setActiveMatch((cur) => (cur?.id === id ? { ...cur, sinkings } : cur));
+      })
+      .catch(() => sinkingsAskedRef.current.delete(id));
+  }, [activeMatch]);
+
   async function handleTriggerPostPoll(matchId: string) {
     setPostPolling(true);
     try {
@@ -1105,6 +1135,8 @@ export const App: React.FC = () => {
               onChangeRealm={setRealm}
               onRefresh={handleRefreshRadar}
               onOpenReplay={handleOpenReplay}
+              live={live}
+              mini={liveEnabled && isTauriRuntime() ? mini : undefined}
             />
           )}
           {tab === "postgame" && (
@@ -1134,6 +1166,8 @@ export const App: React.FC = () => {
             <RecapView
               key={account.id}
               lang={lang}
+              place={recapPlace}
+              onChangePlace={setRecapPlace}
               onOpenMatch={(id) => {
                 setTab("postgame");
                 void handleSelectHistoryMatch(id);
@@ -1183,6 +1217,8 @@ export const App: React.FC = () => {
               wgAuthEventSeq={wgAuthEventSeq}
               autoScanReplay={autoScanReplay}
               onChangeAutoScanReplay={handleChangeAutoScanReplay}
+              liveBattle={liveEnabled}
+              onChangeLiveBattle={isTauriRuntime() ? handleChangeLive : undefined}
             />
           )}
           {tab === "admin" && account.is_admin && (

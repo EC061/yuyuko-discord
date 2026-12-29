@@ -1,5 +1,5 @@
 import React from "react";
-import { damageGoalText, formatSigned, outlookBand, roomBand, type EstimateSide } from "../lib/winEstimate";
+import { damageGoalText, formatSigned, formatSwing, outlookBand, roomBand, type EstimateSide } from "../lib/winEstimate";
 import type { Lang, WinEstimate } from "../types";
 
 const SIDE_COLOR: Record<EstimateSide, string> = {
@@ -56,7 +56,7 @@ export function WinEstimateCard({ estimate, lang }: { estimate: WinEstimate; lan
       </div>
       <div className="mt-1 mb-1.5 flex items-baseline justify-between gap-2 rounded-md px-2 py-1 bg-[var(--bg-subtle)]">
         <span className="text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-          {zh ? "胜率" : "Win chance"}{" "}
+          {zh ? "本局胜率" : "Win chance"}{" "}
           <span className="text-[15px] font-bold num text-[var(--text-primary)]">
             {Math.round(estimate.win_probability * 100)}%
           </span>
@@ -67,7 +67,7 @@ export function WinEstimateCard({ estimate, lang }: { estimate: WinEstimate; lan
         label={zh ? "我的胜率贡献" : "My impact"}
         value={
           typeof estimate.self_contribution === "number" && Number.isFinite(estimate.self_contribution)
-            ? `${formatSigned(estimate.self_contribution, 1)}${zh ? "%" : " pp"}`
+            ? formatSwing(estimate.self_contribution, lang)
             : "-"
         }
         title={

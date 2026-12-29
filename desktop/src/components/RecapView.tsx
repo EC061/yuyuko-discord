@@ -93,17 +93,24 @@ const LuckStrip = ({ day, zh, onOpen }: { day: RecapDay; zh: boolean; onOpen: (m
   </div>
 );
 
+export interface RecapPlace {
+  days: number;
+  /** Selected day; null = the newest. */
+  date: string | null;
+}
+
 interface Props {
   lang: Lang;
+  place: RecapPlace;
+  onChangePlace: (place: RecapPlace) => void;
   onOpenMatch: (matchId: string) => void;
 }
 
 /** Day-by-day recap of recorded random battles: matchmaking luck against results. */
-export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
+export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenMatch }) => {
   const zh = lang === "zh";
-  const [days, setDays] = useState<number>(7);
+  const { days, date: picked } = place;
   const [recap, setRecap] = useState<BattleRecap | null>(null);
-  const [picked, setPicked] = useState<string | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const requestSeq = useRef(0);
 
@@ -137,7 +144,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
     <div className="chrome-safe-t h-full overflow-y-auto p-5 space-y-3">
       <div className="flex items-center gap-2">
         <h2 className="text-[16px] font-semibold flex-1">{zh ? "每日复盘" : "Daily Recap"}</h2>
-        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => { setRecap(null); setState("loading"); setDays(Number(e.target.value)); }}
+        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => { setRecap(null); setState("loading"); onChangePlace({ days: Number(e.target.value), date: null }); }}
           aria-label={zh ? "时间范围" : "Time range"}>
           {DAY_OPTIONS.map((d) => <option key={d} value={d}>{zh ? `近 ${d} 天` : `Last ${d} days`}</option>)}
         </select>
@@ -174,7 +181,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
               <span className="text-right">PR</span>
             </div>
               {recap.days.map((d) => (
-                <button key={d.date} type="button" onClick={() => setPicked(d.date)} aria-pressed={d.date === day.date}
+                <button key={d.date} type="button" onClick={() => onChangePlace({ days, date: d.date })} aria-pressed={d.date === day.date}
                   className={`${DAY_GRID} w-full px-3 py-2 text-left text-[12px] cursor-pointer ${
                     d.date === day.date ? "bg-[var(--bg-subtle)] font-semibold" : "hover:bg-[var(--bg-subtle)]"}`}>
                   <span className="num">{d.date}</span>
@@ -202,7 +209,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
           <section className="card p-3 space-y-2.5">
             <div className="flex items-baseline gap-2">
               <h3 className="text-[13px] font-semibold">{zh ? "分房顺不顺" : "Matchmaking luck"}</h3>
-              <span className="meta">{zh ? "左旧右新，点一局看详情" : "Oldest to newest. Click a battle to open it."}</span>
+              <span className="meta !text-[var(--text-secondary)]">{zh ? "左旧右新，点一局看详情" : "Oldest to newest. Click a battle to open it."}</span>
             </div>
             <LuckStrip day={day} zh={zh} onOpen={(m) => onOpenMatch(m.id)} />
             {day.luck.battles > 0 && (

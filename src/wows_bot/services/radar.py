@@ -49,7 +49,7 @@ from wows_bot.services.replay_results import (
     verify_results_xp_multiplier,
 )
 from wows_bot.services.stats_builder import extract_mode_bucket, summarize_ship_normalized_pr
-from wows_bot.services.win_estimate import estimate_match
+from wows_bot.services.win_estimate import estimate_match, player_strength
 
 _BOT_NAME_RE = re.compile(r"^:[^:]+:$")
 
@@ -245,13 +245,19 @@ def _has_any_result(match_doc: dict[str, Any], players: list[dict[str, Any]]) ->
     )
 
 
+def _rounded_strength(player: dict[str, Any]) -> float | None:
+    strength = player_strength(player)
+    return None if strength is None else round(strength, 4)
+
+
 def _build_match_summary(
     match_doc: dict[str, Any], players: list[dict[str, Any]], *, lang: str, finished: bool = False
 ) -> dict[str, Any]:
     """Team summary plus the pre-match win estimate.
 
     Once a battle has any result, the stored estimate is kept as it was, even if it is preliminary
-    or None: results and later profile changes must not rewrite the forecast.
+    or None: results and later profile changes must not rewrite the forecast. Player strengths are
+    stored and frozen with it.
     """
     summary = summarize_teams_and_briefing(players, lang=lang)
     previous = match_doc.get("summary") or {}
@@ -259,6 +265,9 @@ def _build_match_summary(
     if finished and "win_estimate" in previous:
         summary["win_estimate"] = previous["win_estimate"]
     else:
+        # Kept with the forecast it belongs to: the live view and the curve must start from the same numbers.
+        for p in players:
+            p["strength"] = _rounded_strength(p)
         summary["win_estimate"] = estimate_match(players, match_group=str(match_doc.get("match_group") or ""))
     return summary
 
@@ -303,6 +312,8 @@ def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
         and not (is_enemy and k in ("earned_xp", "earned_credits"))
         and not ((is_enemy or not is_self) and k in _SELF_ONLY_EARNING_KEYS)
     }
+    if "strength" not in out:  # saved before strengths were kept
+        out["strength"] = _rounded_strength(p)
     bd = out.get("earned_breakdown")
     if isinstance(bd, dict):
         sources = [
@@ -755,8 +766,7 @@ class RadarService:
         if existing is not None:
             is_protected = (
                 not force_refresh
-                or existing.get("status") in ("completed", "partial")
-                or (existing.get("coverage") or {}).get("result_source") == "replay"
+                or _has_any_result(existing, existing.get("players") or [])
             )
             if is_protected:
                 if (existing.get("coverage") or {}).get("local_replay_unavailable") and (
@@ -1077,8 +1087,7 @@ class RadarService:
                 if latest is not None:
                     is_protected = (
                         not force_refresh
-                        or latest.get("status") in ("completed", "partial")
-                        or (latest.get("coverage") or {}).get("result_source") == "replay"
+                        or _has_any_result(latest, latest.get("players") or [])
                     )
                     if is_protected:
                         return latest, False

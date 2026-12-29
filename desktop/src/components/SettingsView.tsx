@@ -49,6 +49,9 @@ interface Props {
   wgAuthEventSeq?: number;
   autoScanReplay?: boolean;
   onChangeAutoScanReplay?: (enabled: boolean) => void;
+  liveBattle?: boolean;
+  /** Missing outside the desktop app. */
+  onChangeLiveBattle?: (enabled: boolean) => void;
 }
 
 export const SettingsView: React.FC<Props> = ({
@@ -71,6 +74,8 @@ export const SettingsView: React.FC<Props> = ({
   wgAuthEventSeq = 0,
   autoScanReplay = true,
   onChangeAutoScanReplay,
+  liveBattle = false,
+  onChangeLiveBattle,
 }) => {
   const zh = lang === "zh";
   const [prFocus, setPrFocusMode] = usePrFocus();
@@ -292,6 +297,35 @@ export const SettingsView: React.FC<Props> = ({
                   <span
                     className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
                       autoScanReplay ? "translate-x-4" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
+
+            {onChangeLiveBattle && (
+              <div className="kv">
+                <div className="min-w-0">
+                  <div className="kv-label">{zh ? "实时战局（实验）" : "Live Battle (experimental)"}</div>
+                  <div className="meta !text-[var(--text-secondary)]">{zh
+                      ? "战斗中从游戏正在写的录像读取局势，显示实时胜率、集火目标和小窗。只用客户端已显示的信息，但战斗中使用第三方软件仍可能违反 WG 规则，请自行判断。"
+                      : "Reads the replay the game is writing to show live win chance, targets and the overlay. It only uses what the client was already sent, but using outside software in battle may still break Wargaming's rules. Turn it on at your own discretion."}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={liveBattle}
+                  aria-label={zh ? "实时战局" : "Live Battle"}
+                  onClick={() => onChangeLiveBattle(!liveBattle)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                    liveBattle
+                      ? "bg-[var(--accent)] border-transparent"
+                      : "bg-[var(--bg-subtle)] border-[var(--border-color)]"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                      liveBattle ? "translate-x-4" : "translate-x-0.5"
                     }`}
                   />
                 </button>

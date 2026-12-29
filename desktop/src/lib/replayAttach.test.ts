@@ -51,6 +51,12 @@ describe("replayAttach helpers", () => {
     const staleWgMatch = makeMatch(false);
     expect(mergeMatchPreferReplay(replayMatch, staleWgMatch)).toBe(replayMatch);
     expect(mergeMatchPreferReplay(staleWgMatch, replayMatch)).toBe(replayMatch);
+    // "No sinkings" from before the replay must not stand in the way of asking for them again...
+    const attached = mergeMatchPreferReplay({ ...staleWgMatch, sinkings: null }, replayMatch);
+    expect(attached.sinkings).toBeUndefined();
+    // ...while known ones survive an update that does not carry them.
+    const known = [{ t: 1, victim_account_id: 2, killer_account_id: null }];
+    expect(mergeMatchPreferReplay({ ...replayMatch, sinkings: known }, { ...replayMatch }).sinkings).toBe(known);
   });
 
   it("derives the history-rail self rating only for exact/diluted players and projects it on update", () => {
