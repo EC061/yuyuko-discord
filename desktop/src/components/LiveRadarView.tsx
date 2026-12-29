@@ -384,7 +384,7 @@ export const LiveRadarView: React.FC<Props> = ({
                 {!hideNames && note && (
                   <span className="chip chip-neutral min-w-[2.6em] max-w-[4.6em] shrink-[2] overflow-hidden" title={noteTooltip(note, lang)}
                     style={{ fontSize: `${m.chipFs}px`, height: `${m.chipH}px`, padding: "0 0.35em" }} data-testid="note-badge">
-                    <span className="truncate">{note.tags[0] ? tagLabel(note.tags[0], lang) : zh ? "有记录" : "Note"}</span>
+                    <span className="truncate" aria-hidden="true">{note.tags[0] ? tagLabel(note.tags[0], lang) : zh ? "有记录" : "Note"}</span>
                     <span className="sr-only">{noteTooltip(note, lang)}</span>
                   </span>
                 )}

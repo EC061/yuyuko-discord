@@ -11,6 +11,7 @@ export function NotebookView({ lang }: { lang: Lang }) {
   const [query, setQuery] = useState("");
   /** Kept as opened, so the row stays when its last tag is removed while it is being edited. */
   const [opened, setOpened] = useState<PlayerNote | null>(null);
+  const [order, setOrder] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   if (!api) return null;
@@ -20,11 +21,13 @@ export function NotebookView({ lang }: { lang: Lang }) {
   const openKey = opened && keyOf(opened);
   const matches = (n: PlayerNote) =>
     !needle ||
-    [n.nickname, ...n.tags, ...n.tags.map((t) => tagLabel(t, lang)), ...n.entries.map((e) => e.text)].some((s) =>
+    [n.nickname, ...n.tags, ...n.tags.map((t) => tagLabel(t, "en")), ...n.entries.map((e) => e.text)].some((s) =>
       s.toLowerCase().includes(needle)
     );
   const shown = api.notes.filter((n) => matches(n) || keyOf(n) === openKey);
-  if (opened && !api.notes.some((n) => keyOf(n) === openKey)) shown.unshift({ ...opened, tags: [], entries: [] });
+  if (opened && !api.notes.some((n) => keyOf(n) === openKey)) shown.push({ ...opened, tags: [], entries: [] });
+  // Every edit makes a note the newest. Hold the order while a row is open, so it does not move away.
+  if (opened) shown.sort((a, b) => (order.get(keyOf(a)) ?? -1) - (order.get(keyOf(b)) ?? -1));
 
   const removeNote = async (n: PlayerNote) => {
     setConfirmKey(null);
@@ -70,7 +73,10 @@ export function NotebookView({ lang }: { lang: Lang }) {
             <li key={key} className="card overflow-hidden">
               <div className="flex items-center gap-2 px-3 py-2">
                 <button type="button" className="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-left cursor-pointer"
-                  aria-expanded={openKey === key} onClick={() => setOpened(openKey === key ? null : n)}>
+                  aria-expanded={openKey === key} onClick={() => {
+                    setOrder(new Map(shown.map((s, i) => [keyOf(s), i])));
+                    setOpened(openKey === key ? null : n);
+                  }}>
                   <span className="text-[11px] num text-[var(--text-secondary)] uppercase">{n.realm}</span>
                   <span className="font-semibold text-[13px] truncate max-w-[16rem]">{name}</span>
                   {n.tags.map((t) => <span key={t} className="chip chip-neutral">{tagLabel(t, lang)}</span>)}

@@ -143,6 +143,22 @@ describe("notebook", () => {
     expect((screen.getByLabelText("记一笔") as HTMLInputElement).value).toBe("还没写完");
   });
 
+  it("does not move a row while it is open", async () => {
+    const mate = note({ account_id: 8, nickname: "Mate", updated_at: 5 });
+    api.mockResolvedValueOnce(reply({ notes: [mate, note()] }));
+    render(<PlayerNotesProvider><NotebookView lang="zh" /></PlayerNotesProvider>);
+    fireEvent.click(await screen.findByText("Foe"));
+    const names = () => screen.getAllByText(/^(Foe|Mate)$/).map((e) => e.textContent);
+    api.mockResolvedValueOnce(reply({ note: note({ tags: ["大佬", "坑"], updated_at: 9 }) }));
+    fireEvent.click(screen.getByLabelText("贴上标签 坑"));
+    await screen.findByLabelText("取下标签 坑");
+    expect(names()).toEqual(["Mate", "Foe"]);
+    api.mockResolvedValueOnce(reply({ note: null }));
+    fireEvent.click(screen.getByLabelText("取下标签 坑"));
+    await waitFor(() => expect(screen.queryByLabelText("取下标签 坑")).toBeNull());
+    expect(names()).toEqual(["Mate", "Foe"]);
+  });
+
   it("says so when deleting fails, and Escape cancels", async () => {
     api.mockResolvedValueOnce(reply({ notes: [note()] }));
     render(<PlayerNotesProvider><NotebookView lang="zh" /></PlayerNotesProvider>);
@@ -160,8 +176,11 @@ describe("notebook", () => {
     api.mockResolvedValueOnce(reply({ notes: [note(), note({ account_id: 8, nickname: "Mate", tags: ["好队友"] })] }));
     render(<PlayerNotesProvider><NotebookView lang="zh" /></PlayerNotesProvider>);
     await screen.findByText("Mate");
-    fireEvent.change(screen.getByLabelText("搜索"), { target: { value: "大佬" } });
-    expect(screen.queryByText("Mate")).toBeNull();
+    for (const query of ["大佬", "unicum"]) {
+      fireEvent.change(screen.getByLabelText("搜索"), { target: { value: query } });
+      expect(screen.queryByText("Mate")).toBeNull();
+      expect(screen.getByText("Foe")).toBeTruthy();
+    }
     fireEvent.click(screen.getByLabelText("删除 Foe"));
     expect(api).toHaveBeenCalledTimes(1);
     api.mockResolvedValueOnce(reply({ ok: true }));
