@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, time, timedelta, tzinfo
 from typing import Any
 
 from wows_bot.services.radar import match_summary_for_client
@@ -13,6 +13,9 @@ from wows_bot.services.radar import match_summary_for_client
 DAY_START_HOUR = 6
 # Room score at which matchmaking clearly favoured one side (win chance 70% / 30%).
 CLEAR_ROOM_SCORE = 40
+MIN_BATTLES_FOR_SIGMA = 10
+# Copies of one battle can start minutes apart when recorded by different clients.
+DUPLICATE_WINDOW_SECONDS = 1200
 
 
 def _number(value: Any) -> float | None:
@@ -33,8 +36,13 @@ def _rounded(value: float | None, digits: int = 0) -> float | int | None:
 
 
 def team_rank(players: list[dict[str, Any]], me: dict[str, Any]) -> int | None:
-    """Own rank on the team by base XP, or by battle rating when XP is not known for everyone."""
+    """Own rank on the team by base XP, or by battle rating when XP is not known for everyone.
+
+    None unless every teammate has numbers from this one battle (diluted rows average several).
+    """
     team = [p for p in players if p.get("team") == me.get("team")]
+    if any(p.get("post_status") != "exact" for p in team):
+        return None
     for field in ("actual_base_xp", "actual_rating"):
         values = [_number(p.get(field)) for p in team]
         mine = _number(me.get(field))
@@ -57,21 +65,28 @@ def match_verdict(*, won: bool, room_score: int | None, rank: int | None, team_s
         if top:
             return "feast"
         return "carried" if bottom else "win"
-    if favoured:
-        return "throw"
     if top:
         return "valiant"
+    if favoured:
+        return "throw"
     if uphill:
         return "doomed"
     return "rough" if bottom else "loss"
 
 
 def _luck(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    """Expected wins from matchmaking alone, against actual wins of the same battles."""
-    rated = [e for e in entries if e["room_score"] is not None and e["outcome"] in ("win", "loss")]
+    """Matchmaking favourability, and forecast wins against actual wins of the same battles.
+
+    Forecast wins use the full win chance, own strength included, so a strong player is not counted
+    as lucky for winning as often as they should. The room scores leave own strength out.
+    """
+    rated = [
+        e for e in entries
+        if e["room_score"] is not None and e["win_probability"] is not None and e["outcome"] in ("win", "loss")
+    ]
     if not rated:
         return {"battles": 0, "expected_wins": None, "wins": 0, "sigma": None, "net_room": None, "spread": None}
-    chances = [(e["room_score"] + 100) / 200 for e in rated]
+    chances = [e["win_probability"] for e in rated]
     wins = sum(1 for e in rated if e["outcome"] == "win")
     variance = sum(p * (1 - p) for p in chances)
     scores = [e["room_score"] for e in rated]
@@ -79,8 +94,12 @@ def _luck(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "battles": len(rated),
         "expected_wins": round(sum(chances), 1),
         "wins": wins,
-        # Below five battles the spread is mostly noise.
-        "sigma": round((wins - sum(chances)) / math.sqrt(variance), 1) if len(rated) >= 5 and variance > 0 else None,
+        # Short sessions say little either way, so no deviation is given for them.
+        "sigma": (
+            round((wins - sum(chances)) / math.sqrt(variance), 1)
+            if len(rated) >= MIN_BATTLES_FOR_SIGMA and variance > 0
+            else None
+        ),
         "net_room": _rounded(_mean([float(s) for s in scores])),
         "spread": _rounded(_mean([float(abs(s)) for s in scores])),
         "uphill": sum(1 for s in scores if s <= -CLEAR_ROOM_SCORE),
@@ -105,6 +124,38 @@ def _aggregate(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_rating": _rounded(_mean([e["rating"] for e in entries]), 2),
         "survival_rate": round(100 * sum(survived) / len(survived), 1) if survived else None,
     }
+
+
+def recap_start(now: datetime, days: int) -> datetime:
+    """Start of the oldest of `days` local days, so no day is cut off. `now` carries the time zone."""
+    today = (now - timedelta(hours=DAY_START_HOUR)).date()
+    return datetime.combine(today - timedelta(days=days - 1), time(DAY_START_HOUR), tzinfo=now.tzinfo)
+
+
+def drop_duplicate_battles(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one record per real battle: same arena, or same roster at nearly the same time."""
+
+    def completeness(m: dict[str, Any]) -> tuple[bool, int]:
+        players = m.get("players") or []
+        return (m.get("coverage") or {}).get("result_source") == "replay", sum(
+            1 for p in players if p.get("post_status") == "exact"
+        )
+
+    kept: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for m in sorted(matches, key=completeness, reverse=True):
+        roster = tuple(sorted((str(p.get("nickname")), int(p.get("ship_id") or 0)) for p in m.get("players") or []))
+        same_roster = kept.setdefault((m.get("realm"), roster), [])
+        arena = (m.get("coverage") or {}).get("replay_arena_unique_id")
+
+        def is_copy(other: dict[str, Any], started: int = int(m["started_at"]), arena: Any = arena) -> bool:
+            other_arena = (other.get("coverage") or {}).get("replay_arena_unique_id")
+            if arena and other_arena:
+                return str(arena) == str(other_arena)
+            return abs(int(other["started_at"]) - started) <= DUPLICATE_WINDOW_SECONDS
+
+        if not any(is_copy(other) for other in same_roster):
+            same_roster.append(m)
+    return [m for group in kept.values() for m in group]
 
 
 def recap_entry(match: dict[str, Any], division_size: int | None) -> dict[str, Any] | None:
@@ -153,12 +204,11 @@ def _group(entries: list[dict[str, Any]], key: Callable[[dict[str, Any]], Any]) 
     return out
 
 
-def build_recap(entries: list[dict[str, Any]], *, tz_offset_minutes: int) -> dict[str, Any]:
+def build_recap(entries: list[dict[str, Any]], *, tz: tzinfo) -> dict[str, Any]:
     """Totals plus one section per local day, newest day first and oldest battle first within a day."""
-    shift = timedelta(minutes=tz_offset_minutes) - timedelta(hours=DAY_START_HOUR)
 
     def local_day(e: dict[str, Any]) -> str:
-        return (datetime.fromtimestamp(e["started_at"], UTC) + shift).date().isoformat()
+        return (datetime.fromtimestamp(e["started_at"], tz) - timedelta(hours=DAY_START_HOUR)).date().isoformat()
 
     ordered = sorted(entries, key=lambda e: (e["started_at"], e["id"]))
     days = []

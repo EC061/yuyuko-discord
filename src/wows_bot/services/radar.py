@@ -24,6 +24,7 @@ from wows_bot.config import Realm
 from wows_bot.db.accounts_repo import AccountsRepository
 from wows_bot.db.repository import Repository, ShipMeta
 from wows_bot.services import econ_items
+from wows_bot.services.divisions import division_size
 from wows_bot.services.events import EventBus
 from wows_bot.services.pr import calculate_pr_aggregate, calculate_pr_single_ship, classify_pr
 from wows_bot.services.rating import (
@@ -3664,6 +3665,7 @@ def apply_replay_results(
                 "actual_ribbons": dict(row.get("ribbons") or {}),
                 "actual_received_damage_breakdown": dict(row.get("received_damage_breakdown") or {}),
                 "actual_healed_hp_min": row.get("healed_hp_min"),
+                "division_size": division_size(replay_players, aid),
             }
         )
         if same_team:

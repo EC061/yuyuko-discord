@@ -48,7 +48,7 @@ describe("RecapView", () => {
     expect(strip.textContent).toContain("−83胜翻盘");
     expect(strip.textContent).toContain("+57负翻车");
     expect(screen.getByText("绝境翻盘")).toBeTruthy();
-    expect(screen.getByText(/按分房该赢 0.9 局，实际赢了 1 局/)).toBeTruthy();
+    expect(screen.getByText(/赛前预判该赢 0.9 局，实际赢了 1 局/)).toBeTruthy();
     fireEvent.click(strip.querySelectorAll("button")[1]);
     expect(onOpen).toHaveBeenCalledWith("b");
   });
@@ -57,6 +57,7 @@ describe("RecapView", () => {
     api.mockResolvedValue(reply(recap));
     render(<RecapView lang="zh" onOpenMatch={vi.fn()} />);
     fireEvent.click(await screen.findByText("2026-12-25"));
+    expect(screen.getByTestId("recap-day").textContent).toBe("2026-12-25");
     expect(screen.getByTestId("luck-strip").textContent).toContain("–胜");
     fireEvent.change(screen.getByLabelText("时间范围"), { target: { value: "30" } });
     await waitFor(() => expect(api.mock.calls.at(-1)?.[1]).toContain("days=30"));
@@ -70,6 +71,26 @@ describe("RecapView", () => {
     api.mockResolvedValueOnce(reply({ detail: "nope" }, 500));
     render(<RecapView lang="en" onOpenMatch={vi.fn()} />);
     expect((await screen.findByRole("alert")).textContent).toContain("Try again");
+  });
+
+  it("shows loading, not an empty period, while a new range loads", async () => {
+    api.mockResolvedValueOnce(reply({ totals, luck, days: [] }));
+    render(<RecapView lang="en" onOpenMatch={vi.fn()} />);
+    await screen.findByText(/recorded no random battles/);
+    api.mockReturnValueOnce(new Promise(() => undefined) as never);
+    fireEvent.change(screen.getByLabelText("Time range"), { target: { value: "30" } });
+    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(screen.queryByText(/recorded no random battles/)).toBeNull();
+  });
+
+  it("drops the old range when loading the new one fails", async () => {
+    api.mockResolvedValueOnce(reply(recap));
+    render(<RecapView lang="zh" onOpenMatch={vi.fn()} />);
+    await screen.findByTestId("luck-strip");
+    api.mockResolvedValueOnce(reply({}, 500));
+    fireEvent.change(screen.getByLabelText("时间范围"), { target: { value: "90" } });
+    await screen.findByRole("alert");
+    expect(screen.queryByTestId("luck-strip")).toBeNull();
   });
 
   it("ignores a slow answer for a range that is no longer selected", async () => {
@@ -87,12 +108,12 @@ describe("RecapView", () => {
 
 describe("recap helpers", () => {
   it("builds text, tint and path", () => {
-    expect(luckSentence(luck, "en")).toBe("1 uphill, won 1; 1 favoured, lost 1; matchmaking said 0.9 wins, you got 1.");
+    expect(luckSentence(luck, "en")).toBe("1 uphill, won 1; 1 favoured, lost 1; the forecast said 0.9 wins, you got 1.");
+    expect(luckSentence(luck, "zh", 5)).toContain("5 局中 2 局有赛前预判");
     expect(luckSentence({ ...luck, battles: 0, expected_wins: null }, "zh")).toBe("");
     expect([sigmaText(null), sigmaText(2.6), sigmaText(-0.3)]).toEqual(["-", "+2.6σ", "−0.3σ"]);
     expect(roomTint(2)).toBe("var(--bg-subtle)");
     expect(roomTint(-83)).toContain("var(--enemy) 38%");
-    const east = { getTimezoneOffset: () => -480 } as Date;
-    expect(recapPath(7, east)).toBe("/api/v1/radar/recap?days=7&tz_offset_minutes=480");
+    expect(recapPath(7, "Asia/Shanghai")).toBe("/api/v1/radar/recap?days=7&tz=Asia%2FShanghai");
   });
 });

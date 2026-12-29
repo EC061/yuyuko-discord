@@ -10,6 +10,13 @@ import type { BattleRecap, RecapDay, RecapMatch, RecapTotals } from "../types/re
 const DAY_OPTIONS = [7, 30, 90] as const;
 const TONE_CLASS: Record<VerdictTone, string> = { good: "chip chip-good", bad: "chip chip-danger", neutral: "chip chip-neutral" };
 
+const DAY_GRID = "grid grid-cols-[10rem_4rem_1fr_4.5rem_5rem_4rem] items-center gap-2";
+const BATTLE_GRID = "grid grid-cols-[3rem_3rem_1fr_6rem_5rem_3rem_4rem] items-center gap-2";
+
+const outcomeText = (m: RecapMatch, zh: boolean) =>
+  m.outcome === "win" ? (zh ? "胜" : "W") : m.outcome === "loss" ? (zh ? "负" : "L") : zh ? "平" : "D";
+const outcomeColor = (m: RecapMatch) =>
+  m.outcome === "win" ? "var(--friendly)" : m.outcome === "loss" ? "var(--enemy)" : "var(--text-secondary)";
 const int = (v: number | null) => (v === null ? "-" : Math.round(v).toLocaleString("en-US"));
 const percent = (v: number | null) => (v === null ? "-" : `${v.toFixed(1)}%`);
 const shipName = (s: { ship_name_zh: string; ship_name_en: string }, zh: boolean) =>
@@ -64,7 +71,7 @@ const LuckStrip = ({ day, zh, onOpen }: { day: RecapDay; zh: boolean; onOpen: (m
   <div className="flex flex-wrap gap-1" data-testid="luck-strip">
     {day.matches.map((m) => {
       const flip = m.verdict === "miracle" || m.verdict === "comeback" ? (zh ? "翻盘" : "Clutch") : m.verdict === "throw" ? (zh ? "翻车" : "Throw") : "";
-      const result = m.outcome === "win" ? (zh ? "胜" : "W") : m.outcome === "loss" ? (zh ? "负" : "L") : zh ? "平" : "D";
+      const result = outcomeText(m, zh);
       const room = m.room_score === null ? "–" : formatSigned(m.room_score);
       return (
         <button
@@ -78,7 +85,7 @@ const LuckStrip = ({ day, zh, onOpen }: { day: RecapDay; zh: boolean; onOpen: (m
           <span className="block rounded-t-[5px] py-1 text-[11px] font-semibold num text-[var(--text-primary)]"
             style={{ background: m.room_score === null ? "var(--bg-subtle)" : roomTint(m.room_score) }}>{room}</span>
           <span className="block rounded-b-[5px] py-1 text-[11px] font-bold border-t border-[var(--bg-surface)] bg-[var(--bg-subtle)]"
-            style={{ color: m.outcome === "win" ? "var(--friendly)" : m.outcome === "loss" ? "var(--enemy)" : "var(--text-secondary)" }}>{result}</span>
+            style={{ color: outcomeColor(m) }}>{result}</span>
           <span className="block h-4 text-[10px] font-semibold text-[var(--text-secondary)]">{flip}</span>
         </button>
       );
@@ -130,7 +137,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
     <div className="chrome-safe-t h-full overflow-y-auto p-5 space-y-3">
       <div className="flex items-center gap-2">
         <h2 className="text-[16px] font-semibold flex-1">{zh ? "每日复盘" : "Daily Recap"}</h2>
-        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => setDays(Number(e.target.value))}
+        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => { setRecap(null); setDays(Number(e.target.value)); }}
           aria-label={zh ? "时间范围" : "Time range"}>
           {DAY_OPTIONS.map((d) => <option key={d} value={d}>{zh ? `近 ${d} 天` : `Last ${d} days`}</option>)}
         </select>
@@ -141,12 +148,14 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
       </div>
 
       {state === "error" && (
-        <div className="alert" role="alert">{zh ? "加载失败，请重试。" : "Couldn't load the recap. Try again."}</div>
+        <div className="alert alert-danger" role="alert">{zh ? "加载失败，请重试。" : "Couldn't load the recap. Try again."}</div>
       )}
       {state === "loading" && !recap && (
-        <div className="empty-state py-16"><Loader2 className="w-4 h-4 animate-spin" /></div>
+        <div className="empty-state py-16" role="status" aria-label={zh ? "加载中" : "Loading"}>
+          <Loader2 className="w-4 h-4 animate-spin" />
+        </div>
       )}
-      {recap && !day && state !== "error" && (
+      {recap && !day && state === "ready" && (
         <div className="empty-state py-16">
           {zh ? "这段时间没有雷达记录到的随机战。" : "The radar recorded no random battles in this period."}
         </div>
@@ -155,15 +164,23 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
       {recap && day && (
         <>
           <section className="card overflow-hidden" aria-label={zh ? "按天" : "By day"}>
+            <div className={`${DAY_GRID} px-3 py-1.5 text-[11px] text-[var(--text-secondary)] border-b border-[var(--border-color)]`}>
+              <span>{zh ? "日期（早 6 点换天）" : "Day (from 06:00)"}</span>
+              <span>{zh ? "场次" : "Battles"}</span>
+              <span>{zh ? "平均分房" : "Avg matchup"}</span>
+              <span className="text-right">{zh ? "胜率" : "WR"}</span>
+              <span className="text-right">{zh ? "场均" : "DMG"}</span>
+              <span className="text-right">PR</span>
+            </div>
             <div className="max-h-44 overflow-y-auto divide-y divide-[var(--border-color)]">
               {recap.days.map((d) => (
                 <button key={d.date} type="button" onClick={() => setPicked(d.date)} aria-pressed={d.date === day.date}
-                  className={`w-full px-3 py-2 grid grid-cols-[6.5rem_5rem_1fr_4.5rem_5rem_4rem] items-center gap-2 text-left text-[12px] cursor-pointer ${
+                  className={`${DAY_GRID} w-full px-3 py-2 text-left text-[12px] cursor-pointer ${
                     d.date === day.date ? "bg-[var(--bg-subtle)] font-semibold" : "hover:bg-[var(--bg-subtle)]"}`}>
                   <span className="num">{d.date}</span>
-                  <span className="text-[var(--text-secondary)] num">{d.totals.battles} {zh ? "局" : d.totals.battles === 1 ? "game" : "games"}</span>
+                  <span className="text-[var(--text-secondary)] num">{d.totals.battles}</span>
                   <span className="text-[var(--text-secondary)] num truncate">
-                    {d.luck.net_room === null ? "" : `${zh ? "平均分房" : "Avg matchup"} ${formatSigned(d.luck.net_room)}`}
+                    {d.luck.net_room === null ? "-" : formatSigned(d.luck.net_room)}
                   </span>
                   <span className="text-right num" style={{ color: winRateColor(d.totals.win_rate) }}>{percent(d.totals.win_rate)}</span>
                   <span className="text-right num">{int(d.totals.avg_damage)}</span>
@@ -173,6 +190,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
             </div>
           </section>
 
+          <h3 className="text-[14px] font-semibold num pt-1" data-testid="recap-day">{day.date}</h3>
           <div className="grid grid-cols-5 gap-2">
             <Tile label={zh ? "场次" : "Battles"} value={String(day.totals.battles)} />
             <Tile label={zh ? "胜率" : "Win rate"} value={percent(day.totals.win_rate)} color={winRateColor(day.totals.win_rate)} />
@@ -189,14 +207,14 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
             <LuckStrip day={day} zh={zh} onOpen={(m) => onOpenMatch(m.id)} />
             {day.luck.battles > 0 && (
               <>
-                <p className="text-[12px] text-[var(--text-primary)]">{luckSentence(day.luck, lang)}</p>
+                <p className="text-[12px] text-[var(--text-primary)]">{luckSentence(day.luck, lang, day.totals.battles)}</p>
                 <div className="grid grid-cols-4 gap-2">
                   <Tile label={zh ? "平均分房" : "Avg matchup"} value={day.luck.net_room === null ? "-" : formatSigned(day.luck.net_room)} />
                   <Tile label={zh ? "分房波动" : "Swing"} value={day.luck.spread === null ? "-" : String(day.luck.spread)}
                     title={zh ? "离五五开平均差多少" : "Average distance from an even room"} />
                   <Tile label={zh ? "该赢 / 实赢" : "Expected / won"} value={`${day.luck.expected_wins?.toFixed(1) ?? "-"} / ${day.luck.wins}`} />
                   <Tile label={zh ? "超出预期" : "Over expected"} value={sigmaText(day.luck.sigma)}
-                    title={zh ? "实际胜场比预期多几个标准差，少于 5 局不算" : "Standard deviations above expected wins. Needs 5 battles."} />
+                    title={zh ? "实际胜场比赛前预判多几个标准差，少于 10 局不算" : "Standard deviations above expected wins. Needs 10 battles."} />
                 </div>
               </>
             )}
@@ -204,15 +222,25 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
 
           <section className="card overflow-hidden">
             <div className="card-header"><h3 className="text-[13px] font-semibold">{zh ? "对局" : "Battles"}</h3></div>
+            <div className={`${BATTLE_GRID} px-3 py-1.5 text-[11px] text-[var(--text-secondary)] border-b border-[var(--border-color)]`}>
+              <span>{zh ? "时间" : "Time"}</span>
+              <span>{zh ? "胜负" : "Result"}</span>
+              <span>{zh ? "舰船" : "Ship"}</span>
+              <span>{zh ? "评价" : "Verdict"}</span>
+              <span className="text-right">{zh ? "伤害" : "DMG"}</span>
+              <span className="text-right">{zh ? "队内" : "Rank"}</span>
+              <span className="text-right">{zh ? "分房" : "Matchup"}</span>
+            </div>
             <div className="divide-y divide-[var(--border-color)]">
               {[...day.matches].reverse().map((m) => {
                 const v = VERDICTS[m.verdict];
                 return (
                   <button key={m.id} type="button" onClick={() => onOpenMatch(m.id)}
-                    className="w-full px-3 py-1.5 grid grid-cols-[3rem_1fr_6rem_5rem_3rem_4rem] items-center gap-2 text-left text-[12px] cursor-pointer hover:bg-[var(--bg-subtle)]">
+                    className={`${BATTLE_GRID} w-full px-3 py-1.5 text-left text-[12px] cursor-pointer hover:bg-[var(--bg-subtle)]`}>
                     <span className="num text-[var(--text-secondary)]">
                       {new Date(m.started_at * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}
                     </span>
+                    <span className="font-bold" style={{ color: outcomeColor(m) }}>{outcomeText(m, zh)}</span>
                     <span className="truncate font-medium">
                       <span className="text-[var(--text-secondary)] num mr-1.5">{formatTier(m.ship_tier)}</span>{shipName(m, zh)}
                     </span>

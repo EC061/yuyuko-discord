@@ -26,17 +26,20 @@ export function roomTint(score: number): string {
   return `color-mix(in srgb, ${side} ${Math.round(5 + Math.min(100, Math.abs(score)) * 0.4)}%, var(--bg-surface))`;
 }
 
-/** One sentence: what matchmaking predicted against what happened. */
-export function luckSentence(luck: RecapLuck, lang: Lang): string {
+/** One sentence: what the forecast predicted against what happened. */
+export function luckSentence(luck: RecapLuck, lang: Lang, played = luck.battles): string {
   if (!luck.battles || luck.expected_wins === null) return "";
   const zh = lang === "zh";
   const parts: string[] = [];
+  if (played > luck.battles) {
+    parts.push(zh ? `${played} 局中 ${luck.battles} 局有赛前预判` : `${luck.battles} of ${played} battles had a forecast`);
+  }
   if (luck.uphill) parts.push(zh ? `逆风 ${luck.uphill} 局赢 ${luck.uphill_wins ?? 0} 局` : `${luck.uphill} uphill, won ${luck.uphill_wins ?? 0}`);
   if (luck.favoured) {
     parts.push(zh ? `顺风 ${luck.favoured} 局输 ${luck.favoured_losses ?? 0} 局` : `${luck.favoured} favoured, lost ${luck.favoured_losses ?? 0}`);
   }
   const expected = luck.expected_wins.toFixed(1);
-  parts.push(zh ? `按分房该赢 ${expected} 局，实际赢了 ${luck.wins} 局` : `matchmaking said ${expected} wins, you got ${luck.wins}`);
+  parts.push(zh ? `赛前预判该赢 ${expected} 局，实际赢了 ${luck.wins} 局` : `the forecast said ${expected} wins, you got ${luck.wins}`);
   const text = parts.join(zh ? "；" : "; ");
   return zh ? `${text}。` : `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
 }
@@ -45,6 +48,6 @@ export function sigmaText(sigma: number | null): string {
   return sigma === null ? "-" : `${formatSigned(sigma, 1)}σ`;
 }
 
-export function recapPath(days: number, now = new Date()): string {
-  return `/api/v1/radar/recap?days=${days}&tz_offset_minutes=${-now.getTimezoneOffset()}`;
+export function recapPath(days: number, zone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
+  return `/api/v1/radar/recap?days=${days}&tz=${encodeURIComponent(zone || "UTC")}`;
 }
