@@ -79,8 +79,17 @@ describe("RecapView", () => {
     await screen.findByText(/recorded no random battles/);
     api.mockReturnValueOnce(new Promise(() => undefined) as never);
     fireEvent.change(screen.getByLabelText("Time range"), { target: { value: "30" } });
-    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(screen.getByRole("status")).toBeTruthy();
     expect(screen.queryByText(/recorded no random battles/)).toBeNull();
+  });
+
+  it("shows loading while an empty period refreshes", async () => {
+    api.mockResolvedValueOnce(reply({ totals, luck, days: [] }));
+    render(<RecapView lang="en" onOpenMatch={vi.fn()} />);
+    await screen.findByText(/recorded no random battles/);
+    api.mockReturnValueOnce(new Promise(() => undefined) as never);
+    fireEvent.click(screen.getByLabelText("Refresh"));
+    expect(screen.getByRole("status")).toBeTruthy();
   });
 
   it("drops the old range when loading the new one fails", async () => {

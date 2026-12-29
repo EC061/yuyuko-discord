@@ -137,7 +137,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
     <div className="chrome-safe-t h-full overflow-y-auto p-5 space-y-3">
       <div className="flex items-center gap-2">
         <h2 className="text-[16px] font-semibold flex-1">{zh ? "每日复盘" : "Daily Recap"}</h2>
-        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => { setRecap(null); setDays(Number(e.target.value)); }}
+        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => { setRecap(null); setState("loading"); setDays(Number(e.target.value)); }}
           aria-label={zh ? "时间范围" : "Time range"}>
           {DAY_OPTIONS.map((d) => <option key={d} value={d}>{zh ? `近 ${d} 天` : `Last ${d} days`}</option>)}
         </select>
@@ -150,7 +150,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
       {state === "error" && (
         <div className="alert alert-danger" role="alert">{zh ? "加载失败，请重试。" : "Couldn't load the recap. Try again."}</div>
       )}
-      {state === "loading" && !recap && (
+      {state === "loading" && !day && (
         <div className="empty-state py-16" role="status" aria-label={zh ? "加载中" : "Loading"}>
           <Loader2 className="w-4 h-4 animate-spin" />
         </div>
@@ -164,7 +164,8 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
       {recap && day && (
         <>
           <section className="card overflow-hidden" aria-label={zh ? "按天" : "By day"}>
-            <div className={`${DAY_GRID} px-3 py-1.5 text-[11px] text-[var(--text-secondary)] border-b border-[var(--border-color)]`}>
+            <div className="max-h-52 overflow-y-auto divide-y divide-[var(--border-color)]">
+            <div className={`${DAY_GRID} px-3 py-1.5 text-[11px] text-[var(--text-secondary)] sticky top-0 bg-[var(--bg-surface)]`}>
               <span>{zh ? "日期（早 6 点换天）" : "Day (from 06:00)"}</span>
               <span>{zh ? "场次" : "Battles"}</span>
               <span>{zh ? "平均分房" : "Avg matchup"}</span>
@@ -172,7 +173,6 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
               <span className="text-right">{zh ? "场均" : "DMG"}</span>
               <span className="text-right">PR</span>
             </div>
-            <div className="max-h-44 overflow-y-auto divide-y divide-[var(--border-color)]">
               {recap.days.map((d) => (
                 <button key={d.date} type="button" onClick={() => setPicked(d.date)} aria-pressed={d.date === day.date}
                   className={`${DAY_GRID} w-full px-3 py-2 text-left text-[12px] cursor-pointer ${
@@ -214,7 +214,7 @@ export const RecapView: React.FC<Props> = ({ lang, onOpenMatch }) => {
                     title={zh ? "离五五开平均差多少" : "Average distance from an even room"} />
                   <Tile label={zh ? "该赢 / 实赢" : "Expected / won"} value={`${day.luck.expected_wins?.toFixed(1) ?? "-"} / ${day.luck.wins}`} />
                   <Tile label={zh ? "超出预期" : "Over expected"} value={sigmaText(day.luck.sigma)}
-                    title={zh ? "实际胜场比赛前预判多几个标准差，少于 10 局不算" : "Standard deviations above expected wins. Needs 10 battles."} />
+                    title={zh ? "实际胜场较赛前预判多几个标准差，少于 10 局不算" : "Standard deviations above expected wins. Needs 10 battles."} />
                 </div>
               </>
             )}
