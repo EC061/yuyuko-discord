@@ -22,7 +22,14 @@ from wows_bot.services.battle_recap import recap_entry
 from wows_bot.services.events import EventBus
 from wows_bot.services.match_modes import is_random, is_ranked
 from wows_bot.services.pr import ExpectedShipValues
-from wows_bot.services.radar import RadarService, _confirmed_unplayed, serialize_match_for_client
+from wows_bot.services.radar import (
+    RadarService,
+    _apply_account_info,
+    _confirmed_unplayed,
+    _ranked_record,
+    serialize_match_for_client,
+    serialize_player_for_client,
+)
 from wows_bot.services.rating import RANKED_EXPECTATION_RATIOS, rate_actual_match_v2
 from wows_bot.services.stats_builder import enrich_battle_record_rating
 from wows_bot.services.win_estimate import MAX_LOGIT, TEAM_SLOPE, estimate_match, player_strength
@@ -156,6 +163,29 @@ def test_ranked_battles_in_a_ship_are_not_a_first_battle() -> None:
     assert not _confirmed_unplayed({"pvp": {"battles": 0}, "rank_solo": {"battles": 12}})
 
 
+def test_a_player_found_to_be_hidden_later_keeps_no_ranked_record() -> None:
+    late = _player("enemy", **_ranked_record([{"ship_id": SHIP, "rank_solo": _bucket(50, 30, 40_000)}], SHIP))
+    assert serialize_player_for_client(late)["ranked_battles"] == 50
+    polled = {**late, "hidden_profile": True}  # the post-game poll only sets the flag
+    _apply_account_info(late, {"hidden_profile": True}, now=NOW, unsupported_mode=False)
+    for p in (late, polled):
+        sent = serialize_player_for_client(p)
+        assert not [k for k in sent if k.startswith("ranked_")] and sent["strength"] is None
+
+
+def test_missing_ranked_statistics_are_unknown_not_zero() -> None:
+    partial = {"ship_id": SHIP, "rank_solo": {"battles": 800}}
+    full = {"ship_id": OTHER, "rank_solo": _bucket(100, 55, 90_000)}
+    broken = _ranked_record([partial], SHIP)
+    assert set(broken.values()) == {None}
+    assert player_strength(_player("friendly", **broken)) == player_strength(_player("friendly"))
+    mixed = _ranked_record([partial, full], SHIP)
+    assert (mixed["ranked_battles"], mixed["ranked_wr"], mixed["ranked_ship_battles"]) == (100, 55.0, None)
+    assert set(_ranked_record([{"ship_id": SHIP, "pvp": _bucket(5, 2, 1)}], SHIP).values()) == {None}
+    # Loaded, but never taken into ranked: a real zero.
+    assert _ranked_record([full, {"ship_id": SHIP, "rank_solo": None}], SHIP)["ranked_ship_battles"] == 0
+
+
 def _bucket(battles: int, wins: int, damage: int) -> dict[str, int]:
     return {
         "battles": battles, "wins": wins, "survived_battles": battles // 3, "damage_dealt": battles * damage,
@@ -165,8 +195,12 @@ def _bucket(battles: int, wins: int, damage: int) -> dict[str, int]:
 
 
 @pytest.mark.asyncio
-async def test_ranked_battle_from_start_to_result(tmp_path: Path) -> None:
-    """7v7 where the player only ever took this ship into ranked: roster, forecast, then the result."""
+@pytest.mark.parametrize("ranked_loaded", [True, False])
+async def test_ranked_battle_from_start_to_result(tmp_path: Path, ranked_loaded: bool) -> None:
+    """7v7 where the player only ever took this ship into ranked: roster, forecast, then the result.
+
+    When the ranked statistics are missing at the start, the first later answer must not count as one battle.
+    """
     dbm = DatabaseManager(tmp_path / "ranked.db").open()
     repo, accounts = Repository(dbm), AccountsRepository(dbm)
     wg = WGApiClient("test_key", rate_per_sec=500.0)
@@ -187,6 +221,8 @@ async def test_ranked_battle_from_start_to_result(tmp_path: Path) -> None:
             {"ship_id": SHIP, "pvp": _bucket(0, 0, 0), "rank_solo": ranked},
             {"ship_id": OTHER, "pvp": _bucket(3000, 1530, 95_000), "rank_solo": _bucket(100, 50, 90_000)},
         ]
+        if not over and not ranked_loaded:
+            data = [{k: v for k, v in e.items() if k != "rank_solo"} for e in data]
         return httpx.Response(200, json={"status": "ok", "data": {str(aid): data}})
 
     def info(req: httpx.Request) -> httpx.Response:
@@ -225,6 +261,15 @@ async def test_ranked_battle_from_start_to_result(tmp_path: Path) -> None:
 
             loaded = serialize_match_for_client(accounts.get_live_match_for_owner(match["id"], owner.id))
             me = next(p for p in loaded["players"] if p["is_self"])
+            if not ranked_loaded:
+                assert me["ranked_battles"] is None
+                assert loaded["summary"]["win_estimate"]["win_probability"] == pytest.approx(0.5, abs=0.01)
+                over = True
+                await radar.process_postgame_poll(match["id"], attempt=0, lang="zh")
+                final = accounts.get_live_match_for_owner(match["id"], owner.id)
+                assert {p["post_status"] for p in final["players"]} == {"unresolved", "hidden"}
+                assert not accounts.get_player_match_scores("na", 1000, mode="rank_solo")
+                return
             assert (me["ranked_battles"], me["ranked_wr"]) == (300, 54.0)
             assert (me["ranked_ship_battles"], me["ranked_ship_wr"], me["ranked_ship_avg_damage"]) == (200, 56.0, 50_000)
             assert me["ship_battles"] == 0  # random battles only
