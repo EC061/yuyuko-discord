@@ -3,7 +3,7 @@ import { Crosshair, Lock } from "lucide-react";
 import { listenMini } from "../lib/bridge";
 import { eventText } from "../lib/liveWin";
 import { applyTheme, loadThemePrefs } from "../lib/themes";
-import { formatSigned, outlookBand } from "../lib/winEstimate";
+import { formatSwing, outlookBand } from "../lib/winEstimate";
 import type { MiniPayload } from "../types/live";
 import { eventColor, goalText } from "./LiveBattleCard";
 
@@ -33,7 +33,7 @@ export function MiniPanel({ payload }: { payload: MiniPayload | null }) {
         <div key={t.name} className="flex items-center gap-1.5 rounded border border-[var(--border-color)] px-2 py-0.5 text-[13px] font-semibold pointer-events-none">
           <Crosshair className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate flex-1">{t.ship}</span>
-          <span className="num">{formatSigned(t.swing, 1)}%</span>
+          <span className="num whitespace-nowrap">{formatSwing(t.swing, payload.lang)}</span>
         </div>
       ))}
       {goal && (
@@ -47,7 +47,7 @@ export function MiniPanel({ payload }: { payload: MiniPayload | null }) {
       {payload.event && (
         <div className="px-2 text-[12px] font-semibold flex justify-between gap-2 pointer-events-none" style={{ color: eventColor(payload.event) }}>
           <span className="truncate">{eventText(payload.event, payload.lang)}</span>
-          {payload.event.swing !== 0 && <span className="num">{formatSigned(payload.event.swing, 1)}%</span>}
+          {payload.event.swing !== 0 && <span className="num whitespace-nowrap">{formatSwing(payload.event.swing, payload.lang)}</span>}
         </div>
       )}
     </div>

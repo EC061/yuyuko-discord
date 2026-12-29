@@ -43,6 +43,9 @@ export function formatSigned(value: number, digits = 0): string {
   return `${rounded > 0 ? "+" : "−"}${Math.abs(rounded).toFixed(digits)}`;
 }
 
+/** Change of a win chance in percentage points: "+3.5%" in Chinese, "+3.5 pp" in English. */
+export const formatSwing = (value: number, lang: Lang): string => `${formatSigned(value, 1)}${lang === "zh" ? "%" : " pp"}`;
+
 /** Damage goal: "38.8万" in Chinese, "388k" in English. */
 export function formatDamageGoal(value: number, lang: Lang): string {
   if (lang === "zh") {

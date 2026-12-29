@@ -24,7 +24,7 @@ import { loadLivePref, saveLivePref, useLiveBattle } from "./lib/useLiveBattle";
 import { useMiniWindow } from "./lib/useMiniWindow";
 import { PlayerNotesProvider } from "./lib/playerNotes";
 import { NotebookView } from "./components/NotebookView";
-import { RecapView } from "./components/RecapView";
+import { RecapView, type RecapPlace } from "./components/RecapView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
 import { FestiveView } from "./components/festive/FestiveView";
 import { PostGameView } from "./components/PostGameView";
@@ -241,11 +241,13 @@ export const App: React.FC = () => {
     saveAutoScanReplayPref(enabled);
   }, []);
 
+  /** Kept here so that opening a battle from the recap and coming back returns to the same day. */
+  const [recapPlace, setRecapPlace] = useState<RecapPlace>({ days: 7, date: null });
   const [liveEnabled, setLiveEnabled] = useState<boolean>(() => loadLivePref());
   const live = useLiveBattle(liveEnabled, pathStatus.valid ? pathStatus.path : null, liveMatch, lang);
 
-  // Without an account there is no radar, so nothing could control the overlay.
-  const mini = useMiniWindow(liveEnabled && !!account, { lang, view: live?.view ?? null, event: live?.events[0] ?? null });
+  // Without an approved account there is no radar, so nothing could control the overlay.
+  const mini = useMiniWindow(liveEnabled && !!account?.is_approved, { lang, view: live?.view ?? null, event: live?.events[0] ?? null });
 
   const handleChangeLive = useCallback((enabled: boolean) => {
     setLiveEnabled(enabled);
@@ -1164,6 +1166,8 @@ export const App: React.FC = () => {
             <RecapView
               key={account.id}
               lang={lang}
+              place={recapPlace}
+              onChangePlace={setRecapPlace}
               onOpenMatch={(id) => {
                 setTab("postgame");
                 void handleSelectHistoryMatch(id);

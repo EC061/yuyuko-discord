@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
 import { battleCurve, clockText, eventText } from "../lib/liveWin";
-import { formatSigned } from "../lib/winEstimate";
+import { formatSwing } from "../lib/winEstimate";
 import type { Lang, LiveMatch } from "../types";
 import { eventColor } from "./LiveBattleCard";
 import { WinCurve } from "./WinCurve";
@@ -30,7 +30,7 @@ export function BattleCurveCard({ match, lang }: { match: LiveMatch; lang: Lang 
               <span className="num text-[var(--text-secondary)]">{clockText(e.clock)}</span>
               <span className="w-1.5 h-1.5 rounded-full shrink-0 self-center" style={{ background: eventColor(e) }} />
               <span className="truncate flex-1">{eventText(e, lang)}</span>
-              <span className="num font-semibold">{formatSigned(e.swing, 1)}%</span>
+              <span className="num font-semibold whitespace-nowrap">{formatSwing(e.swing, lang)}</span>
             </li>
           ))}
         </ol>

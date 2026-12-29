@@ -179,7 +179,7 @@ async fn open_mini_window(app: AppHandle) -> Result<(), String> {
     }
     let generation = Arc::new(AtomicU64::new(0));
     window.on_window_event(move |event| match event {
-        WindowEvent::Moved(_) | WindowEvent::Resized(_) => schedule_geometry_flush(&app, &generation),
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => schedule_geometry_flush(&app, MINI_LABEL, &generation),
         WindowEvent::Destroyed => {
             let _ = app.emit_to("main", MINI_CLOSED_EVENT, ());
         }
@@ -248,7 +248,8 @@ fn window_state_flags() -> StateFlags {
 /// so every relaunch reopens where the window last was.
 const GEOMETRY_FLUSH_DELAY: Duration = Duration::from_millis(750);
 
-fn schedule_geometry_flush(app: &AppHandle, generation: &Arc<AtomicU64>) {
+/// `moved` is the label of the window that was moved or resized.
+fn schedule_geometry_flush(app: &AppHandle, moved: &'static str, generation: &Arc<AtomicU64>) {
     let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
     let generation = generation.clone();
     let app = app.clone();
@@ -262,8 +263,11 @@ fn schedule_geometry_flush(app: &AppHandle, generation: &Arc<AtomicU64>) {
         let main = app.clone();
         let _ = app.run_on_main_thread(move || {
             let Some(window) = main.get_webview_window("main") else { return };
-            // Never persist the hidden pre-reveal window or a minimized one (its position is off-screen).
-            if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+            // Never persist the hidden pre-reveal main window, or a move that was really a minimize. (The
+            // plugin keeps the last real position of other minimized windows, such as the main window
+            // behind the game while the overlay is dragged into place.)
+            let minimized = main.get_webview_window(moved).is_none_or(|w| w.is_minimized().unwrap_or(true));
+            if !window.is_visible().unwrap_or(false) || minimized {
                 return;
             }
             if let Err(e) = main.save_window_state(window_state_flags()) {
@@ -353,7 +357,7 @@ pub fn run() {
                 let handle = app.handle().clone();
                 window.on_window_event(move |event| {
                     if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
-                        schedule_geometry_flush(&handle, &generation);
+                        schedule_geometry_flush(&handle, "main", &generation);
                     }
                     // The overlay has nothing to show without the main window, and would keep the app running.
                     if matches!(event, WindowEvent::Destroyed) {

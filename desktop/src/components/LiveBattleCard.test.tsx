@@ -42,7 +42,7 @@ describe("live battle card", () => {
     const goal = (over: Partial<DamageGoal>) => goalText({ ...(view.goal as DamageGoal), ...over }, "en");
     expect(goal({})).toEqual({ label: "Damage for 50/50", value: "52k / 98k", progress: 52 / 98 });
     expect(goal({ target: 0.75 }).label).toBe("Damage for 75%");
-    expect(goal({ state: "secure", total: null })).toEqual({ label: "Well ahead", value: "52k", progress: 1 });
+    expect(goal({ state: "secure", total: null })).toEqual({ label: "Already ahead", value: "52k", progress: 1 });
     expect(goal({ state: "out_of_reach", total: null }).value).toBe("Beyond solo carry");
     expect(goal({ dealt: 0, total: 0 }).progress).toBe(1);
   });
@@ -54,7 +54,7 @@ describe("mini overlay", () => {
     expect(screen.getByText("等待对局")).toBeTruthy();
     rerender(<MiniPanel payload={{ lang: "en", view, event, locked: true }} />);
     const text = screen.getByTestId("mini-panel").textContent;
-    for (const part of ["46%", "Coin flip", "8:9", "亚特兰大+7.4%", "52k / 98k", "sunk−9.3%"]) expect(text).toContain(part);
+    for (const part of ["46%", "Coin flip", "8:9", "亚特兰大+7.4 pp", "52k / 98k", "sunk−9.3 pp"]) expect(text).toContain(part);
     expect(screen.getByLabelText("Locked")).toBeTruthy();
   });
 
@@ -84,6 +84,9 @@ describe("battle curve", () => {
   it("draws the curve with its turning points, and nothing without sinkings", () => {
     const { rerender } = render(<BattleCurveCard match={match} lang="zh" />);
     expect(screen.getByTestId("battle-curve").textContent).toContain("1:40敌方 foe 沉没+50.0%");
+    // The mark spans the jump from 50% to 100%: half of the 64 units high chart.
+    const mark = screen.getByRole("img").querySelector("line:last-of-type");
+    expect([mark?.getAttribute("y1"), mark?.getAttribute("y2")]).toEqual(["32", "0"]);
     rerender(<BattleCurveCard match={{ ...match, sinkings: null }} lang="zh" />);
     expect(screen.queryByTestId("battle-curve")).toBeNull();
   });
