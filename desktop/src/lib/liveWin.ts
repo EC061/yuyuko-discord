@@ -154,7 +154,9 @@ export function damageGoal(ships: RatedShip[], dealt: number, chance: number, us
   const limit = (SOLO_LIMIT_SHIPS * enemies.reduce((t, s) => t + (s.max_hp ?? 0), 0)) / Math.max(1, enemies.length);
   const more = leastDamage(ships, target);
   if (more > limit) return { target, state: "out_of_reach", dealt, total: null };
-  return { target, state: "needed", dealt, total: Math.ceil((dealt + Math.min(left, usualLeft + more)) / 1000) * 1000 };
+  // Round first, so that the goal stays possible.
+  const total = Math.min(dealt + left, Math.ceil((dealt + usualLeft + more) / 1000) * 1000);
+  return { target, state: "needed", dealt, total };
 }
 
 export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang): LiveView {

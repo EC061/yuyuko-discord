@@ -128,6 +128,31 @@ describe("live win chance", () => {
     expect(liveView(behind, [me], "zh").goal?.total).toBeGreaterThan(10_000 + usual);
   });
 
+  it("never asks for more damage than the enemy has left, in any battle state", () => {
+    let seed = 7;
+    const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647; // same states on every run
+    let needed = 0;
+    for (let n = 0; n < 400; n++) {
+      const side = (letter: string, relation: number) =>
+        Array.from({ length: 1 + Math.floor(random() * 6) }, (_, i) => {
+          const max_hp = 12_000 + Math.round(random() * 90_000);
+          return ship(`${letter}${i}`, relation && !i && letter === "a" ? 0 : relation, { max_hp, hp: Math.ceil(random() * max_hp) });
+        });
+      const players = [...side("a", 1), ...side("e", 2)];
+      const b: LiveBattle = { ...battle(300, {}, Math.round(random() * 90_000)), players };
+      const known = players.map((s) => player(s.name, random() - 0.5));
+      const view = liveView(b, known, "zh");
+      if (view.goal?.state !== "needed") continue;
+      needed += 1;
+      const left = players.filter((s) => s.relation === 2).reduce((t, s) => t + (s.hp ?? 0), 0);
+      expect(view.goal.total).toBeLessThanOrEqual(b.own.dealt + left);
+      expect(view.goal.total).toBeGreaterThan(b.own.dealt);
+    }
+    expect(needed).toBeGreaterThan(100);
+    const last = { ...battle(300, {}, 7_000), players: [ship("me", 0), ship("e1", 2, { hp: 49_100 })] };
+    expect(liveView(last, [], "zh").goal?.total).toBe(56_100);
+  });
+
   it("still ranks targets when the win chance is at its limit", () => {
     const hopeless = battle(600, { a1: sunk(1), a2: sunk(2), a3: sunk(3) });
     const players = [player("me", -3), player("e2", 0.2), player("e4", 0.5)];
