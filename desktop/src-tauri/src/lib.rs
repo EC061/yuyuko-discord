@@ -1,4 +1,6 @@
 mod auth_vault;
+mod live_battle;
+mod pickle_lite;
 mod replay_results;
 mod replay_scan;
 mod replay_timeline;
@@ -16,6 +18,9 @@ use wows::{
     auto_detect_wows_dir, inspect_wows_dir, read_arena_file_with_retry, read_replay_header_file,
     reject_unc_or_device_path, validate_replay_path, ParsedArenaInfo, ReplayWatcherState, WowsPathStatus,
 };
+
+#[derive(Default)]
+struct LiveBattleTail(Arc<std::sync::Mutex<live_battle::LiveTail>>);
 
 #[tauri::command]
 async fn get_server_url(vault: State<'_, AuthVault>) -> Result<String, String> {
@@ -118,6 +123,76 @@ async fn read_current_arena(game_dir: String) -> Result<Option<ParsedArenaInfo>,
     })
     .await
     .map_err(|e| format!("Task join failed: {e}"))?
+}
+
+/// Live state of the battle in progress (`None` = no battle, or nothing readable yet).
+#[tauri::command]
+async fn read_live_battle(
+    game_dir: String,
+    tail: State<'_, LiveBattleTail>,
+) -> Result<Option<live_battle::LiveBattle>, String> {
+    reject_unc_or_device_path(&game_dir)?;
+    let tail = tail.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let dir = PathBuf::from(&game_dir);
+        if !inspect_wows_dir(&dir, "live").valid {
+            return Err("Selected folder is not a valid World of Warships installation directory".to_string());
+        }
+        let Some(arena_file) = wows::find_existing_arena_info(&dir.join("replays")) else { return Ok(None) };
+        let vehicles = live_vehicles(read_arena_file_with_retry(&arena_file)?);
+        let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+        tail.poll(&arena_file.with_file_name("temp.wowsreplay"), vehicles)
+    })
+    .await
+    .map_err(|e| format!("Task join failed: {e}"))?
+}
+
+const MINI_LABEL: &str = "mini";
+
+/// Small always-on-top overlay. It only draws what the main window sends it.
+#[tauri::command]
+async fn open_mini_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(MINI_LABEL) {
+        return window.show().map_err(|e| format!("Failed to show the overlay: {e}"));
+    }
+    tauri::WebviewWindowBuilder::new(&app, MINI_LABEL, tauri::WebviewUrl::App("index.html?view=mini".into()))
+        .title("水表警察 · Mini")
+        .inner_size(280.0, 196.0)
+        .min_inner_size(220.0, 120.0)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(false)
+        .build()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open the overlay: {e}"))
+}
+
+#[tauri::command]
+async fn close_mini_window(app: AppHandle) -> Result<(), String> {
+    match app.get_webview_window(MINI_LABEL) {
+        Some(window) => window.close().map_err(|e| format!("Failed to close the overlay: {e}")),
+        None => Ok(()),
+    }
+}
+
+/// While locked, clicks go through the overlay to the game. It is unlocked from the main window.
+#[tauri::command]
+async fn set_mini_locked(app: AppHandle, locked: bool) -> Result<(), String> {
+    match app.get_webview_window(MINI_LABEL) {
+        Some(window) => {
+            window.set_ignore_cursor_events(locked).map_err(|e| format!("Failed to lock the overlay: {e}"))
+        }
+        None => Ok(()),
+    }
+}
+
+fn live_vehicles(arena: ParsedArenaInfo) -> Vec<live_battle::ArenaVehicle> {
+    arena
+        .vehicles
+        .into_iter()
+        .map(|v| live_battle::ArenaVehicle { name: v.name, ship_id: v.ship_id as i64, relation: v.relation as i64 })
+        .collect()
 }
 
 #[tauri::command]
@@ -248,6 +323,12 @@ pub fn run() {
                     if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
                         schedule_geometry_flush(&handle, &generation);
                     }
+                    // The overlay has nothing to show without the main window, and would keep the app running.
+                    if matches!(event, WindowEvent::Destroyed) {
+                        if let Some(mini) = handle.get_webview_window(MINI_LABEL) {
+                            let _ = mini.close();
+                        }
+                    }
                 });
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(REVEAL_FALLBACK).await;
@@ -261,6 +342,7 @@ pub fn run() {
         })
         .manage(AuthVault::new())
         .manage(ReplayWatcherState::default())
+        .manage(LiveBattleTail::default())
         .invoke_handler(tauri::generate_handler![
             get_server_url,
             set_server_url,
@@ -275,6 +357,10 @@ pub fn run() {
             start_wows_watcher,
             stop_wows_watcher,
             read_current_arena,
+            read_live_battle,
+            open_mini_window,
+            close_mini_window,
+            set_mini_locked,
             parse_replay_file,
             read_replay_battle_results,
             scan_replay_for_match,

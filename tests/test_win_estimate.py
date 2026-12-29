@@ -9,6 +9,7 @@ from wows_bot.services.radar import (
     _build_match_summary,
     _confirmed_unplayed,
     match_summary_for_client,
+    serialize_player_for_client,
 )
 from wows_bot.services.rating import predict_player_rating, summarize_teams_and_briefing
 from wows_bot.services.win_estimate import estimate_match, player_strength
@@ -185,3 +186,9 @@ def test_pr_of_a_hidden_player_does_not_change_the_forecast() -> None:
     before = _estimate(players)
     players[-1]["account_pr"] = 2400
     assert _estimate(players) == before
+
+
+def test_clients_get_each_players_strength_but_not_a_hidden_one() -> None:
+    known = _player("enemy", wr=56.0, pr=1800)
+    assert serialize_player_for_client(known)["strength"] == pytest.approx(player_strength(known), abs=1e-4)
+    assert serialize_player_for_client({**known, "hidden_profile": True})["strength"] is None

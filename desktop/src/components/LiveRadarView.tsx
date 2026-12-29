@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
 import { noteTooltip, tagLabel, usePlayerNotes } from "../lib/playerNotes";
+import type { LiveState } from "../lib/useLiveBattle";
+import { LiveBattleCard, type LiveBattleCardProps } from "./LiveBattleCard";
 import { WinEstimateCard } from "./WinEstimateCard";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { describeExpectedSource, isExpectedFallback, usePrFocus } from "./SignalQualityBadge";
@@ -66,6 +68,9 @@ interface Props {
   onChangeRealm: (r: Realm) => void;
   onRefresh: () => void;
   onOpenReplay: () => void;
+  /** Battle in progress; replaces the pre-match forecast while present. */
+  live?: LiveState | null;
+  mini?: LiveBattleCardProps["mini"];
 }
 
 const EDGE_LABELS: Record<string, { zh: string; en: string; color: string }> = {
@@ -215,6 +220,8 @@ export const LiveRadarView: React.FC<Props> = ({
   onChangeRealm,
   onRefresh,
   onOpenReplay,
+  live,
+  mini,
 }) => {
   const zh = lang === "zh";
   const captureRef = useRef<HTMLDivElement>(null);
@@ -680,16 +687,17 @@ export const LiveRadarView: React.FC<Props> = ({
   const es = match?.summary.enemy;
   const diff = match?.summary.rating_diff ?? 0;
   const estimate = usableEstimate(match?.summary.win_estimate);
-  const outlook = estimate ? outlookBand(estimate.win_probability, lang) : null;
+  const chance = live?.view.winProbability ?? estimate?.win_probability;
+  const outlook = estimate && chance !== undefined ? outlookBand(chance, lang) : null;
   // Without an estimate, a rating gap only means something once both teams have rated players.
   const stillLoading = (match?.players || []).some((p) => !p.hidden_profile && p.predicted_tier === "pending");
   const ratingsLoaded = !stillLoading && fs?.avg_predicted_rating != null && es?.avg_predicted_rating != null;
-  const meter = estimate && outlook
+  const meter = outlook && chance !== undefined
     ? {
         label: outlook.label,
-        value: `${Math.round(estimate.win_probability * 100)}%`,
+        value: `${Math.round(chance * 100)}%`,
         color: outlook.side === "even" ? "var(--text-secondary)" : `var(--${outlook.side})`,
-        pct: estimate.win_probability * 100,
+        pct: chance * 100,
       }
     : ratingsLoaded
       ? {
@@ -969,7 +977,11 @@ export const LiveRadarView: React.FC<Props> = ({
 
         {/* Right Analytics Sidebar */}
         <div className="flex flex-col gap-2 min-h-0 overflow-y-auto">
-          {estimate && <WinEstimateCard estimate={estimate} lang={lang} />}
+          {live ? (
+            <LiveBattleCard live={live} lang={lang} mini={mini} />
+          ) : (
+            estimate && <WinEstimateCard estimate={estimate} lang={lang} />
+          )}
 
           {/* Chart 1: Sorted Comparison */}
           <div className="card p-2.5 flex-[3] min-h-[110px] flex flex-col overflow-hidden">

@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
+import { loadLivePref, saveLivePref, useLiveBattle } from "./lib/useLiveBattle";
 import { PlayerNotesProvider } from "./lib/playerNotes";
 import { NotebookView } from "./components/NotebookView";
 import { RecapView } from "./components/RecapView";
@@ -66,7 +67,11 @@ import {
   parseReplayFile,
   pickDirectoryDialog,
   pickReplayFileDialog,
+  closeMiniWindow,
+  openMiniWindow,
   readCurrentArena,
+  sendToMini,
+  setMiniLocked,
   restoreSession,
   startWowsWatcher,
   stopWowsWatcher,
@@ -237,6 +242,46 @@ export const App: React.FC = () => {
   const handleChangeAutoScanReplay = useCallback((enabled: boolean) => {
     setAutoScanReplay(enabled);
     saveAutoScanReplayPref(enabled);
+  }, []);
+
+  const [liveEnabled, setLiveEnabled] = useState<boolean>(() => loadLivePref());
+  const [miniOpen, setMiniOpen] = useState(false);
+  const [miniLocked, setMiniLockedState] = useState(false);
+  const live = useLiveBattle(liveEnabled, pathStatus.valid ? pathStatus.path : null, liveMatch, lang);
+
+  useEffect(() => {
+    if (!miniOpen) return;
+    void sendToMini({ lang, view: live?.view ?? null, event: live?.events[0] ?? null, locked: miniLocked }).catch(() => undefined);
+  }, [miniOpen, miniLocked, live, lang]);
+
+  const toggleMini = useCallback(async () => {
+    try {
+      if (miniOpen) await closeMiniWindow();
+      else await openMiniWindow();
+      setMiniLockedState(false);
+      setMiniOpen(!miniOpen);
+    } catch (e) {
+      console.warn("Failed to toggle the overlay", e);
+    }
+  }, [miniOpen]);
+
+  const toggleMiniLock = useCallback(async () => {
+    try {
+      await setMiniLocked(!miniLocked);
+      setMiniLockedState(!miniLocked);
+    } catch (e) {
+      console.warn("Failed to lock the overlay", e);
+    }
+  }, [miniLocked]);
+
+  const handleChangeLive = useCallback((enabled: boolean) => {
+    setLiveEnabled(enabled);
+    saveLivePref(enabled);
+    if (!enabled) {
+      setMiniOpen(false);
+      setMiniLockedState(false);
+      void closeMiniWindow().catch(() => undefined);
+    }
   }, []);
 
   const pushLog = useCallback((message: string) => {
@@ -1105,6 +1150,12 @@ export const App: React.FC = () => {
               onChangeRealm={setRealm}
               onRefresh={handleRefreshRadar}
               onOpenReplay={handleOpenReplay}
+              live={live}
+              mini={
+                isTauriRuntime()
+                  ? { open: miniOpen, locked: miniLocked, onToggle: () => void toggleMini(), onToggleLock: () => void toggleMiniLock() }
+                  : undefined
+              }
             />
           )}
           {tab === "postgame" && (
@@ -1183,6 +1234,8 @@ export const App: React.FC = () => {
               wgAuthEventSeq={wgAuthEventSeq}
               autoScanReplay={autoScanReplay}
               onChangeAutoScanReplay={handleChangeAutoScanReplay}
+              liveBattle={liveEnabled}
+              onChangeLiveBattle={isTauriRuntime() ? handleChangeLive : undefined}
             />
           )}
           {tab === "admin" && account.is_admin && (

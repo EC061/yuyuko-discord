@@ -148,6 +148,15 @@ When `WORKERS_ENABLED=true`, `WorkerRunner` supervises:
    - Updates `ship_population_baselines`, computes team summaries and highlights, marks the match `post_pending`, publishes `radar.completed`, and enqueues the first `poll_postgame` job on `wows_postgame` (180 s initial delay).
    - Adds a pre-match `win_estimate` to the team summary for random battles (`services/win_estimate.py`): win chance, matchmaking score, own contribution, and a damage goal. It comes from career win rate and PR only, fitted on 124 distinct production battles from five accounts (2026-11-29 to 2026-12-26), is marked preliminary until PR loads, and is frozen as soon as the battle has any result. Matches stored before this field existed get it when they are read.
 
+#### Live battle (opt-in, desktop only)
+
+While a battle runs, the game appends plain packets to `replays/temp.wowsreplay`, next to `tempArenaInfo.json`. When **Settings → Live Battle** is on, `useLiveBattle.ts` calls the `read_live_battle` command once a second. `live_battle.rs` reads only the bytes added since the last call and keeps the state of the battle: ships afloat, last known health, who sank whom, divisions, and own damage. It never touches the game process, and knows nothing the client was not sent.
+
+- **No build-specific numbers.** Packet method and property ids change with every game update, so events are recognised by shape and checked against the roster. If the format stops matching, the live view stays empty instead of guessing.
+- **Win chance** (`liveWin.ts`) combines the pre-match strengths of the ships still afloat with the difference in ships afloat. It was fitted on 74 production battles with kill timelines: 82% of snapshots pick the winner, against 70% for the pre-match forecast. Health only scales a ship's worth by a fixed judgement, and capture points are not used yet.
+- **Mini overlay** is a second always-on-top window (`mini` capability) that draws what the main window sends it. Locking it lets clicks through to the game.
+- **After the battle**, `GET /radar/matches/{id}` includes `sinkings` from the stored replay, and the post-game view draws the same model as a curve with turning points.
+
 ### 2. Post-Game Resolution (WG API Polling vs. Replay Upload)
 
 Matches can resolve through two complementary paths:

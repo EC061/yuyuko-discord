@@ -207,6 +207,8 @@ export interface RadarPlayer {
   account_pr: number | null;
   account_ship_norm_pr?: number | null;
   weighted_wr: number | null;
+  /** Fitted strength on the logit(win rate) scale, 0 = average; null when hidden or unknown. */
+  strength?: number | null;
   stats_status?: "ok" | "unavailable" | "retrying" | null;
   stats_retry_at?: number | null;
   ship_battles: number | null;
@@ -529,6 +531,8 @@ export interface LiveMatch {
     win_estimate?: WinEstimate | null;
   };
   players: RadarPlayer[];
+  /** Match detail only: who sank when, from the replay. Null or absent when unknown. */
+  sinkings?: Array<{ t: number; victim_account_id: number | null; killer_account_id: number | null }> | null;
 }
 
 export interface MatchSummaryItem {

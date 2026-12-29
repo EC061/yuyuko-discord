@@ -49,7 +49,7 @@ from wows_bot.services.replay_results import (
     verify_results_xp_multiplier,
 )
 from wows_bot.services.stats_builder import extract_mode_bucket, summarize_ship_normalized_pr
-from wows_bot.services.win_estimate import estimate_match
+from wows_bot.services.win_estimate import estimate_match, player_strength
 
 _BOT_NAME_RE = re.compile(r"^:[^:]+:$")
 
@@ -303,6 +303,8 @@ def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
         and not (is_enemy and k in ("earned_xp", "earned_credits"))
         and not ((is_enemy or not is_self) and k in _SELF_ONLY_EARNING_KEYS)
     }
+    strength = player_strength(p)
+    out["strength"] = None if strength is None else round(strength, 4)
     bd = out.get("earned_breakdown")
     if isinstance(bd, dict):
         sources = [

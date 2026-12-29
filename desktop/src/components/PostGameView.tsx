@@ -42,6 +42,7 @@ import {
   type BoardDensity,
 } from "../lib/postgameLayout";
 import { SquadSpotlight, TagPill, type SummaryReadySignal } from "./PostGameSpotlight";
+import { BattleCurveCard } from "./BattleCurveCard";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { usePrFocus } from "./SignalQualityBadge";
 import {
@@ -1202,6 +1203,8 @@ export const PostGameView: React.FC<Props> = ({
                 onRegenerateFromReplay={onRegenerateFromReplay}
                 regenState={replayRegenStates?.[match.id]}
               />
+
+              <BattleCurveCard match={match} lang={lang} />
 
               <SquadSpotlight
                 players={spotlightPlayers}

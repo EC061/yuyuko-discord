@@ -1,8 +1,12 @@
 import React, { useEffect } from "react";
 import { LiveRadarView } from "../components/LiveRadarView";
+import { MiniPanel } from "../components/MiniView";
+import { liveEvents, liveView } from "../lib/liveWin";
 import { PlayerNotesProvider } from "../lib/playerNotes";
 import { applyTheme, type ThemeId } from "../lib/themes";
+import type { LiveState } from "../lib/useLiveBattle";
 import type { Lang, LiveMatch, RadarPlayer, WinEstimate } from "../types";
+import type { LiveBattle } from "../types/live";
 
 const SHIPS: Array<[string, string, string]> = [
   ["AirCarrier", "白龙", "Hakuryu"], ["Battleship", "大和", "Yamato"], ["Battleship", "蒙大拿", "Montana"],
@@ -62,7 +66,32 @@ function buildMatch(estimate: WinEstimate | null): LiveMatch {
 
 const noop = () => undefined;
 
-/** Dev-only: `?fixture=radar&room=bad|even|good|early|none&lang=en&mode=dark&theme=sakura`. */
+/**
+ * Real data for screenshots: a script can set `window.__FIXTURE__` before the page loads, with a match from
+ * the API and, for a battle in progress, the states the live decoder produced up to that moment.
+ */
+interface InjectedFixture {
+  match: LiveMatch;
+  states?: LiveBattle[];
+}
+
+function liveStateFrom({ match, states }: InjectedFixture, lang: Lang): LiveState | null {
+  if (!states?.length) return null;
+  let events: LiveState["events"] = [];
+  states.slice(1).forEach((b, i) => {
+    events = [...liveEvents(states[i], b, match.players, lang), ...events];
+  });
+  return {
+    view: liveView(states[states.length - 1], match.players, lang),
+    events,
+    curve: states.map((b) => ({ clock: b.clock, winProbability: liveView(b, match.players, lang).winProbability })),
+  };
+}
+
+/**
+ * Dev-only: `?fixture=radar&room=bad|even|good|early|none&lang=en&mode=dark&theme=sakura`.
+ * `&show=mini` draws the overlay instead of the radar.
+ */
 export const RadarFixture: React.FC = () => {
   const params = new URLSearchParams(window.location.search);
   const lang: Lang = params.get("lang") === "en" ? "en" : "zh";
@@ -71,6 +100,11 @@ export const RadarFixture: React.FC = () => {
   useEffect(() => {
     applyTheme({ theme, mode });
   }, [theme, mode]);
+  const injected = (window as unknown as { __FIXTURE__?: InjectedFixture }).__FIXTURE__;
+  const live = injected ? liveStateFrom(injected, lang) : null;
+  if (params.get("show") === "mini") {
+    return <MiniPanel payload={{ lang, view: live?.view ?? null, event: live?.events[0] ?? null, locked: true }} />;
+  }
   return (
     <div className="h-screen flex overflow-hidden bg-[var(--bg-app)]">
       <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)]" />
@@ -78,7 +112,9 @@ export const RadarFixture: React.FC = () => {
         <PlayerNotesProvider>
         <LiveRadarView
           lang={lang}
-          match={buildMatch(ESTIMATES[params.get("room") || "bad"] ?? null)}
+          match={injected?.match ?? buildMatch(ESTIMATES[params.get("room") || "bad"] ?? null)}
+          live={live}
+          mini={{ open: true, locked: false, onToggle: noop, onToggleLock: noop }}
           pathStatus={{
             path: "C:/Games/World_of_Warships", valid: true, replays_dir: null, replays_enabled: true,
             detected_realm: "asia", source: "saved", error: null, missing_items: [], suggested_path: null,
