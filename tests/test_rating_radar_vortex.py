@@ -214,7 +214,7 @@ def test_rating_engine_anchors_missing_expected_premium_xp_invariance_and_dead_z
     assert summary["friendly"]["observed_count"] == 1
     assert summary["friendly"]["hidden_count"] == 1
     assert summary["friendly"]["avg_predicted_rating"] == 7.6
-    assert summary["friendly"]["imputed_predicted_rating"] == 6.3
+    assert summary["friendly"]["imputed_predicted_rating"] == 6.15  # hidden profiles count as 4.7
     assert "萨摩" in summary["briefing_zh"]
     assert "岛风" in summary["briefing_zh"]
     assert "缅因" in summary["briefing_zh"]

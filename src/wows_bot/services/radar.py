@@ -48,6 +48,7 @@ from wows_bot.services.replay_results import (
     verify_results_xp_multiplier,
 )
 from wows_bot.services.stats_builder import extract_mode_bucket, summarize_ship_normalized_pr
+from wows_bot.services.win_estimate import estimate_match
 
 _BOT_NAME_RE = re.compile(r"^:[^:]+:$")
 
@@ -226,6 +227,51 @@ def normalize_match_bucket(match_group: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _confirmed_unplayed(ship_entry: dict[str, Any] | None) -> bool:
+    """True when a loaded ship list shows no random battles in this ship (not when the count is missing)."""
+    if ship_entry is None:
+        return True
+    pvp = ship_entry.get("pvp")
+    return isinstance(pvp, dict) and pvp.get("battles") == 0
+
+
+def _has_any_result(match_doc: dict[str, Any], players: list[dict[str, Any]]) -> bool:
+    return (
+        match_doc.get("status") in ("completed", "partial")
+        or match_doc.get("outcome") in ("win", "loss", "draw")
+        or (match_doc.get("coverage") or {}).get("result_source") == "replay"
+        or any(p.get("post_source") for p in players)
+    )
+
+
+def _build_match_summary(
+    match_doc: dict[str, Any], players: list[dict[str, Any]], *, lang: str, finished: bool = False
+) -> dict[str, Any]:
+    """Team summary plus the pre-match win estimate.
+
+    Once a battle has any result, the stored estimate is kept as it was, even if it is preliminary
+    or None: results and later profile changes must not rewrite the forecast.
+    """
+    summary = summarize_teams_and_briefing(players, lang=lang)
+    previous = match_doc.get("summary") or {}
+    finished = finished or _has_any_result(match_doc, players)
+    if finished and "win_estimate" in previous:
+        summary["win_estimate"] = previous["win_estimate"]
+    else:
+        summary["win_estimate"] = estimate_match(players, match_group=str(match_doc.get("match_group") or ""))
+    return summary
+
+
+def match_summary_for_client(match_doc: dict[str, Any]) -> dict[str, Any]:
+    """Stored summary, with the win estimate filled in for matches saved before it existed."""
+    summary = dict(match_doc.get("summary") or {})
+    if "win_estimate" not in summary:
+        summary["win_estimate"] = estimate_match(
+            match_doc.get("players") or [], match_group=str(match_doc.get("match_group") or "")
+        )
+    return summary
+
+
 def _is_bot_name(name: str) -> bool:
     return bool(_BOT_NAME_RE.match(name.strip()))
 
@@ -279,6 +325,7 @@ def serialize_match_for_client(match_doc: dict[str, Any]) -> dict[str, Any]:
     return {
         **match_doc,
         "coverage": cov,
+        "summary": match_summary_for_client(match_doc),
         "players": [serialize_player_for_client(p) for p in match_doc.get("players") or []],
     }
 
@@ -1011,7 +1058,7 @@ class RadarService:
             "outcome": "unknown",
             "rating_model_version": RATING_V2_MODEL_VERSION,
             "coverage": _compute_coverage(players, unsupported_mode=unsupported_mode),
-            "summary": summarize_teams_and_briefing(players, lang=lang),
+            "summary": _build_match_summary({"match_group": match_group}, players, lang=lang),
             "players": players,
             "created_at": now,
             "updated_at": now,
@@ -1553,6 +1600,7 @@ class RadarService:
                     expected_map=expected_map,
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
+                    first_battle_in_ship=bool(pr_rows) and _confirmed_unplayed(active_ship_entry),
                 )
                 p["predicted_rating"] = pred["predicted_rating"]
                 p["predicted_tier"] = pred["tier_key"]
@@ -1911,7 +1959,7 @@ class RadarService:
             _finalize_retrying_players_if_terminal(latest)
             self_clan = next((p.get("clan_tag") for p in latest_players if p.get("is_self")), None)
             _apply_highlights(latest_players, self_clan)
-            latest["summary"] = summarize_teams_and_briefing(latest_players, lang=lang)
+            latest["summary"] = _build_match_summary(latest, latest_players, lang=lang)
             new_cov = _compute_coverage(latest_players, unsupported_mode=unsupported_mode and not has_replay)
             latest["coverage"] = _preserve_replay_coverage(new_cov, old_cov)
             if not has_replay and latest.get("status") not in ("completed", "partial"):
@@ -3421,7 +3469,7 @@ class RadarService:
                 _apply_highlights(latest_players, self_clan)
                 new_cov = _compute_coverage(latest_players, unsupported_mode=False)
                 latest["coverage"] = _preserve_replay_coverage(new_cov, old_cov)
-                latest["summary"] = summarize_teams_and_briefing(latest_players, lang=lang)
+                latest["summary"] = _build_match_summary(latest, latest_players, lang=lang, finished=True)
                 self.accounts.save_live_match(latest, tx=tx)
 
             is_terminal = latest.get("status") in ("completed", "partial") or latest_has_replay
@@ -3726,5 +3774,5 @@ def apply_replay_results(
             if key in old_cov:
                 cov[key] = old_cov[key]
     match_doc["coverage"] = cov
-    match_doc["summary"] = summarize_teams_and_briefing(players, lang=lang)
+    match_doc["summary"] = _build_match_summary(match_doc, players, lang=lang, finished=True)
     return meaningful_change

@@ -2,7 +2,7 @@
 import React from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { LiveMatch, RadarPlayer, WowsPathStatus } from "../types";
+import type { Lang, LiveMatch, RadarPlayer, WinEstimate, WowsPathStatus } from "../types";
 import { LiveRadarView } from "./LiveRadarView";
 
 afterEach(() => {
@@ -156,5 +156,74 @@ describe("LiveRadarView 下等马", () => {
     expect(chip.textContent).toContain("下等马");
     expect(chip.querySelector("svg")).not.toBeNull();
     expect(screen.getAllByText("Topfin")[0].className).not.toContain("danger");
+  });
+});
+
+describe("LiveRadarView win estimate", () => {
+  const estimate: WinEstimate = {
+    model_version: "we1", preliminary: false, win_probability: 0.08, room_score: -83, self_contribution: 3.5,
+    damage_state: "needed", damage_target: 0.5, damage_goal: 388_000, unknown_count: 2,
+  };
+  const view = (match: LiveMatch | null, lang: Lang = "zh") => (
+    <LiveRadarView lang={lang} match={match} pathStatus={validPath} pathNotice={null} watcherActive={true}
+      pathBusy={false} onPickWowsFolder={vi.fn()} onSelectWowsPath={vi.fn()} onDismissPathNotice={vi.fn()}
+      realm="na" logs={[]} busy={false} onChangeRealm={vi.fn()} onRefresh={vi.fn()} onOpenReplay={vi.fn()} />
+  );
+  const withEstimate = (win_estimate?: WinEstimate | null): LiveMatch => {
+    const match = makeMatch(0, 0);
+    return { ...match, summary: { ...match.summary, win_estimate } };
+  };
+
+  it("shows the forecast and drops the rating-gap label", () => {
+    const { container } = render(view(withEstimate(estimate)));
+    const card = screen.getByTestId("win-estimate-card").textContent;
+    for (const text of ["−83", "天崩", "8%", "大势已去", "+3.5", "五五开至少打", "38.8万", "2 人战绩未知"]) {
+      expect(card).toContain(text);
+    }
+    expect(screen.getByTestId("radar-summary-strip").textContent).toContain("8%");
+    expect(container.textContent).not.toContain("我方小优");
+  });
+
+  it("marks stage 1 as preliminary and updates when stats finish", () => {
+    const early = { ...estimate, preliminary: true, damage_state: "unavailable" as const, damage_goal: null };
+    const { rerender } = render(view(withEstimate(early), "en"));
+    expect(screen.getByTestId("win-estimate-card").textContent).toContain("Preliminary");
+    rerender(view(withEstimate(estimate), "en"));
+    expect(screen.getByTestId("win-estimate-card").textContent).not.toContain("Preliminary");
+    expect(screen.getByTestId("win-estimate-card").textContent).toContain("388k");
+  });
+
+  it.each([undefined, null])("keeps the rating gap when the estimate is %s", (value) => {
+    render(view(withEstimate(value)));
+    expect(screen.queryByTestId("win-estimate-card")).toBeNull();
+    expect(screen.getByTestId("radar-summary-strip").textContent).toContain("我方小优+0.32");
+  });
+
+  it("tells loading from missing data, and never calls either one even", () => {
+    const match = makeMatch(0, 0);
+    match.summary = {
+      ...match.summary, edge: "even", rating_diff: 0,
+      enemy: { ...match.summary.enemy, avg_predicted_rating: null },
+    };
+    const row = (predicted_tier: string, hidden_profile = false) =>
+      ({ team: "enemy", nickname: "x", ship_type: "Cruiser", ship_tier: 10, predicted_rating: null, account_wr: null, highlight_tags: [],
+        predicted_tier, hidden_profile }) as unknown as RadarPlayer;
+    const strip = () => screen.getByTestId("radar-summary-strip").textContent;
+    const { rerender } = render(view({ ...match, players: [row("pending")] }));
+    expect(strip()).toContain("加载中");
+    rerender(view({ ...match, players: [row("unavailable"), row("pending", true)] }));
+    expect(strip()).toContain("暂无数据");
+    expect(strip()).not.toContain("势均力敌");
+  });
+
+  it.each([null, undefined])("shows a dash when own contribution is %s", (self_contribution) => {
+    render(view(withEstimate({ ...estimate, self_contribution } as WinEstimate)));
+    expect(screen.getByTestId("win-estimate-card").textContent).toContain("我的胜率贡献-");
+  });
+
+  it("renders without a match", () => {
+    render(view(null));
+    expect(screen.queryByTestId("win-estimate-card")).toBeNull();
+    expect(screen.getByTestId("radar-summary-strip").textContent).toContain("等待对局");
   });
 });

@@ -12,6 +12,7 @@ import {
   TrendingDown,
 } from "lucide-react";
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
+import { WinEstimateCard } from "./WinEstimateCard";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { describeExpectedSource, isExpectedFallback, usePrFocus } from "./SignalQualityBadge";
 import {
@@ -43,6 +44,7 @@ import {
   type RadarSortMode,
   type RosterMetrics,
 } from "../lib/radarMath";
+import { outlookBand, usableEstimate } from "../lib/winEstimate";
 import { useTheme, type ThemeTokens } from "../lib/themes";
 import type { Lang, LiveMatch, LogEntry, RadarPlayer, Realm, WowsPathStatus } from "../types";
 
@@ -667,7 +669,27 @@ export const LiveRadarView: React.FC<Props> = ({
   const fs = match?.summary.friendly;
   const es = match?.summary.enemy;
   const diff = match?.summary.rating_diff ?? 0;
-  const meterPct = Math.max(4, Math.min(96, 50 + (diff / 3) * 46));
+  const estimate = usableEstimate(match?.summary.win_estimate);
+  const outlook = estimate ? outlookBand(estimate.win_probability, lang) : null;
+  // Without an estimate, a rating gap only means something once both teams have rated players.
+  const stillLoading = (match?.players || []).some((p) => !p.hidden_profile && p.predicted_tier === "pending");
+  const ratingsLoaded = !stillLoading && fs?.avg_predicted_rating != null && es?.avg_predicted_rating != null;
+  const meter = estimate && outlook
+    ? {
+        label: outlook.label,
+        value: `${Math.round(estimate.win_probability * 100)}%`,
+        color: outlook.side === "even" ? "var(--text-secondary)" : `var(--${outlook.side})`,
+        pct: estimate.win_probability * 100,
+      }
+    : ratingsLoaded
+      ? {
+          label: zh ? edgeMeta.zh : edgeMeta.en,
+          value: `${diff >= 0 ? "+" : ""}${diff.toFixed(2)}`,
+          color: edgeMeta.color,
+          pct: 50 + (diff / 3) * 46,
+        }
+      : { label: stillLoading ? (zh ? "加载中" : "Loading") : zh ? "暂无数据" : "No data", value: "", color: "var(--text-muted)", pct: 50 };
+  const meterPct = Math.max(4, Math.min(96, meter.pct));
   const pathOk = pathStatus.valid && watcherActive;
   const latestLog = logs[0] || null;
 
@@ -880,19 +902,18 @@ export const LiveRadarView: React.FC<Props> = ({
             {match ? (
               <>
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-[12px] font-semibold truncate" style={{ color: edgeMeta.color }}>
-                    {zh ? edgeMeta.zh : edgeMeta.en}
+                  <span className="text-[12px] font-semibold truncate" style={{ color: meter.color }}>
+                    {meter.label}
                   </span>
-                  <span className="text-[12px] font-semibold num shrink-0" style={{ color: edgeMeta.color }}>
-                    {diff >= 0 ? "+" : ""}
-                    {diff.toFixed(2)}
+                  <span className="text-[12px] font-semibold num shrink-0" style={{ color: meter.color }}>
+                    {meter.value}
                   </span>
                 </div>
                 <div className="relative mt-1.5 h-1.5 rounded-full bg-[var(--bg-subtle)]">
                   <div className="absolute left-1/2 top-0 bottom-0 w-px bg-[var(--border-color)]" />
                   <span
                     className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full border-2 border-[var(--bg-surface)] transition-[left] duration-500"
-                    style={{ left: `${meterPct}%`, background: edgeMeta.color }}
+                    style={{ left: `${meterPct}%`, background: meter.color }}
                   />
                 </div>
                 <div className="mt-1 meta truncate">
@@ -938,6 +959,8 @@ export const LiveRadarView: React.FC<Props> = ({
 
         {/* Right Analytics Sidebar */}
         <div className="flex flex-col gap-2 min-h-0 overflow-y-auto">
+          {estimate && <WinEstimateCard estimate={estimate} lang={lang} />}
+
           {/* Chart 1: Sorted Comparison */}
           <div className="card p-2.5 flex-[3] min-h-[110px] flex flex-col overflow-hidden">
             <div className="shrink-0 section-label mb-1">
