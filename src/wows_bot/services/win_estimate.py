@@ -80,7 +80,7 @@ def player_strength(player: dict[str, Any]) -> float | None:
 
 
 def _damage_goal(
-    me: dict[str, Any], theta: float, win_probability: float, gap: float
+    me: dict[str, Any], theta: float, win_probability: float, gap: float, slope: float
 ) -> tuple[str, float | None, int | None]:
     """Own damage that lifts the estimate to 50% (or to 75% once already ahead).
 
@@ -90,11 +90,13 @@ def _damage_goal(
     if win_probability >= 0.75:
         return "favoured", None, None
     target = 0.5 if win_probability < 0.5 else 0.75
-    breakdown = me.get("predicted_breakdown") or {}
+    breakdown = me.get("predicted_breakdown")
+    if not isinstance(breakdown, dict):
+        return "unavailable", target, None
     expected = _finite(breakdown.get("expected_damage"))
     if expected is None or expected <= 0 or breakdown.get("expected_source") == "prior_fallback":
         return "unavailable", target, None
-    needed_theta = theta + _logit(target) / TEAM_SLOPE - gap
+    needed_theta = theta + _logit(target) / slope - gap
     ratio = max(0.0, DAMAGE_RATIO_AVERAGE + DAMAGE_RATIO_PER_THETA * needed_theta)
     if ratio > OUT_OF_REACH_DAMAGE_RATIO:
         state = "out_of_reach"
@@ -132,7 +134,9 @@ def estimate_match(players: list[dict[str, Any]], *, match_group: str) -> dict[s
     preliminary = any(
         not p.get("hidden_profile") and p.get("predicted_tier") == "pending" for p in players
     )
-    has_pr = any((_finite(p.get("account_pr")) or 0.0) > 0 for p in players)
+    has_pr = any(
+        (_finite(p.get("account_pr")) or 0.0) > 0 and player_strength(p) is not None for p in players
+    )
     slope = TEAM_SLOPE if has_pr else TEAM_SLOPE_WR_ONLY
     win_probability = _win_probability(gap, slope)
     me = next((p for p in teams["friendly"] if p.get("is_self")), None)
@@ -140,7 +144,7 @@ def estimate_match(players: list[dict[str, Any]], *, match_group: str) -> dict[s
     room_probability = _win_probability(gap - (theta or 0.0), slope)
     state, target, goal = "unavailable", None, None
     if me is not None and theta is not None and not preliminary:
-        state, target, goal = _damage_goal(me, theta, win_probability, gap)
+        state, target, goal = _damage_goal(me, theta, win_probability, gap, slope)
     return {
         "model_version": WIN_ESTIMATE_MODEL_VERSION,
         "preliminary": preliminary,

@@ -5,7 +5,11 @@ from typing import Any
 
 import pytest
 
-from wows_bot.services.radar import _build_match_summary, match_summary_for_client
+from wows_bot.services.radar import (
+    _build_match_summary,
+    _confirmed_unplayed,
+    match_summary_for_client,
+)
 from wows_bot.services.rating import predict_player_rating, summarize_teams_and_briefing
 from wows_bot.services.win_estimate import estimate_match, player_strength
 
@@ -156,3 +160,28 @@ def test_only_hidden_profiles_use_the_lower_rating_prior() -> None:
     unavailable = {**hidden, "hidden_profile": False}
     assert summarize_teams_and_briefing([hidden])["friendly"]["imputed_predicted_rating"] == 4.7
     assert summarize_teams_and_briefing([unavailable])["friendly"]["imputed_predicted_rating"] == 5.0
+
+
+@pytest.mark.parametrize(
+    ("entry", "unplayed"),
+    [(None, True), ({"pvp": {"battles": 0}}, True), ({"pvp": {"battles": 3}}, False),
+     ({}, False), ({"pvp": None}, False), ({"pvp": {}}, False)],
+)
+def test_missing_ship_battle_counts_are_not_a_first_battle(entry: dict[str, Any] | None, unplayed: bool) -> None:
+    assert _confirmed_unplayed(entry) is unplayed
+
+
+@pytest.mark.parametrize("breakdown", ["broken", 7, ["x"], None])
+def test_malformed_breakdown_never_breaks_serialization(breakdown: Any) -> None:
+    est = _estimate(_roster(50.0, 52.0, me={"predicted_breakdown": breakdown}))
+    assert (est["damage_state"], est["damage_goal"]) == ("unavailable", None)
+
+
+def test_pr_of_a_hidden_player_does_not_change_the_forecast() -> None:
+    players = _roster(53.0, 51.0)
+    for p in players:
+        p["account_pr"] = None
+    players[-1].update(hidden_profile=True)
+    before = _estimate(players)
+    players[-1]["account_pr"] = 2400
+    assert _estimate(players) == before

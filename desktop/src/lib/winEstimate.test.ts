@@ -14,7 +14,7 @@ describe("winEstimate", () => {
     );
     expect(zh).toEqual([
       "大势已去", "大势已去", "凶多吉少", "凶多吉少", "尚可一战", "尚可一战", "五五开", "五五开",
-      "略占上风", "略占上风", "胜券在握", "胜券在握", "稳了", "稳了",
+      "略占上风", "略占上风", "胜算较大", "胜算较大", "稳了", "稳了",
     ]);
     expect(roomBand(-83, "zh")).toEqual({ side: "enemy", label: "天崩" });
     expect(roomBand(0, "en")).toEqual({ side: "even", label: "Even" });
@@ -43,6 +43,8 @@ describe("winEstimate", () => {
       label: "Damage for 50/50", value: "388k", note: "Beyond solo carry",
     });
     expect(damageGoalText({ ...base, damage_state: "unavailable", damage_goal: null }, "zh").value).toBe("-");
+    const early = { ...base, win_probability: 0.62, damage_state: "unavailable" as const, damage_target: null, damage_goal: null };
+    expect(damageGoalText(early, "zh")).toEqual({ label: "伤害目标", value: "-" });
   });
 
   it("rejects missing or broken estimates", () => {

@@ -199,16 +199,26 @@ describe("LiveRadarView win estimate", () => {
     expect(screen.getByTestId("radar-summary-strip").textContent).toContain("我方小优+0.32");
   });
 
-  it("never calls an unloaded match even", () => {
+  it("tells loading from missing data, and never calls either one even", () => {
     const match = makeMatch(0, 0);
     match.summary = {
       ...match.summary, edge: "even", rating_diff: 0,
-      friendly: { ...match.summary.friendly, avg_predicted_rating: null },
       enemy: { ...match.summary.enemy, avg_predicted_rating: null },
     };
-    render(view(match));
-    expect(screen.getByTestId("radar-summary-strip").textContent).toContain("加载中");
-    expect(screen.getByTestId("radar-summary-strip").textContent).not.toContain("势均力敌");
+    const row = (predicted_tier: string, hidden_profile = false) =>
+      ({ team: "enemy", nickname: "x", ship_type: "Cruiser", ship_tier: 10, predicted_rating: null, account_wr: null, highlight_tags: [],
+        predicted_tier, hidden_profile }) as unknown as RadarPlayer;
+    const strip = () => screen.getByTestId("radar-summary-strip").textContent;
+    const { rerender } = render(view({ ...match, players: [row("pending")] }));
+    expect(strip()).toContain("加载中");
+    rerender(view({ ...match, players: [row("unavailable"), row("pending", true)] }));
+    expect(strip()).toContain("暂无数据");
+    expect(strip()).not.toContain("势均力敌");
+  });
+
+  it.each([null, undefined])("shows a dash when own contribution is %s", (self_contribution) => {
+    render(view(withEstimate({ ...estimate, self_contribution } as WinEstimate)));
+    expect(screen.getByTestId("win-estimate-card").textContent).toContain("我的胜率贡献-");
   });
 
   it("renders without a match", () => {

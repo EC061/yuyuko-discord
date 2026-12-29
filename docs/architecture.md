@@ -146,7 +146,7 @@ When `WORKERS_ENABLED=true`, `WorkerRunner` supervises:
    - Fetches per-player ship statistics (4 concurrent tasks through the WG priority rate limiter), bypassing the 15-minute display cache when post-game tracking is enabled so pre-match baselines are exact.
    - Computes Account PR, active-ship stats, class/tier averages, weighted win rate, and 0–10 **Predicted Rating**, streaming `radar.player_resolved` events as each player finishes.
    - Updates `ship_population_baselines`, computes team summaries and highlights, marks the match `post_pending`, publishes `radar.completed`, and enqueues the first `poll_postgame` job on `wows_postgame` (180 s initial delay).
-   - Adds a pre-match `win_estimate` to the team summary for random battles (`services/win_estimate.py`): win chance, matchmaking score, own contribution, and a damage goal. It comes from career win rate and PR only, is marked preliminary until PR loads, and is frozen as soon as the battle has any result. Matches stored before this field existed get it when they are read.
+   - Adds a pre-match `win_estimate` to the team summary for random battles (`services/win_estimate.py`): win chance, matchmaking score, own contribution, and a damage goal. It comes from career win rate and PR only, fitted on 124 distinct production battles from five accounts (2026-11-29 to 2026-12-26), is marked preliminary until PR loads, and is frozen as soon as the battle has any result. Matches stored before this field existed get it when they are read.
 
 ### 2. Post-Game Resolution (WG API Polling vs. Replay Upload)
 

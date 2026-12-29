@@ -227,6 +227,14 @@ def normalize_match_bucket(match_group: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _confirmed_unplayed(ship_entry: dict[str, Any] | None) -> bool:
+    """True when a loaded ship list shows no random battles in this ship (not when the count is missing)."""
+    if ship_entry is None:
+        return True
+    pvp = ship_entry.get("pvp")
+    return isinstance(pvp, dict) and pvp.get("battles") == 0
+
+
 def _has_any_result(match_doc: dict[str, Any], players: list[dict[str, Any]]) -> bool:
     return (
         match_doc.get("status") in ("completed", "partial")
@@ -1592,7 +1600,7 @@ class RadarService:
                     expected_map=expected_map,
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
-                    first_battle_in_ship=bool(pr_rows) and p.get("ship_battles") == 0,
+                    first_battle_in_ship=bool(pr_rows) and _confirmed_unplayed(active_ship_entry),
                 )
                 p["predicted_rating"] = pred["predicted_rating"]
                 p["predicted_tier"] = pred["tier_key"]

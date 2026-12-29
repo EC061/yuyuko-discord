@@ -13,6 +13,7 @@ function Row({ label, value, title }: { label: string; value: string; title?: st
     <div className="flex items-baseline justify-between gap-2" title={title}>
       <span className="text-[12px] text-[var(--text-secondary)] truncate">{label}</span>
       <span className="text-[14px] font-semibold num whitespace-nowrap text-[var(--text-primary)]">{value}</span>
+      {title && <span className="sr-only">{title}</span>}
     </div>
   );
 }
@@ -36,7 +37,7 @@ export function WinEstimateCard({ estimate, lang }: { estimate: WinEstimate; lan
     >
       <div className="flex items-center justify-between gap-2">
         <span
-          className="section-label"
+          className="section-label !text-[var(--text-secondary)]"
           title={
             zh
               ? "只看匹配：把你换成普通玩家后两队的差距，0 为五五开"
@@ -65,9 +66,9 @@ export function WinEstimateCard({ estimate, lang }: { estimate: WinEstimate; lan
       <Row
         label={zh ? "我的胜率贡献" : "My impact"}
         value={
-          estimate.self_contribution === null
-            ? "-"
-            : `${formatSigned(estimate.self_contribution, 1)}${zh ? "" : " pp"}`
+          typeof estimate.self_contribution === "number" && Number.isFinite(estimate.self_contribution)
+            ? `${formatSigned(estimate.self_contribution, 1)}${zh ? "%" : " pp"}`
+            : "-"
         }
         title={
           zh ? "和换成普通玩家相比，你让胜率变化的百分点" : "Percentage points you add compared with an average player"
@@ -84,7 +85,7 @@ export function WinEstimateCard({ estimate, lang }: { estimate: WinEstimate; lan
       />
       {damage.note && <div className="text-right text-[11px] text-[var(--text-secondary)]">{damage.note}</div>}
       {estimate.unknown_count > 0 && !estimate.preliminary && (
-        <div className="mt-0.5 meta truncate">
+        <div className="mt-0.5 meta truncate !text-[var(--text-secondary)]">
           {zh ? `${estimate.unknown_count} 人战绩未知，按普通玩家算` : `${estimate.unknown_count} unknown, counted as average`}
         </div>
       )}

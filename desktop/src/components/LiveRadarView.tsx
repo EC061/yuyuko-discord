@@ -671,8 +671,9 @@ export const LiveRadarView: React.FC<Props> = ({
   const diff = match?.summary.rating_diff ?? 0;
   const estimate = usableEstimate(match?.summary.win_estimate);
   const outlook = estimate ? outlookBand(estimate.win_probability, lang) : null;
-  // Without an estimate, a gap only means something once at least one team has rated players.
-  const ratingsLoaded = fs?.avg_predicted_rating != null || es?.avg_predicted_rating != null;
+  // Without an estimate, a rating gap only means something once both teams have rated players.
+  const stillLoading = (match?.players || []).some((p) => !p.hidden_profile && p.predicted_tier === "pending");
+  const ratingsLoaded = !stillLoading && fs?.avg_predicted_rating != null && es?.avg_predicted_rating != null;
   const meter = estimate && outlook
     ? {
         label: outlook.label,
@@ -687,7 +688,7 @@ export const LiveRadarView: React.FC<Props> = ({
           color: edgeMeta.color,
           pct: 50 + (diff / 3) * 46,
         }
-      : { label: zh ? "加载中" : "Loading", value: "", color: "var(--text-muted)", pct: 50 };
+      : { label: stillLoading ? (zh ? "加载中" : "Loading") : zh ? "暂无数据" : "No data", value: "", color: "var(--text-muted)", pct: 50 };
   const meterPct = Math.max(4, Math.min(96, meter.pct));
   const pathOk = pathStatus.valid && watcherActive;
   const latestLog = logs[0] || null;
