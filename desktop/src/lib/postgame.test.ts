@@ -76,7 +76,7 @@ describe("ranked comments", () => {
     Array.from({ length: 400 }, (_, i) => (["zh", "en"] as const).map((l) => composeComment(carry, tagsFor(tags, carry), outcome, `m${i}`, l, ranked).text)).flat();
 
   it("never mention random battles or teams of twelve", () => {
-    const wrong = /12v12|1v12|十一|十二|二十四|随机战|野队|eleven|twelve|twenty-four|randoms|random battle/i;
+    const wrong = /\dv\d\d|\d-player|divmate|排位|十一|十二|二十四|随机战|野队|eleven|twelve|twenty-four|randoms|random battle/i;
     for (const outcome of ["win", "loss", "draw"]) {
       expect(texts(outcome, true).filter((t) => wrong.test(t))).toEqual([]);
     }
@@ -85,6 +85,15 @@ describe("ranked comments", () => {
 });
 
 describe("computeMatchTags", () => {
+  it("expects less spotting in ranked before calling a player a passenger", () => {
+    const players = Array.from({ length: 7 }, (_, i) =>
+      exact({ nickname: `P${i}`, actual_rating: i === 6 ? 3 : 6, actual_damage: i === 6 ? 15_000 : 80_000, actual_frags: i === 6 ? 0 : 1,
+        actual_base_xp: 1500 - i * 200, actual_spotting: 20_000 }));
+    const negative = (ranked: boolean) =>
+      tagsFor(computeMatchTags(players, "win", ranked), players[6]).some((t) => t.id === "passenger");
+    expect([negative(false), negative(true)]).toEqual([true, false]);
+  });
+
   it("asks for a top-two place in ranked, top three in random battles", () => {
     const team = (size: number) =>
       Array.from({ length: size }, (_, i) =>

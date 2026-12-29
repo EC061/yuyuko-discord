@@ -648,7 +648,7 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
                             <div className="kv">
                               <span className="kv-label">{zh ? "本船排位 场次 / 胜率 / 场均" : "Ranked in Ship / WR / DMG"}</span>
                               <span className="kv-value">
-                                {player.ranked_ship_battles ?? 0} /{" "}
+                                {player.ranked_ship_battles ?? "-"} /{" "}
                                 {player.ranked_ship_wr != null ? `${player.ranked_ship_wr}%` : "-"} /{" "}
                                 {player.ranked_ship_avg_damage?.toLocaleString() ?? "-"}
                               </span>

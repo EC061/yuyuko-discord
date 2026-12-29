@@ -42,9 +42,9 @@ function hash(s: string): number {
   return h >>> 0;
 }
 
-/** Lines about 12v12, random battles or divisions, which make no sense after a ranked battle. */
+/** Lines about 12v12, random battles, divisions or "as good as ranked", which make no sense after a ranked battle. */
 export const NOT_RANKED =
-  /12 ?v ?12|11 ?v ?12|1 ?v ?12|十一|十二|二十四|随机战|野队|单野|车队|组队|组排|放[在到]排位|在排位里|eleven|twelve|twenty-four|random|\bdiv\b|division/i;
+  /\d ?v ?\d{2}|1[12]-player|十一|十二|十三|二十四|随机战|野队|单野|车队|组队|组排|排位|eleven|twelve|thirteen|twenty-four|random|ranked|\bdiv(mates?)?\b|division/i;
 
 function pick(lines: Line[] | undefined, seed: string, lang: Lang): string | null {
   if (!lines || lines.length === 0) return null;
