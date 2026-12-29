@@ -118,7 +118,7 @@ function leader(rows: RadarPlayer[], metric: (p: RadarPlayer) => number | null, 
  * Derive fun, community-style badges for every player in a match, using only exact (single-battle)
  * post-game data. Diluted/hidden/pending players get no performance badges.
  */
-export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<string, PlayerTag[]> {
+export function computeMatchTags(players: RadarPlayer[], outcome: string, ranked = false): Map<string, PlayerTag[]> {
   const out = new Map<string, PlayerTag[]>();
   const add = (p: RadarPlayer | null, id: TagId, weight: number) => {
     if (!p) return;
@@ -200,21 +200,23 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
 
   for (const team of [friendlyRows, enemyRows]) {
     if (team.length === 0) continue;
+    // Ranked teams have 5 to 7 players: third place there is only average, and there is less to spot.
+    const topPlaces = ranked ? 2 : 3;
     const dmgMedian = median(team.map((p) => p.actual_damage ?? 0));
     const teamBxpValues = team.map(playerBaseXp).filter((v): v is number => v !== null);
     const teamBxpMedian = teamBxpValues.length > 0 ? median(teamBxpValues) : 0;
 
-    const top3 = (metric: (p: RadarPlayer) => number) =>
-      new Set([...team].sort((a, b) => metric(b) - metric(a)).slice(0, 3).map(keyOf));
-    const topDmg = top3((p) => p.actual_damage ?? 0);
-    const topSpot = top3((p) => p.actual_spotting ?? 0);
+    const topOf = (metric: (p: RadarPlayer) => number) =>
+      new Set([...team].sort((a, b) => metric(b) - metric(a)).slice(0, topPlaces).map(keyOf));
+    const topDmg = topOf((p) => p.actual_damage ?? 0);
+    const topSpot = topOf((p) => p.actual_spotting ?? 0);
     const topBxp =
       teamBxpValues.length >= 3
         ? new Set(
             [...team]
               .filter((p) => playerBaseXp(p) !== null)
               .sort((a, b) => (playerBaseXp(b) ?? 0) - (playerBaseXp(a) ?? 0))
-              .slice(0, 3)
+              .slice(0, topPlaces)
               .map(keyOf)
           )
         : new Set<string>();
@@ -228,8 +230,8 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
       const spot = p.actual_spotting ?? 0;
       const bxp = playerBaseXp(p);
       const explicitTeamRank = p.actual_breakdown?.base_xp_team_rank;
-      const isTop3TeamBxp =
-        (typeof explicitTeamRank === "number" && explicitTeamRank >= 1 && explicitTeamRank <= 3) ||
+      const isTopTeamBxp =
+        (typeof explicitTeamRank === "number" && explicitTeamRank >= 1 && explicitTeamRank <= topPlaces) ||
         topBxp.has(keyOf(p));
       const isTopHalfTeamBxp =
         (typeof explicitTeamRank === "number" && explicitTeamRank >= 1 && explicitTeamRank <= Math.ceil(team.length / 2)) ||
@@ -238,15 +240,15 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
         ribbon(p, "base_capture", "base_capture_assist", "base_defense") > 0 ||
         (p.actual_capture_points ?? 0) > 0 ||
         (p.actual_dropped_capture_points ?? 0) > 0;
-      const lowUtility = spot < 25000 && !hasCapOrDef && !isTopHalfTeamBxp;
+      const lowUtility = spot < (ranked ? 17000 : 25000) && !hasCapOrDef && !isTopHalfTeamBxp;
 
       if (topDmg.has(keyOf(p)) && topSpot.has(keyOf(p)) && frags >= 1 && spot > 0) add(p, "all_rounder", 70);
       if (pred !== null && pred <= 4.5 && ratingVal >= 7) add(p, "dark_horse", 72);
       else if (p.performance_tag === "overperformer") add(p, "overperformer", 50 + Math.min(20, (p.rating_delta ?? 0) * 4));
       if (p.actual_survived && ratingVal >= 5.5) add(p, "survivor", 35);
 
-      // Unsung Carry: high impact rating (>= 7.2) or top-3 team Base XP despite modest raw damage (< 75% team median)
-      if ((ratingVal >= 7.2 || isTop3TeamBxp) && dmgMedian > 0 && dmg < dmgMedian * 0.75) {
+      // Unsung Carry: high impact rating (>= 7.2) or a top team Base XP despite modest raw damage (< 75% team median)
+      if ((ratingVal >= 7.2 || isTopTeamBxp) && dmgMedian > 0 && dmg < dmgMedian * 0.75) {
         add(p, "unsung_carry", 76);
       }
 
@@ -258,8 +260,8 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
         typeof impactPr === "number" && typeof classicPr === "number" && classicPr >= 0 ? impactPr - classicPr : 0;
       if (
         isReplayVerified &&
-        ((prJump >= 300 && (frags >= 1 || isTop3TeamBxp)) ||
-          (isTop3TeamBxp && frags >= 2 && dmgMedian > 0 && dmg <= dmgMedian * 1.05 && ratingVal >= 6.8))
+        ((prJump >= 300 && (frags >= 1 || isTopTeamBxp)) ||
+          (isTopTeamBxp && frags >= 2 && dmgMedian > 0 && dmg <= dmgMedian * 1.05 && ratingVal >= 6.8))
       ) {
         add(p, "high_value_hunter", 73);
       }

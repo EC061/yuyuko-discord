@@ -8,6 +8,7 @@ import math
 from typing import Any
 
 from wows_bot.db.repository import ShipMeta
+from wows_bot.services.match_modes import is_ranked
 from wows_bot.services.ship_profiles import ResolvedShipProfile, resolve_ship_profile
 
 FACT_SHEET_SCHEMA_VERSION = 2
@@ -695,6 +696,7 @@ def build_match_fact_sheet(
 
     # Team collapse detection purely from Tier A team_alive_curve!
     team_collapse_before_death = False
+    collapse_gap = 3 if is_ranked(match_doc.get("match_group")) else 4  # of 7 and 12 ships
     if is_standard_pvp and replay_results and replay_player and not replay_player.get("survived"):
         death_t = _safe_int(replay_player.get("life_time_sec"), 0)
         my_team = str(replay_player.get("team_id", 0))
@@ -703,7 +705,7 @@ def build_match_fact_sheet(
                 teams = snap.get("teams") or {}
                 my_alive = _safe_int(teams.get(my_team), 0)
                 enemy_alive = sum(_safe_int(v, 0) for k, v in teams.items() if k != my_team)
-                if enemy_alive - my_alive >= 4:
+                if enemy_alive - my_alive >= collapse_gap:
                     team_collapse_before_death = True
                     break
 

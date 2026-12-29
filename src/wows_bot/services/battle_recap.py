@@ -1,4 +1,4 @@
-"""Day-by-day recap of an owner's recorded random battles: matchmaking luck against actual results."""
+"""Day-by-day recap of an owner's recorded random or ranked battles: matchmaking luck against results."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, time, timedelta, tzinfo
 from typing import Any
 
+from wows_bot.services.match_modes import is_ranked
 from wows_bot.services.radar import match_roster_key, match_summary_for_client
 
 # A day runs 06:00 to 06:00 local time, so a late session is not split at midnight.
@@ -37,20 +38,41 @@ def _rounded(value: float | None, digits: int = 0) -> float | int | None:
     return round(value, digits) if digits else int(round(value))
 
 
+def _rank_by(field: str, team: list[dict[str, Any]], me: dict[str, Any]) -> int | None:
+    values = [_number(p.get(field)) for p in team]
+    mine = _number(me.get(field))
+    if mine is None or any(v is None for v in values):
+        return None
+    return 1 + sum(1 for v in values if v is not None and v > mine)
+
+
+def _exact_team(players: list[dict[str, Any]], me: dict[str, Any]) -> list[dict[str, Any]]:
+    """The own team, or nothing unless every teammate has numbers from this one battle."""
+    team = [p for p in players if p.get("team") == me.get("team")]
+    return team if all(p.get("post_status") == "exact" for p in team) else []
+
+
+def kept_star(match: dict[str, Any], me: dict[str, Any]) -> bool:
+    """Lost a ranked battle but finished alone at the top of the team by base XP, which keeps the star.
+
+    The rule of every league in the 2026 seasons. Only replays have base XP.
+    """
+    if not is_ranked(match.get("match_group")) or match.get("outcome") != "loss":
+        return False
+    team = _exact_team(match.get("players") or [], me)
+    tied = [p for p in team if p.get("actual_base_xp") == me.get("actual_base_xp")]
+    return _rank_by("actual_base_xp", team, me) == 1 and len(tied) == 1
+
+
 def team_rank(players: list[dict[str, Any]], me: dict[str, Any]) -> int | None:
     """Own rank on the team by base XP, or by battle rating when XP is not known for everyone.
 
     None unless every teammate has numbers from this one battle (diluted rows average several).
     """
-    team = [p for p in players if p.get("team") == me.get("team")]
-    if any(p.get("post_status") != "exact" for p in team):
+    team = _exact_team(players, me)
+    if not team:
         return None
-    for field in ("actual_base_xp", "actual_rating"):
-        values = [_number(p.get(field)) for p in team]
-        mine = _number(me.get(field))
-        if mine is not None and all(v is not None for v in values):
-            return 1 + sum(1 for v in values if v is not None and v > mine)
-    return None
+    return _rank_by("actual_base_xp", team, me) or _rank_by("actual_rating", team, me)
 
 
 def match_verdict(*, won: bool, room_score: int | None, rank: int | None, team_size: int) -> str:
@@ -214,9 +236,9 @@ def recap_entry(match: dict[str, Any], division_size: int | None) -> dict[str, A
         "team_rank": rank,
         "division_size": division_size,
         "verdict": (
-            match_verdict(won=outcome == "win", room_score=room, rank=rank, team_size=team_size)
-            if outcome != "draw"
-            else "draw"
+            "draw" if outcome == "draw"
+            else "star_kept" if single and kept_star(match, me)
+            else match_verdict(won=outcome == "win", room_score=room, rank=rank, team_size=team_size)
         ),
     }
 

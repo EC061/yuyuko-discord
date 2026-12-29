@@ -45,7 +45,7 @@ const reply = (body: unknown, status = 200) => ({ ok: status === 200, status, bo
 
 beforeEach(() => {
   api.mockReset();
-  place = { days: 7, date: null };
+  place = { days: 7, date: null, mode: "random" };
 });
 afterEach(cleanup);
 
@@ -82,6 +82,29 @@ describe("RecapView", () => {
     render(<RecapView lang="zh" onOpenMatch={vi.fn()} />);
     expect((await screen.findByTestId("recap-day")).textContent).toBe("2026-12-25");
     expect(api.mock.calls.at(-1)?.[1]).toContain("days=30");
+  });
+
+  it("switches to ranked battles and back to the newest day", async () => {
+    api.mockResolvedValue(reply(recap));
+    render(<RecapView lang="zh" onOpenMatch={vi.fn()} />);
+    fireEvent.click(await screen.findByText("2026-12-25"));
+    api.mockResolvedValue(reply({
+      ...recap, mode: "ranked",
+      days: [day("2026-12-20", [battle({ id: "r", outcome: "loss", verdict: "star_kept" })])],
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "排位战" }));
+    expect((await screen.findByTestId("recap-day")).textContent).toBe("2026-12-20");
+    expect(api.mock.calls.at(-1)?.[1]).toContain("mode=ranked");
+    expect(screen.getByText("保星局")).toBeTruthy();
+    expect(screen.queryByText("单野与组队")).toBeNull(); // ranked is solo only
+  });
+
+  it("does not show random battles as ranked when the server is older", async () => {
+    place = { days: 7, date: null, mode: "ranked" };
+    api.mockResolvedValue(reply(recap)); // no mode in the answer
+    render(<RecapView lang="en" onOpenMatch={vi.fn()} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("doesn't support the ranked recap");
+    expect(screen.queryByTestId("luck-strip")).toBeNull();
   });
 
   it("explains an empty period and a failed request", async () => {
@@ -144,6 +167,6 @@ describe("recap helpers", () => {
     expect([sigmaText(null), sigmaText(2.6), sigmaText(-0.3)]).toEqual(["-", "+2.6σ", "−0.3σ"]);
     expect(roomTint(2)).toBe("var(--bg-subtle)");
     expect(roomTint(-83)).toContain("var(--enemy) 38%");
-    expect(recapPath(7, "Asia/Shanghai")).toBe("/api/v1/radar/recap?days=7&tz=Asia%2FShanghai");
+    expect(recapPath(7, "ranked", "Asia/Shanghai")).toBe("/api/v1/radar/recap?days=7&mode=ranked&tz=Asia%2FShanghai");
   });
 });

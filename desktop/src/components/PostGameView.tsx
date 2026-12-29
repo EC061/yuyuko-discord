@@ -14,6 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import { formatCompactNumber, formatTier, prColor, shipDisplayName, showsPrediction } from "../lib/radarMath";
+import { isRanked, modeLabel } from "../lib/matchMode";
 import { isReplaySourced } from "../lib/replayStats";
 import type { ReplayRegenState } from "../lib/replayAttach";
 import { computeMatchTags, tagsFor, type PlayerTag } from "../lib/postgameTags";
@@ -786,12 +787,10 @@ export const PostGameView: React.FC<Props> = ({
     });
   }, [match]);
 
-  const tagMap = useMemo(() => computeMatchTags(match?.players || [], match?.outcome || "unknown"), [match]);
+  const tagMap = useMemo(() => computeMatchTags(match?.players || [], match?.outcome || "unknown", isRanked(match?.match_group)), [match]);
 
   const spotlightPlayers = useMemo(() => {
-    const isSoloMode = ["pvp_solo", "rank_solo", "ranked", "rank", "ranked_solo"].includes(
-      (match?.match_group || "").toLowerCase()
-    );
+    const isSoloMode = match?.match_group === "pvp_solo" || isRanked(match?.match_group);
     const mates = squadPlayers.filter((p) => !p.is_self);
     const preferred = isSoloMode
       ? mates
@@ -962,7 +961,7 @@ export const PostGameView: React.FC<Props> = ({
               </div>
               <div className="meta mt-0.5 flex items-center justify-between gap-1.5 num min-w-0">
                 <span className="truncate">
-                  {item.realm.toUpperCase()} · {item.match_group}
+                  {item.realm.toUpperCase()} · {modeLabel(item.match_group, lang)}
                 </span>
                 <span className="inline-flex items-center gap-1.5 shrink-0">
                   {itemScanning ? (
@@ -1211,6 +1210,7 @@ export const PostGameView: React.FC<Props> = ({
                 tagMap={tagMap}
                 outcome={match.outcome}
                 matchId={match.id}
+                ranked={isRanked(match.match_group)}
                 lang={lang}
                 onOpenBreakdown={handleOpenBreakdown}
                 justUpgraded={justUpgraded}

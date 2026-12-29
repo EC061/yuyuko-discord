@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LiveMatch } from "../types";
 import type { LiveBattle } from "../types/live";
 import { readLiveBattle } from "./bridge";
+import * as liveWin from "./liveWin";
 import { loadLivePref, saveLivePref, sameBattle, useLiveBattle } from "./useLiveBattle";
 
 vi.mock("./bridge", () => ({ readLiveBattle: vi.fn() }));
@@ -60,6 +61,21 @@ describe("useLiveBattle", () => {
     expect(result.current?.curve.map((p) => p.clock)).toEqual([100, 120]);
     await tick();
     expect(result.current?.view.clock).toBe(120);
+  });
+
+  it("sets the damage goal of a ranked battle by ranked averages", async () => {
+    read.mockResolvedValue(battle(60));
+    const known = (group: string) => {
+      const m = match(group);
+      const players = m.players.map((p) => ({ ...p, strength: p.nickname === "me" ? 0.4 : 0, predicted_breakdown: { expected_damage: 100_000 } }));
+      return { ...m, match_group: group, players } as unknown as LiveMatch;
+    };
+    const usual = vi.spyOn(liveWin, "liveView");
+    for (const group of ["pvp", "ranked"]) {
+      renderHook(() => useLiveBattle(true, "C:/g", known(group), "zh"));
+      await tick();
+      expect(usual.mock.calls.at(-1)?.[3]).toBe(group === "ranked");
+    }
   });
 
   it("ignores another battle's stream and starts over for a new match", async () => {

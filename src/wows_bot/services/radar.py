@@ -26,8 +26,10 @@ from wows_bot.db.repository import Repository, ShipMeta
 from wows_bot.services import econ_items
 from wows_bot.services.divisions import division_size
 from wows_bot.services.events import EventBus
+from wows_bot.services.match_modes import is_ranked, normalize_match_bucket
 from wows_bot.services.pr import calculate_pr_aggregate, calculate_pr_single_ship, classify_pr
 from wows_bot.services.rating import (
+    RANKED_EXPECTATION_RATIOS,
     RATING_V2_MODEL_VERSION,
     compute_match_xp_context,
     compute_weighted_wr,
@@ -88,6 +90,11 @@ _STAGE2_PREMATCH_FIELDS: tuple[str, ...] = (
     "ship_wr",
     "ship_avg_damage",
     "ship_pr",
+    "ranked_battles",
+    "ranked_wr",
+    "ranked_ship_battles",
+    "ranked_ship_wr",
+    "ranked_ship_avg_damage",
     "pre_ship_snapshot",
     "weighted_wr",
     "predicted_rating",
@@ -213,27 +220,85 @@ def _preserve_replay_coverage(
     return new_cov
 
 
-def normalize_match_bucket(match_group: str) -> tuple[str | None, str | None]:
-    """Map WoWS `tempArenaInfo.json` matchGroup -> (stats_bucket, wg_extra_param).
-
-    Returns (None, None) for unsupported modes (Clan Battles, Brawls, Events, Ops).
-    """
-    mg = (match_group or "").strip().lower()
-    if mg in ("pvp", "random", "pvp_solo", "pvp_div2", "pvp_div3"):
-        return "pvp", None
-    if mg in ("ranked", "rank", "rank_solo", "ranked_solo"):
-        return "rank_solo", "rank_solo"
-    if mg in ("cooperative", "coop", "pve"):
-        return "pve", "pve"
-    return None, None
-
-
 def _confirmed_unplayed(ship_entry: dict[str, Any] | None) -> bool:
-    """True when a loaded ship list shows no random battles in this ship (not when the count is missing)."""
+    """True when a loaded ship list shows no battles in this ship (not when the random count is missing).
+
+    Ranked battles count too; they are only loaded for ranked matches.
+    """
     if ship_entry is None:
         return True
     pvp = ship_entry.get("pvp")
-    return isinstance(pvp, dict) and pvp.get("battles") == 0
+    return (
+        isinstance(pvp, dict)
+        and pvp.get("battles") == 0
+        and extract_mode_bucket(ship_entry, "rank_solo")["battles"] == 0
+    )
+
+
+_RANKED_FIELDS: tuple[str, ...] = (
+    "ranked_battles", "ranked_wr", "ranked_ship_battles", "ranked_ship_wr", "ranked_ship_avg_damage",
+)
+_RANKED_COUNTERS: tuple[str, ...] = (
+    "battles", "wins", "survived_battles", "damage_dealt", "frags", "xp", "damage_scouting", "art_agro",
+    "torpedo_agro", "planes_killed",
+)
+
+
+def _ranked_loaded(ships: list[dict[str, Any]]) -> bool:
+    """Whether the ranked statistics came with this ship list at all."""
+    return any(isinstance(e.get("rank_solo"), dict) for e in ships)
+
+
+def _ranked_bucket(ship_entry: dict[str, Any]) -> dict[str, int] | None:
+    """Ranked counters of one ship; None when some are missing, which must not read as zero wins or damage.
+
+    No bucket at all, or an explicit zero, means the ship was never taken into ranked.
+    """
+    raw = ship_entry.get("rank_solo") or {}
+    if raw and raw.get("battles") != 0 and any(raw.get(k) is None for k in _RANKED_COUNTERS):
+        return None
+    return extract_mode_bucket(ship_entry, "rank_solo")
+
+
+def _ranked_record(ships: list[dict[str, Any]], ship_id: int) -> dict[str, Any]:
+    """A player's ranked record over all seasons, overall and in the ship of this match; None = unknown."""
+    if not _ranked_loaded(ships):
+        return dict.fromkeys(_RANKED_FIELDS)
+    buckets = {int(e.get("ship_id") or 0): _ranked_bucket(e) for e in ships}
+    known = [b for b in buckets.values() if b is not None]
+    battles = sum(b["battles"] for b in known)
+    ship = buckets.get(ship_id, {"battles": 0})
+    n = ship["battles"] if ship else 0
+    return {
+        "ranked_battles": battles if len(known) == len(buckets) or battles else None,
+        "ranked_wr": round(100.0 * sum(b["wins"] for b in known) / battles, 2) if battles else None,
+        "ranked_ship_battles": ship["battles"] if ship else None,
+        "ranked_ship_wr": round(100.0 * ship["wins"] / n, 2) if ship and n else None,
+        "ranked_ship_avg_damage": round(ship["damage_dealt"] / n) if ship and n else None,
+    }
+
+
+def _with_ranked(random: dict[str, int], ranked: dict[str, int], ship_type: str) -> dict[str, Any]:
+    """Random and ranked battles in one ship, the ranked ones brought to what they would be in random."""
+    damage, frags, spotting, potential, _ = RANKED_EXPECTATION_RATIOS.get(ship_type, (1.0,) * 5)
+    ratios = {
+        "damage_dealt": damage, "frags": frags, "damage_scouting": spotting,
+        "art_agro": potential, "torpedo_agro": potential,
+    }
+    return {k: v + ranked.get(k, 0) / ratios.get(k, 1.0) for k, v in random.items()}
+
+
+def _ship_averages(bucket: dict[str, Any]) -> dict[str, Any]:
+    n = bucket["battles"]
+    return {
+        "battles": int(n),
+        "win_rate": round((bucket["wins"] / n) * 100.0, 2),
+        "avg_damage": int(round(bucket["damage_dealt"] / n)),
+        "avg_frags": bucket["frags"] / n,
+        "avg_spotting": bucket["damage_scouting"] / n,
+        "avg_potential": (bucket["art_agro"] + bucket["torpedo_agro"]) / n,
+        "avg_planes": bucket["planes_killed"] / n,
+    }
 
 
 def _has_any_result(match_doc: dict[str, Any], players: list[dict[str, Any]]) -> bool:
@@ -311,8 +376,13 @@ def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
         if k != "pre_ship_snapshot"
         and not (is_enemy and k in ("earned_xp", "earned_credits"))
         and not ((is_enemy or not is_self) and k in _SELF_ONLY_EARNING_KEYS)
+        and not (p.get("hidden_profile") and k in _RANKED_FIELDS)
     }
-    if "strength" not in out:  # saved before strengths were kept
+    if p.get("hidden_profile"):
+        # Found out after the stats had loaded: what was worked out from them stays on the server.
+        out["strength"] = None
+        out["predicted_breakdown"] = {}
+    elif "strength" not in out:  # saved before strengths were kept
         out["strength"] = _rounded_strength(p)
     bd = out.get("earned_breakdown")
     if isinstance(bd, dict):
@@ -425,6 +495,8 @@ def _apply_account_info(
         p["predicted_color"] = "#64748b"
         p["predicted_confidence"] = "hidden"
         p["predicted_breakdown"] = {}
+        for field in _RANKED_FIELDS:
+            p.pop(field, None)
         p["stats_status"] = "ok"
         p["stats_retry_at"] = None
         if not p.get("post_source") and p.get("post_status") in ("pending", "unresolved", None):
@@ -1190,6 +1262,7 @@ class RadarService:
             retry_deadline = time.monotonic() + STAGE2_RETRY_MAX_CUMULATIVE_SECONDS
             stats_bucket, mode_extra = normalize_match_bucket(match_doc["match_group"])
             unsupported_mode = stats_bucket is None or skip_postgame
+            ranked = is_ranked(match_doc["match_group"])
 
             expected_map = self.repo.get_pr_expected_map()
             ships_meta = self.repo.get_ships_map()
@@ -1488,6 +1561,9 @@ class RadarService:
                             }
                         )
 
+                if ranked:
+                    p.update(_ranked_record(raw_ships, sid))
+
                 acct_pr = calculate_pr_aggregate(pr_rows, expected_map) if pr_rows else 0.0
                 acct_pr_info = classify_pr(acct_pr)
                 p["account_pr"] = acct_pr_info.value
@@ -1510,6 +1586,8 @@ class RadarService:
                 past_baseline_budget = is_retry and time.monotonic() > retry_deadline
                 can_capture_baseline = (
                     stats_bucket is not None
+                    # A response without ranked statistics is not a player without ranked battles.
+                    and (not ranked or _ranked_loaded(raw_ships))
                     and not battle_already_recorded
                     and not past_baseline_budget
                 )
@@ -1533,24 +1611,25 @@ class RadarService:
                         p["ship_wr"] = swr
                         p["ship_avg_damage"] = savg
                         p["ship_pr"] = spr
-                        ship_stats_view = {
-                            "battles": sb["battles"],
-                            "win_rate": swr,
-                            "avg_damage": savg,
-                            "avg_frags": sb["frags"] / sb["battles"],
-                            "avg_spotting": sb["damage_scouting"] / sb["battles"],
-                            "avg_potential": (sb["art_agro"] + sb["torpedo_agro"]) / sb["battles"],
-                            "avg_planes": sb["planes_killed"] / sb["battles"],
-                        }
+                        ship_stats_view = _ship_averages(sb)
                     else:
                         p["ship_battles"] = 0
                         p["ship_wr"] = 0.0
                         p["ship_avg_damage"] = 0
                         p["ship_pr"] = 0
+                    if ranked:
+                        # Both modes tell how the player does in this ship, and some ships only see ranked.
+                        rb = _ranked_bucket(active_ship_entry)
+                        if rb and rb["battles"] > 0:
+                            ship_stats_view = _ship_averages(_with_ranked(sb, rb, target_type))
 
                     # Capture mode-specific pre-match snapshot for post-game diff (never touches legacy ship_snapshots!)
                     if can_capture_baseline:
-                        p["pre_ship_snapshot"] = extract_mode_bucket(active_ship_entry, stats_bucket)
+                        p["pre_ship_snapshot"] = (
+                            _ranked_bucket(active_ship_entry)
+                            if ranked
+                            else extract_mode_bucket(active_ship_entry, stats_bucket)
+                        )
                     elif stats_bucket is not None:
                         p["pre_ship_snapshot"] = None
                 else:
@@ -1610,7 +1689,11 @@ class RadarService:
                     expected_map=expected_map,
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
-                    first_battle_in_ship=bool(pr_rows) and _confirmed_unplayed(active_ship_entry),
+                    first_battle_in_ship=(
+                        bool(pr_rows)
+                        and _confirmed_unplayed(active_ship_entry)
+                        and (not ranked or p.get("ranked_ship_battles") == 0)
+                    ),
                 )
                 p["predicted_rating"] = pred["predicted_rating"]
                 p["predicted_tier"] = pred["tier_key"]
@@ -3202,7 +3285,13 @@ class RadarService:
 
                 if not entries:
                     continue
-                cur_bucket = extract_mode_bucket(entries[0], stats_bucket)
+                if is_ranked(match_doc["match_group"]):
+                    complete = _ranked_bucket(entries[0])
+                    if complete is None:
+                        continue  # some counters are missing: keep pending and ask again
+                    cur_bucket = complete
+                else:
+                    cur_bucket = extract_mode_bucket(entries[0], stats_bucket)
                 pre_bucket = p["pre_ship_snapshot"]
                 b_delta = int(cur_bucket["battles"]) - int(pre_bucket.get("battles") or 0)
                 if b_delta <= 0:
@@ -3257,6 +3346,7 @@ class RadarService:
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
                     match_has_carriers=api_has_carriers if status == "exact" else None,
+                    ranked=is_ranked(match_doc["match_group"]),
                     **wg_obj,
                 )
 
@@ -3636,6 +3726,7 @@ def apply_replay_results(
             ships_meta=ships_meta,
             population_baselines=pop_baselines,
             match_has_carriers=has_carriers,
+            ranked=is_ranked(match_doc.get("match_group")),
         )
         same_team = single_verified_team_id is not None and int(row["team_id"]) == single_verified_team_id
         earn = (private.get(str(row["account_db_id"])) or {}) if same_team else {}

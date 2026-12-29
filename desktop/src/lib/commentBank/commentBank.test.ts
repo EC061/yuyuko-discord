@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CLOSERS, HIDDEN_LINES, OPENERS, PENDING_LINES, SHIP_LINES, TAG_LINES, MIN_VARIANTS, type Line, type TagId } from ".";
+import { NOT_RANKED } from "../postgameComments";
 
 const ALL_TAGS: TagId[] = [
   "mvp", "svp", "damage_king", "scout_pro", "reaper", "tank", "sky_shield", "dark_horse",
@@ -26,6 +27,10 @@ const PLACEHOLDER = /\{(\w+)\}/g;
 const ALLOWED = new Set(["ship", "dmg", "frags", "spot", "bxp"]);
 
 describe.each(groups)("%s", (_name, lines) => {
+  it("keeps enough lines for ranked battles", () => {
+    expect(lines!.filter((l) => !NOT_RANKED.test(l.zh) && !NOT_RANKED.test(l.en)).length).toBeGreaterThanOrEqual(8);
+  });
+
   it(`has at least ${MIN_VARIANTS} unique, well-formed variants`, () => {
     expect(lines).toBeDefined();
     const arr = lines!;

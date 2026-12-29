@@ -77,7 +77,7 @@ The entrypoint is `src/wows_bot/main.py` (`wows-bot` CLI). Independent supervise
 - Factory `create_api_app` mounts three routers under `/api/v1`:
   - `routes_auth.py`: server metadata (`/meta`), email registration/login/verification/password reset, JWT refresh/logout, Discord OAuth2 PKCE flow, single-use WebSocket ticket issuance (`/ws/ticket`), and `/admin/*` management endpoints.
   - `routes_parity.py`: WoWS bindings, language preferences, personal player follows, cursor-paginated battle feed, and Discord-parity stats endpoints (JSON or on-demand rendered PNG).
-  - `routes_radar.py`: live match ingest (`/radar/ingest`), owner-scoped match history and detail (`/radar/matches`), daily recap of recorded random battles (`/radar/recap`, `services/battle_recap.py`), manual post-game trigger (`/radar/matches/{match_id}/finalize`), and replay battle-results upload (`/radar/matches/{match_id}/replay-results`).
+  - `routes_radar.py`: live match ingest (`/radar/ingest`), owner-scoped match history and detail (`/radar/matches`), daily recap of recorded random or ranked battles (`/radar/recap?mode=random|ranked`, `services/battle_recap.py`), manual post-game trigger (`/radar/matches/{match_id}/finalize`), and replay battle-results upload (`/radar/matches/{match_id}/replay-results`).
 - Exposes `/healthz` for reverse-proxy and container health checks.
 - Disables OpenAPI/Swagger docs (`docs_url=None, redoc_url=None`) in production.
 
@@ -147,6 +147,15 @@ When `WORKERS_ENABLED=true`, `WorkerRunner` supervises:
    - Computes Account PR, active-ship stats, class/tier averages, weighted win rate, and 0–10 **Predicted Rating**, streaming `radar.player_resolved` events as each player finishes.
    - Updates `ship_population_baselines`, computes team summaries and highlights, marks the match `post_pending`, publishes `radar.completed`, and enqueues the first `poll_postgame` job on `wows_postgame` (180 s initial delay).
    - Adds a pre-match `win_estimate` to the team summary for random battles (`services/win_estimate.py`): win chance, matchmaking score, own contribution, and a damage goal. It comes from career win rate and PR only, fitted on 124 distinct production battles from five accounts (2026-11-29 to 2026-12-26), is marked preliminary until PR loads, and is frozen as soon as the battle has any result. Matches stored before this field existed get it when they are read.
+
+#### Ranked battles
+
+Ranked battles (`matchGroup` = `ranked`, `services/match_modes.py`) go through the same steps, with these differences:
+
+- **Stage 2** keeps each player's ranked record (`ranked_battles`, `ranked_wr`, `ranked_ship_*`) from the `rank_solo` statistics of the same ship request. Ranked battles in the ship also count towards the predicted rating.
+- **Forecast** (`wr1`): strength adds two thirds of how far the ranked record beats what random battles suggest. Two thirds of each team must be known. It was fitted on public profiles (1,090 players, 68,636 battles of ranked season 1032), because no ranked battle had been recorded yet. The slope and the live ship weight are the random-battle values and are provisional: check them once a few hundred ranked battles are stored.
+- **Post-game rating** measures against what the same ships do in ranked (`RANKED_EXPECTATION_RATIOS`), for example 0.62 times the spotting for destroyers, and does not scale by battle length again. Classic PR is unchanged.
+- **Recap** keeps the modes apart. A lost battle with the single best base XP of the team is a kept star; that needs the replay.
 
 #### Live battle (opt-in, desktop only)
 

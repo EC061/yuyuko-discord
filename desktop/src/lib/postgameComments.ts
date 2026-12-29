@@ -42,6 +42,10 @@ function hash(s: string): number {
   return h >>> 0;
 }
 
+/** Lines about 12v12, random battles, divisions or "as good as ranked", which make no sense after a ranked battle. */
+export const NOT_RANKED =
+  /\d ?v ?\d{2}|1[12]-player|十一|十二|十三|二十四|随机战|野队|单野|车队|组队|组排|排位|eleven|twelve|thirteen|twenty-four|random|ranked|\bdiv(mates?)?\b|division/i;
+
 function pick(lines: Line[] | undefined, seed: string, lang: Lang): string | null {
   if (!lines || lines.length === 0) return null;
   const line = lines[hash(seed) % lines.length];
@@ -83,8 +87,12 @@ export function composeComment(
   tags: PlayerTag[],
   outcome: string,
   matchId: string,
-  lang: Lang
+  lang: Lang,
+  ranked = false
 ): PlayerComment {
+  // Random battles keep the full lists: picks go by position, so any change would reword old reviews.
+  const fits = (lines: Line[] | undefined) =>
+    ranked ? lines?.filter((l) => !NOT_RANKED.test(l.zh) && !NOT_RANKED.test(l.en)) : lines;
   const seed = `${matchId}:${p.nickname}`;
   const zh = lang === "zh";
 
@@ -124,10 +132,10 @@ export function composeComment(
             : tone;
   const shipClass = SHIP_CLASSES.has(p.ship_type) ? (p.ship_type as ShipClass) : null;
 
-  const opener = pick(OPENERS[out]?.[bucket], `${seed}:o`, lang);
-  const tagLine = highlight ? pick(TAG_LINES[highlight.id], `${seed}:t`, lang) : null;
-  const shipLine = shipClass ? pick(SHIP_LINES[shipClass]?.[shipTone], `${seed}:s`, lang) : null;
-  const closer = pick(CLOSERS[tone], `${seed}:c`, lang);
+  const opener = pick(fits(OPENERS[out]?.[bucket]), `${seed}:o`, lang);
+  const tagLine = highlight ? pick(fits(TAG_LINES[highlight.id]), `${seed}:t`, lang) : null;
+  const shipLine = shipClass ? pick(fits(SHIP_LINES[shipClass]?.[shipTone]), `${seed}:s`, lang) : null;
+  const closer = pick(fits(CLOSERS[tone]), `${seed}:c`, lang);
   // Keep it to ~3 sentences: with a tag line, follow up with either the class line or the closer.
   const tail = tagLine ? [hash(`${seed}:tail`) % 2 === 0 ? (shipLine ?? closer) : (closer ?? shipLine)] : [shipLine, closer];
   const parts = [opener, tagLine, ...tail].filter((s): s is string => !!s);

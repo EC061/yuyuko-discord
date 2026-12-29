@@ -10,6 +10,9 @@ import { shipDisplayName } from "./radarMath";
  * Fitted on 74 production battles with kill timelines. In cross-validation it picks the winner in 82%
  * of snapshots, against 70% for the pre-match forecast alone. STRENGTH_WEIGHT equals the pre-match slope
  * and STRENGTH_LIMIT its limit (`TEAM_SLOPE`, `MAX_LOGIT` in win_estimate.py), so a battle starts at its forecast.
+ *
+ * Ranked battles use the same weights: with 11 to 14 ships afloat, where a 7v7 starts, those battles give the same
+ * SHIP_WEIGHT (1.0). No ranked battle has been recorded to check it on.
  */
 export const STRENGTH_WEIGHT = 1.3;
 export const SHIP_WEIGHT = 1.0;
@@ -19,6 +22,8 @@ const MAX_LOGIT = 4.5;
 const HEALTHLESS_SHARE = 0.6;
 /** More damage than this many average enemy ships is not a goal for one player: 1% of battles reach it. */
 const SOLO_LIMIT_SHIPS = 4;
+/** Mean damage as a share of what the ship is expected to deal, by strength; same as in win_estimate.py. */
+const USUAL_DAMAGE = { random: { average: 0.975, perStrength: 1.34 }, ranked: { average: 1.03, perStrength: 0.83 } };
 const BIG_HIT_SHARE = 0.25;
 const STREAK_WINDOW_SECONDS = 120;
 /** Smallest swing, in percentage points, worth calling a turning point. */
@@ -85,7 +90,7 @@ export function winChance(ships: RatedShip[], sunkIndex = -1): number {
  * Damage the player usually still deals from here on: their average in this ship (same formula as the
  * pre-match goal in win_estimate.py), scaled by the share of enemy health that is left.
  */
-export function usualDamageLeft(ships: RatedShip[], players: RadarPlayer[]): number {
+export function usualDamageLeft(ships: RatedShip[], players: RadarPlayer[], ranked = false): number {
   const enemies = ships.filter((s) => !isFriendly(s) && s.max_hp);
   const total = enemies.reduce((sum, s) => sum + (s.max_hp ?? 0), 0);
   if (!total) return 0;
@@ -94,9 +99,10 @@ export function usualDamageLeft(ships: RatedShip[], players: RadarPlayer[]): num
   const player = players.find((p) => self && shipKey(p.nickname, p.ship_id) === shipKey(self.name, self.ship_id));
   const expected = player?.predicted_breakdown?.expected_damage;
   // Without an expectation for the ship, one average enemy ship per battle is close to what players deal.
+  const { average, perStrength } = USUAL_DAMAGE[ranked ? "ranked" : "random"];
   const usual =
     typeof expected === "number" && expected > 0
-      ? expected * Math.max(0, 0.975 + 1.34 * (self?.strength ?? 0))
+      ? expected * Math.max(0, average + perStrength * (self?.strength ?? 0))
       : total / enemies.length;
   return usual * (left / total);
 }
@@ -159,7 +165,7 @@ export function damageGoal(ships: RatedShip[], dealt: number, chance: number, us
   return { target, state: "needed", dealt, total };
 }
 
-export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang): LiveView {
+export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang, ranked = false): LiveView {
   const ships = rateShips(battle, players, lang);
   const chance = winChance(ships);
   const swings = ships
@@ -181,7 +187,7 @@ export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang)
     },
     targets: enemies.slice(0, 2).map(toSwing),
     protect: allies.length ? toSwing(allies[0]) : null,
-    goal: self?.alive === false ? null : damageGoal(ships, battle.own.dealt, chance, usualDamageLeft(ships, players)),
+    goal: self?.alive === false ? null : damageGoal(ships, battle.own.dealt, chance, usualDamageLeft(ships, players, ranked)),
     ships: Object.fromEntries(
       ships.map((s) => [
         shipKey(s.name, s.ship_id),

@@ -242,7 +242,7 @@ export const App: React.FC = () => {
   }, []);
 
   /** Kept here so that opening a battle from the recap and coming back returns to the same day. */
-  const [recapPlace, setRecapPlace] = useState<RecapPlace>({ days: 7, date: null });
+  const [recapPlace, setRecapPlace] = useState<RecapPlace>({ days: 7, date: null, mode: "random" });
   const [liveEnabled, setLiveEnabled] = useState<boolean>(() => loadLivePref());
   const live = useLiveBattle(liveEnabled, pathStatus.valid ? pathStatus.path : null, liveMatch, lang);
 

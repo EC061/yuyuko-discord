@@ -1,6 +1,6 @@
 export type RecapVerdict =
   | "miracle" | "comeback" | "mvp" | "feast" | "carried" | "win"
-  | "throw" | "valiant" | "doomed" | "rough" | "loss" | "draw";
+  | "throw" | "valiant" | "star_kept" | "doomed" | "rough" | "loss" | "draw";
 
 export interface RecapTotals {
   battles: number;
@@ -58,7 +58,11 @@ export interface RecapDay {
   matches: RecapMatch[];
 }
 
+export type RecapMode = "random" | "ranked";
+
 export interface BattleRecap {
+  /** Absent on servers that only know random battles. */
+  mode?: RecapMode;
   totals: RecapTotals;
   luck: RecapLuck;
   days: RecapDay[];

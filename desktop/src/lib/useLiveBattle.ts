@@ -3,6 +3,7 @@ import type { Lang, LiveMatch } from "../types";
 import type { CurvePoint, LiveBattle, LiveEvent, LiveView } from "../types/live";
 import { readLiveBattle } from "./bridge";
 import { liveEvents, liveView, shipKey } from "./liveWin";
+import { isRanked } from "./matchMode";
 
 export const LIVE_PREF_KEY = "wows_live_battle";
 const POLL_MS = 1000;
@@ -48,7 +49,7 @@ export function useLiveBattle(enabled: boolean, gameDir: string | null, match: L
   const matchRef = useRef(match);
   matchRef.current = match;
   const matchId = match?.id ?? null;
-  // The forecast decides which battles have a model behind them (random battles with a usable roster).
+  // The forecast decides which battles have a model behind them (random and ranked battles with a usable roster).
   const active = enabled && !!gameDir && !!match?.summary.win_estimate;
 
   useEffect(() => {
@@ -72,7 +73,7 @@ export function useLiveBattle(enabled: boolean, gameDir: string | null, match: L
             events = [];
             curve = [];
           }
-          const view = liveView(battle, current.players, lang);
+          const view = liveView(battle, current.players, lang, isRanked(current.match_group));
           if (last) events = [...liveEvents(last, battle, current.players, lang), ...events].slice(0, MAX_EVENTS);
           if (!curve.length || battle.clock - curve[curve.length - 1].clock >= CURVE_STEP_SECONDS) {
             curve = [...curve, { clock: battle.clock, winProbability: view.winProbability }];

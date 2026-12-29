@@ -6,7 +6,7 @@ import { applyTheme } from "../lib/themes";
 export const RecapFixture: React.FC = () => {
   const params = new URLSearchParams(window.location.search);
   const mode = params.get("mode") === "dark" ? "dark" : "light";
-  const [place, setPlace] = useState<RecapPlace>({ days: Number(params.get("days")) || 7, date: params.get("date") });
+  const [place, setPlace] = useState<RecapPlace>({ days: Number(params.get("days")) || 7, date: params.get("date"), mode: params.get("battles") === "ranked" ? "ranked" : "random" });
   useEffect(() => {
     applyTheme({ theme: "porcelain", mode });
   }, [mode]);

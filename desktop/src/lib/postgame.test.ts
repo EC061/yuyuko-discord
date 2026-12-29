@@ -69,7 +69,43 @@ const roster = (): RadarPlayer[] => [
   makePlayer({ nickname: "Hidden", hidden_profile: true, post_status: "hidden" }),
 ];
 
+describe("ranked comments", () => {
+  const carry = exact({ nickname: "Solo", is_self: true, actual_rating: 9, actual_damage: 200_000, actual_frags: 3 });
+  const tags = computeMatchTags([carry], "win");
+  const texts = (outcome: string, ranked: boolean) =>
+    Array.from({ length: 400 }, (_, i) => (["zh", "en"] as const).map((l) => composeComment(carry, tagsFor(tags, carry), outcome, `m${i}`, l, ranked).text)).flat();
+
+  it("never mention random battles or teams of twelve", () => {
+    const wrong = /\dv\d\d|\d-player|divmate|排位|十一|十二|二十四|随机战|野队|eleven|twelve|twenty-four|randoms|random battle/i;
+    for (const outcome of ["win", "loss", "draw"]) {
+      expect(texts(outcome, true).filter((t) => wrong.test(t))).toEqual([]);
+    }
+    expect(texts("win", false).some((t) => wrong.test(t))).toBe(true);
+  });
+});
+
 describe("computeMatchTags", () => {
+  it("expects less spotting in ranked before calling a player a passenger", () => {
+    const players = Array.from({ length: 7 }, (_, i) =>
+      exact({ nickname: `P${i}`, actual_rating: i === 6 ? 3 : 6, actual_damage: i === 6 ? 15_000 : 80_000, actual_frags: i === 6 ? 0 : 1,
+        actual_base_xp: 1500 - i * 200, actual_spotting: 20_000 }));
+    const negative = (ranked: boolean) =>
+      tagsFor(computeMatchTags(players, "win", ranked), players[6]).some((t) => t.id === "passenger");
+    expect([negative(false), negative(true)]).toEqual([true, false]);
+  });
+
+  it("asks for a top-two place in ranked, top three in random battles", () => {
+    const team = (size: number) =>
+      Array.from({ length: size }, (_, i) =>
+        exact({ account_id: i + 1, nickname: `P${i}`, actual_rating: 6, actual_damage: 100_000 - i * 5_000, actual_spotting: 60_000 - i * 3_000, actual_frags: 1 }));
+    const allRounders = (players: RadarPlayer[], ranked = false) => {
+      const tags = computeMatchTags(players, "win", ranked);
+      return players.filter((p) => tagsFor(tags, p).some((t) => t.id === "all_rounder")).map((p) => p.nickname);
+    };
+    expect(allRounders(team(7), true)).toEqual(["P0", "P1"]);
+    expect(allRounders(team(12))).toEqual(["P0", "P1", "P2"]);
+  });
+
   it("assigns MVP to the winning side and SVP to the losing side", () => {
     const players = roster();
     const tags = computeMatchTags(players, "win");

@@ -10,6 +10,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
+import { keptStar, modeLabel } from "../../lib/matchMode";
 import { coverageExceptions } from "../../lib/postgameLayout";
 import { formatTier, shipDisplayName } from "../../lib/radarMath";
 import { formatDuration } from "../../lib/replayStats";
@@ -516,6 +517,8 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
   const om = outcomeMeta(match.outcome, match.status, zh);
   const exceptions = match.coverage.unsupported_mode ? [] : coverageExceptions(match.coverage, zh);
 
+  const starKept = keptStar(match, selfPlayer);
+
   const canPollApi =
     !hasReplay &&
     (match.status === "post_pending" ||
@@ -578,7 +581,16 @@ export const MatchHeader: React.FC<MatchHeaderProps> = ({
             <span aria-hidden="true">·</span>
             <span>{match.realm.toUpperCase()}</span>
             <span aria-hidden="true">·</span>
-            <span>{match.match_group}</span>
+            <span>{modeLabel(match.match_group, lang)}</span>
+            {starKept && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[var(--success)]" title={zh ? "输了但裸经验队内第一，不掉星" : "Lost, but first on the team by base XP keeps the star"}
+                  data-testid="star-kept">
+                  {zh ? "保星" : "Star kept"}
+                </span>
+              </>
+            )}
             {match.coverage.battle_duration_sec != null && match.coverage.battle_duration_sec > 0 && (
               <>
                 <span aria-hidden="true">·</span>

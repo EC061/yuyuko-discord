@@ -27,6 +27,7 @@ from wows_bot.services.battle_recap import (
 from wows_bot.services.divisions import division_size
 from wows_bot.services.llm_prompts import PROMPT_VERSION
 from wows_bot.services.llm_summary import LLMSummaryService
+from wows_bot.services.match_modes import is_random, is_ranked
 from wows_bot.services.postgame_analyzer import (
     FACT_SHEET_SCHEMA_VERSION,
     build_deterministic_summary_v2,
@@ -38,7 +39,6 @@ from wows_bot.services.radar import (
     MatchNotFoundError,
     match_roster_key,
     match_summary_for_client,
-    normalize_match_bucket,
     serialize_match_for_client,
 )
 from wows_bot.services.replay_results import ReplayConflictError, ReplayResultsError
@@ -198,8 +198,11 @@ async def list_matches(
     return {"matches": compact}
 
 
-def _load_recap(container: ApiContainer, owner_account_id: str, *, since: int, realm: str | None) -> list[dict[str, Any]]:
-    """Own finished random battles since `since`, one per real battle."""
+def _load_recap(
+    container: ApiContainer, owner_account_id: str, *, since: int, realm: str | None, ranked: bool = False
+) -> list[dict[str, Any]]:
+    """Own finished random or ranked battles since `since`, one per real battle."""
+    in_mode = is_ranked if ranked else is_random
     matches: list[dict[str, Any]] = []
     cursor: tuple[int, str] | None = None
     while True:
@@ -212,7 +215,7 @@ def _load_recap(container: ApiContainer, owner_account_id: str, *, since: int, r
         )
         matches += [
             m for m in page
-            if normalize_match_bucket(m["match_group"])[0] == "pvp"
+            if in_mode(m["match_group"])
             and m["outcome"] in ("win", "loss", "draw")
             and (not realm or m["realm"] == realm)
         ]
@@ -240,17 +243,20 @@ async def get_battle_recap(
     days: int = Query(default=7, ge=1, le=90),
     tz: str = Query(default="UTC", max_length=64),
     realm: str | None = Query(default=None, pattern="^(na|eu|asia)$"),
+    mode: Literal["random", "ranked"] = Query(default="random"),
     account: AppAccount = Depends(get_approved_account),
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    """Random battles recorded by the radar, per local day: matchmaking luck, results, divisions and ships."""
+    """Random or ranked battles recorded by the radar, per local day: luck, results, divisions and ships."""
     try:
         zone = ZoneInfo(tz)
     except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
         raise HTTPException(status_code=422, detail="invalid_time_zone") from exc
     since = int(recap_start(datetime.now(zone), days).timestamp())
-    entries = await asyncio.to_thread(_load_recap, container, account.id, since=since, realm=realm)
-    return build_recap(entries, tz=zone)
+    entries = await asyncio.to_thread(
+        _load_recap, container, account.id, since=since, realm=realm, ranked=mode == "ranked"
+    )
+    return {"mode": mode, **build_recap(entries, tz=zone)}
 
 
 @router.get("/matches/{match_id}")

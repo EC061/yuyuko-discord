@@ -11,6 +11,7 @@ one unified absolute 0-10 scale anchored to existing PR/WR color tiers in `pr.py
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from statistics import median
 from typing import Any
 
@@ -601,6 +602,17 @@ _V2_OBJECTIVE_BASELINES: dict[str, float] = {
     "AirCarrier": 0.25,
     "Submarine": 0.30,
 }
+# Ranked against random averages of the same player in the same ship (350 players), by class:
+# (damage, frags, spotting, potential damage, objective units). Smaller teams leave less to spot and sink,
+# and more cap time per ship. Without this, a destroyer's normal ranked battle would score as a poor one.
+# These are averages per battle, so they already hold the usual length of a ranked battle.
+RANKED_EXPECTATION_RATIOS: dict[str, tuple[float, float, float, float, float]] = {
+    "Destroyer": (0.93, 0.88, 0.62, 0.87, 1.02),
+    "Cruiser": (0.96, 0.87, 0.70, 0.88, 1.13),
+    "Battleship": (1.02, 0.92, 0.72, 0.91, 1.16),
+    "AirCarrier": (0.94, 0.85, 0.73, 1.04, 0.82),
+    "Submarine": (0.91, 0.92, 0.69, 0.86, 1.11),
+}
 # Class XP multiplier vs the lobby median (neutral until empirical baselines calibrate it).
 _V2_XP_CLASS_K: dict[str, float] = {
     "Destroyer": 1.0,
@@ -868,12 +880,14 @@ def rate_actual_match_v2(
     base_xp_match_rank: int | None = None,
     team_median_raw_xp: float | None = None,
     match_has_carriers: bool | None = None,
+    ranked: bool = False,
 ) -> dict[str, Any]:
     """Rating v2 actual performance: 0-10 score plus an Impact PR on the PR scale.
 
     `match_has_carriers`: False drops the anti-air factor (no planes to shoot), True scores it
     normally, None (roster unknown, e.g. API-only battle records) makes it reward-only so a
     zero is never counted against the player.
+    `ranked`: measure against what the same ships do in ranked battles. Classic PR keeps its usual formula.
 
     Tier A (`replay_verified`): exact replay row with raw (pre-multiplier) XP and a usable lobby
     median; XP relative to the lobby anchors 40% of the composite. Tier B (`api_exact` /
@@ -903,6 +917,16 @@ def rate_actual_match_v2(
     util = _utility_baselines(
         ship_id, tier=tier, ship_type=ship_type, population_baselines=population_baselines
     )
+    classic_expected = expected
+    ranked_objectives = 1.0
+    if ranked and ship_type in RANKED_EXPECTATION_RATIOS:
+        r_damage, r_frags, r_spotting, r_potential, ranked_objectives = RANKED_EXPECTATION_RATIOS[ship_type]
+        expected = replace(
+            expected,
+            average_damage=expected.average_damage * r_damage,
+            average_frags=expected.average_frags * r_frags,
+        )
+        util = {**util, "spotting": util["spotting"] * r_spotting, "potential": util["potential"] * r_potential}
     ctx = match_xp_context or {}
     lobby_median = ctx.get("lobby_median_raw_xp")
     valid_xp_count = ctx.get("valid_xp_count")
@@ -931,7 +955,7 @@ def rate_actual_match_v2(
     win_frac = _clamp(wins_delta / b, 0.0, 1.0)
     has_objectives = capture_points is not None or dropped_capture_points is not None
 
-    tf = _clamp(dur / V2_REFERENCE_DURATION_SEC, 0.5, 1.0) if (tier_a and dur > 0) else 1.0
+    tf = _clamp(dur / V2_REFERENCE_DURATION_SEC, 0.5, 1.0) if (tier_a and dur > 0 and not ranked) else 1.0
     weights = dict(zip(V2_FACTOR_KEYS, _V2_CLASS_WEIGHTS.get(ship_type, _V2_CLASS_WEIGHTS["Cruiser"]), strict=True))
 
     ratios: dict[str, float] = {}
@@ -955,7 +979,7 @@ def rate_actual_match_v2(
     ratios["K"] = min(2.6, math.log1p(max(0.0, frags / max(0.15, expected.average_frags))) / math.log(2.0))
     ratios["S"] = _clamp(spot / max(1.0, util["spotting"] * tf), 0.0, 2.5) if weights["S"] > 0 else 1.0
     obj_units = (capture_points or 0.0) / 60.0 + (dropped_capture_points or 0.0) / 40.0
-    obj_c = _V2_OBJECTIVE_BASELINES.get(ship_type, 0.45)
+    obj_c = _V2_OBJECTIVE_BASELINES.get(ship_type, 0.45) * ranked_objectives
     ratios["O"] = _clamp(obj_units / obj_c, 0.0, 3.0) if weights["O"] > 0 else 1.0
     if life_time_sec is not None and dur > 0:
         life_share = _clamp(life_time_sec / dur, 0.0, 1.0)
@@ -990,7 +1014,7 @@ def rate_actual_match_v2(
     impact_pr = impact_pr_from_composite(composite)
     score = v2_composite_to_score(composite)
     classic_pr = int(
-        round(calculate_pr_single_ship(battles_delta, damage_delta, frags_delta, wins_delta, expected))
+        round(calculate_pr_single_ship(battles_delta, damage_delta, frags_delta, wins_delta, classic_expected))
     )
     tier_key, color = classify_rating(score)
 
