@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from wows_bot.db.repository import BattleRecordInput, ShipMeta
+from wows_bot.services.match_modes import is_ranked
 from wows_bot.services.pr import (
     ExpectedShipValues,
     ShipNormalizedPRResult,
@@ -424,10 +425,12 @@ def _rate_ship_bucket(
     capture_points: float | None = None,
     dropped_capture_points: float | None = None,
     scores_by_ship: dict[int, list[dict[str, Any]]] | None = None,
+    mode: str = "pvp",
 ) -> dict[str, Any]:
     """Rate one ship/mode bucket with Rating v2 and overlay matching Post-Game scores when available."""
     record_in: dict[str, Any] = {
         "ship_id": ship_id,
+        "battle_type": mode,
         "battles_delta": battles,
         "wins_delta": wins,
         "damage_delta": damage,
@@ -823,6 +826,7 @@ def enrich_battle_record_rating(
         survived=bool(survived) if battles == 1 and survived is not None else None,
         capture_points=record.get("capture_points"),
         dropped_capture_points=record.get("dropped_capture_points"),
+        ranked=is_ranked(record.get("battle_type")),
     )
     impact_pr = rated["actual_impact_pr"]
     record.update(
@@ -916,6 +920,7 @@ def build_ship_stats(
                     ships_meta=ships_meta,
                     population_baselines=population_baselines,
                     scores_by_ship=mode_scores,
+                    mode=mode,
                     **_bucket_utility_averages(m_bucket),
                 )
             m_summary.update(
@@ -1063,6 +1068,7 @@ def build_player_overview(
                     ships_meta=ships_meta,
                     population_baselines=population_baselines,
                     scores_by_ship=mode_scores,
+                    mode=mode,
                     **_bucket_utility_averages(mb),
                 )
                 mode_rating_pairs[mode].append((m_rated["impact_rating"], mb_battles))

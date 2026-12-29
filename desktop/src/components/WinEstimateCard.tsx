@@ -19,7 +19,7 @@ function Row({ label, value, title }: { label: string; value: string; title?: st
 }
 
 /** Pre-match forecast: matchmaking score, win chance, own contribution and damage goal. */
-export function WinEstimateCard({ estimate, lang }: { estimate: WinEstimate; lang: Lang }) {
+export function WinEstimateCard({ estimate, lang, ranked = false }: { estimate: WinEstimate; lang: Lang; ranked?: boolean }) {
   const zh = lang === "zh";
   const room = roomBand(estimate.room_score, lang);
   const outlook = outlookBand(estimate.win_probability, lang);
@@ -46,7 +46,18 @@ export function WinEstimateCard({ estimate, lang }: { estimate: WinEstimate; lan
         >
           {zh ? "分房优劣" : "Matchup"}
         </span>
-        {estimate.preliminary && <span className="chip chip-neutral">{zh ? "初步" : "Preliminary"}</span>}
+        <span className="flex items-center gap-1">
+          {ranked && (
+            <span className="chip chip-neutral" title={
+              zh
+                ? "排位预判（实验）：实力里算进排位战绩。按玩家赛季胜率校准，还没有用实际排位对局验证过"
+                : "Ranked forecast (experimental): strength includes the ranked record. Calibrated on season win rates, not yet checked against recorded ranked battles"
+            }>
+              {zh ? "排位·实验" : "Ranked · beta"}
+            </span>
+          )}
+          {estimate.preliminary && <span className="chip chip-neutral">{zh ? "初步" : "Preliminary"}</span>}
+        </span>
       </div>
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-[28px] font-bold num leading-tight" style={{ color }}>

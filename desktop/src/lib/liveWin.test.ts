@@ -120,6 +120,8 @@ describe("live win chance", () => {
     const me = { ...player("me", 0.1), predicted_breakdown: { expected_damage: 60_000 } } as RadarPlayer;
     const usual = 60_000 * (0.975 + 0.134);
     expect(usualDamageLeft(rateShips(battle(), [me], "zh"), [me])).toBeCloseTo(usual);
+    const ranked = usualDamageLeft(rateShips(battle(), [me], "zh"), [me], true);
+    expect(ranked).toBeCloseTo(60_000 * (1.03 + 0.083)); // same line as the ranked goal in win_estimate.py
     // One enemy of four sunk and one at half health: 2.5 of 4 ships of health are left.
     const later = battle(400, { e1: sunk(300), e2: { hp: 25_000 } });
     expect(usualDamageLeft(rateShips(later, [me], "zh"), [me])).toBeCloseTo((usual * 2.5) / 4);

@@ -576,9 +576,11 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
                     (selState === "loading"
                       ? "…"
                       : selState === "first_battle"
-                        ? zh
-                          ? "首战 (0)"
-                          : "First Battle (0)"
+                        ? player.ranked_ship_battles
+                          ? "0"
+                          : zh
+                            ? "首战 (0)"
+                            : "First Battle (0)"
                         : `${player.ship_battles ?? "-"} / ${player.ship_wr ?? "-"}% / ${player.ship_avg_damage?.toLocaleString() ?? "-"}`);
 
                   const shipNormPr = numOrNull(player.account_ship_norm_pr);
@@ -631,6 +633,28 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
                           <span className="kv-label">{zh ? "本船 场次 / 胜率 / 场均" : "Ship Games / WR / DMG"}</span>
                           <span className="kv-value">{shipRowValue}</span>
                         </div>
+
+                        {typeof player.ranked_battles === "number" && (
+                          <>
+                            <div className="kv" data-testid="drawer-ranked">
+                              <span className="kv-label">{zh ? "排位 场次 / 胜率" : "Ranked Games / WR"}</span>
+                              <span className="kv-value">
+                                {player.ranked_battles.toLocaleString()} /{" "}
+                                <span style={{ color: winRateColor(player.ranked_wr ?? null) }}>
+                                  {player.ranked_wr != null ? `${player.ranked_wr}%` : "-"}
+                                </span>
+                              </span>
+                            </div>
+                            <div className="kv">
+                              <span className="kv-label">{zh ? "本船排位 场次 / 胜率 / 场均" : "Ranked in Ship / WR / DMG"}</span>
+                              <span className="kv-value">
+                                {player.ranked_ship_battles ?? 0} /{" "}
+                                {player.ranked_ship_wr != null ? `${player.ranked_ship_wr}%` : "-"} /{" "}
+                                {player.ranked_ship_avg_damage?.toLocaleString() ?? "-"}
+                              </span>
+                            </div>
+                          </>
+                        )}
 
                         {player.ship_pr != null && player.ship_pr > 0 && (
                           <div className="kv">

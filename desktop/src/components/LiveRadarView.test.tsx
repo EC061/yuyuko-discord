@@ -254,6 +254,30 @@ describe("LiveRadarView win estimate", () => {
     expect([onToggle.mock.calls.length, onToggleLock.mock.calls.length]).toEqual([2, 1]);
   });
 
+  it("shows ranked records only in ranked battles, and names the mode", () => {
+    const makePlayer = (nickname: string, team: "friendly" | "enemy") =>
+      ({
+        team, relation: team === "friendly" ? 0 : 2, nickname, account_id: nickname.length, clan_tag: "", ship_id: 1,
+        ship_name_zh: "岛风", ship_name_en: "Shimakaze", ship_tier: 10, ship_type: "Destroyer", hidden_profile: false,
+        highlight_tags: [], stats_status: "ok", account_battles: 5000, account_wr: 52, ship_battles: 9, ship_wr: 50,
+        predicted_rating: 5, predicted_tier: "average",
+      }) as unknown as RadarPlayer;
+    const players = [
+      { ...makePlayer("Me", "friendly"), is_self: true, ranked_battles: 1234, ranked_wr: 55.4, ranked_ship_battles: 32, ranked_ship_wr: 50 },
+      { ...makePlayer("Rookie", "enemy"), ranked_battles: 0, ranked_wr: null },
+      { ...makePlayer("Secret", "enemy"), hidden_profile: true, ranked_battles: 9, ranked_wr: 99 },
+    ];
+    const match = { ...makeMatch(0, 0), players, match_group: "ranked" };
+    match.summary = { ...match.summary, win_estimate: estimate };
+    const { rerender } = render(view(match));
+    expect(screen.getAllByTestId("ranked-record").map((e) => e.textContent)).toEqual(["排位55.4%1234 场", "排位没打过"]);
+    expect(screen.getByTestId("radar-summary-strip").textContent).toContain("排位战");
+    expect(screen.getByTestId("win-estimate-card").textContent).toContain("排位·实验");
+    rerender(view({ ...match, match_group: "pvp" }));
+    expect(screen.queryByTestId("ranked-record")).toBeNull();
+    expect(screen.getByTestId("win-estimate-card").textContent).not.toContain("排位");
+  });
+
   it("renders without a match", () => {
     render(view(null));
     expect(screen.queryByTestId("win-estimate-card")).toBeNull();

@@ -52,6 +52,7 @@ import {
   type RosterMetrics,
 } from "../lib/radarMath";
 import { shipKey } from "../lib/liveWin";
+import { isRanked, modeLabel } from "../lib/matchMode";
 import { outlookBand, usableEstimate } from "../lib/winEstimate";
 import { useTheme, type ThemeTokens } from "../lib/themes";
 import type { Lang, LiveMatch, LogEntry, RadarPlayer, Realm, WowsPathStatus } from "../types";
@@ -198,6 +199,15 @@ function RatingBadgeCell({
       </span>
     </div>
   );
+}
+
+/** Ranked record over all seasons, overall and in this ship. */
+function rankedRecordTitle(p: RadarPlayer, lang: Lang): string {
+  const zh = lang === "zh";
+  const row = (label: string, battles: number | null | undefined, wr: number | null | undefined) =>
+    `${label} ${battles ?? 0}${typeof wr === "number" ? ` · ${wr.toFixed(1)}%` : ""}`;
+  const damage = p.ranked_ship_avg_damage ? ` · ${p.ranked_ship_avg_damage.toLocaleString()}` : "";
+  return `${row(zh ? "排位全部赛季" : "Ranked, all seasons", p.ranked_battles, p.ranked_wr)}\n${row(zh ? "本船排位" : "Ranked in this ship", p.ranked_ship_battles, p.ranked_ship_wr)}${damage}`;
 }
 
 function TeamStat({ label, value }: { label: string; value: string }) {
@@ -430,6 +440,20 @@ export const LiveRadarView: React.FC<Props> = ({
                 <span className="truncate min-w-[3em]">{shipDisplayName(p, lang)}</span>
                 {!mirrored && <PlayerChips p={p} zh={zh} metrics={m} />}
               </div>
+              {isRanked(match?.match_group) && typeof p.ranked_battles === "number" && !p.hidden_profile && (
+                <div className={`mt-0.5 flex items-baseline gap-1 min-w-0 leading-[1.15] num text-[var(--text-secondary)] ${align}`}
+                  style={{ fontSize: `${m.subStatFs}px` }} title={rankedRecordTitle(p, lang)} data-testid="ranked-record">
+                  <span className="shrink-0">{zh ? "排位" : "Ranked"}</span>
+                  {typeof p.ranked_wr === "number" ? (
+                    <>
+                      <span className="font-semibold" style={{ color: winRateColor(p.ranked_wr) }}>{p.ranked_wr.toFixed(1)}%</span>
+                      <span className="truncate">{zh ? `${formatCompactBattles(p.ranked_battles)} 场` : `${formatCompactBattles(p.ranked_battles)} games`}</span>
+                    </>
+                  ) : (
+                    <span className="truncate">{zh ? "没打过" : "never played"}</span>
+                  )}
+                </div>
+              )}
             </div>
           );
 
@@ -533,7 +557,7 @@ export const LiveRadarView: React.FC<Props> = ({
               cellTitle = `${zh ? "单船" : "Ship"} · 0`;
               content = (
                 <span className="text-[var(--text-muted)]" style={{ fontSize: `${m.subStatFs}px` }}>
-                  {zh ? "首次" : "New"}
+                  {p.ranked_ship_battles ? (zh ? "仅排位" : "Ranked only") : zh ? "首次" : "New"}
                 </span>
               );
             } else {
@@ -701,6 +725,7 @@ export const LiveRadarView: React.FC<Props> = ({
   const fs = match?.summary.friendly;
   const es = match?.summary.enemy;
   const diff = match?.summary.rating_diff ?? 0;
+  const ranked = isRanked(match?.match_group);
   const estimate = usableEstimate(match?.summary.win_estimate);
   const chance = live?.view.winProbability ?? estimate?.win_probability;
   const outlook = estimate && chance !== undefined ? outlookBand(chance, lang) : null;
@@ -966,7 +991,7 @@ export const LiveRadarView: React.FC<Props> = ({
                   />
                 </div>
                 <div className="mt-1 meta truncate">
-                  {match.map_display_name || match.map_name} · {match.match_group}
+                  {match.map_display_name || match.map_name} · {modeLabel(match.match_group, lang)}
                 </div>
               </>
             ) : (
@@ -1011,7 +1036,7 @@ export const LiveRadarView: React.FC<Props> = ({
           {live ? (
             <LiveBattleCard live={live} lang={lang} />
           ) : (
-            estimate && <WinEstimateCard estimate={estimate} lang={lang} />
+            estimate && <WinEstimateCard estimate={estimate} lang={lang} ranked={ranked} />
           )}
 
           {/* Chart 1: Sorted Comparison */}

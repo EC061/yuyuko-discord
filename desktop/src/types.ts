@@ -215,6 +215,12 @@ export interface RadarPlayer {
   ship_wr: number | null;
   ship_avg_damage: number | null;
   ship_pr: number | null;
+  /** Ranked matches only: the player's ranked record over all seasons, overall and in this ship. */
+  ranked_battles?: number | null;
+  ranked_wr?: number | null;
+  ranked_ship_battles?: number | null;
+  ranked_ship_wr?: number | null;
+  ranked_ship_avg_damage?: number | null;
   expected_source?: ExpectedBaselineSource | null;
   predicted_rating: number | null;
   predicted_tier: string;
@@ -489,7 +495,7 @@ export type MatchReplayScanState =
   | { phase: "path-not-configured"; reason: "no_path" | "invalid_path" | "browser_runtime" }
   | { phase: "error"; code: ReplayScanErrorCode; detail?: string };
 
-/** Pre-match forecast for random battles, from the friendly side. */
+/** Pre-match forecast for random and ranked battles, from the friendly side. */
 export interface WinEstimate {
   model_version: string;
   /** Only some players' stats have loaded so far. */

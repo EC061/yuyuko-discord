@@ -1,5 +1,5 @@
 import type { Lang } from "../types";
-import type { RecapLuck, RecapVerdict } from "../types/recap";
+import type { RecapLuck, RecapMode, RecapVerdict } from "../types/recap";
 import { formatSigned } from "./winEstimate";
 
 export type VerdictTone = "good" | "bad" | "neutral";
@@ -13,6 +13,7 @@ export const VERDICTS: Record<RecapVerdict, { zh: string; en: string; tone: Verd
   win: { zh: "顺利拿下", en: "Win", tone: "good", whyZh: "正常获胜", whyEn: "A regular win" },
   throw: { zh: "优势翻车", en: "Throw", tone: "bad", whyZh: "分房大优却输了", whyEn: "Lost a clearly favoured room" },
   valiant: { zh: "虽败犹荣", en: "Valiant", tone: "neutral", whyZh: "输了但队内前列", whyEn: "Lost with a top finish" },
+  star_kept: { zh: "保星局", en: "Star kept", tone: "neutral", whyZh: "输了但裸经验队内第一，不掉星", whyEn: "Lost, but first on the team by base XP keeps the star" },
   doomed: { zh: "制裁局", en: "Doomed", tone: "neutral", whyZh: "分房大劣，输得不冤", whyEn: "Lost a clearly uphill room" },
   rough: { zh: "坐牢局", en: "Rough", tone: "bad", whyZh: "输了且队内靠后", whyEn: "Lost with a low finish" },
   loss: { zh: "失利", en: "Loss", tone: "neutral", whyZh: "正常落败", whyEn: "A regular loss" },
@@ -48,6 +49,6 @@ export function sigmaText(sigma: number | null): string {
   return sigma === null ? "-" : `${formatSigned(sigma, 1)}σ`;
 }
 
-export function recapPath(days: number, zone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
-  return `/api/v1/radar/recap?days=${days}&tz=${encodeURIComponent(zone || "UTC")}`;
+export function recapPath(days: number, mode: RecapMode, zone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
+  return `/api/v1/radar/recap?days=${days}&mode=${mode}&tz=${encodeURIComponent(zone || "UTC")}`;
 }

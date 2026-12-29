@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { LiveRadarView } from "../components/LiveRadarView";
 import { MiniPanel } from "../components/MiniView";
 import { liveEvents, liveView } from "../lib/liveWin";
+import { isRanked } from "../lib/matchMode";
 import { PlayerNotesProvider } from "../lib/playerNotes";
 import { applyTheme, type ThemeId } from "../lib/themes";
 import type { LiveState } from "../lib/useLiveBattle";
@@ -82,7 +83,7 @@ function liveStateFrom({ match, states }: InjectedFixture, lang: Lang): LiveStat
     events = [...liveEvents(states[i], b, match.players, lang), ...events];
   });
   return {
-    view: liveView(states[states.length - 1], match.players, lang),
+    view: liveView(states[states.length - 1], match.players, lang, isRanked(match.match_group)),
     events,
     curve: states.map((b) => ({ clock: b.clock, winProbability: liveView(b, match.players, lang).winProbability })),
   };

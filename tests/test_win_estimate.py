@@ -97,8 +97,8 @@ def test_hidden_players_are_counted_and_never_use_leftover_stats() -> None:
     assert est["unknown_count"] == 1
 
 
-@pytest.mark.parametrize("group", ["ranked", "cooperative", "event", "clan", ""])
-def test_only_random_battles_are_estimated(group: str) -> None:
+@pytest.mark.parametrize("group", ["cooperative", "event", "clan", ""])
+def test_other_modes_are_not_estimated(group: str) -> None:
     assert estimate_match(_roster(), match_group=group) is None
 
 

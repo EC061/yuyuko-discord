@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { apiRequest } from "../lib/bridge";
+import { modeLabel } from "../lib/matchMode";
 import { formatTier, prColor, winRateColor } from "../lib/radarMath";
 import { VERDICTS, luckSentence, recapPath, roomTint, sigmaText, type VerdictTone } from "../lib/recap";
 import { formatSigned } from "../lib/winEstimate";
 import type { Lang } from "../types";
-import type { BattleRecap, RecapDay, RecapMatch, RecapTotals } from "../types/recap";
+import type { BattleRecap, RecapDay, RecapMatch, RecapMode, RecapTotals } from "../types/recap";
 
 const DAY_OPTIONS = [7, 30, 90] as const;
 const TONE_CLASS: Record<VerdictTone, string> = { good: "chip chip-good", bad: "chip chip-danger", neutral: "chip chip-neutral" };
@@ -97,6 +98,7 @@ export interface RecapPlace {
   days: number;
   /** Selected day; null = the newest. */
   date: string | null;
+  mode: RecapMode;
 }
 
 interface Props {
@@ -106,21 +108,28 @@ interface Props {
   onOpenMatch: (matchId: string) => void;
 }
 
-/** Day-by-day recap of recorded random battles: matchmaking luck against results. */
+/** Day-by-day recap of recorded random or ranked battles: matchmaking luck against results. */
 export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenMatch }) => {
   const zh = lang === "zh";
-  const { days, date: picked } = place;
+  const { days, date: picked, mode } = place;
+  const ranked = mode === "ranked";
   const [recap, setRecap] = useState<BattleRecap | null>(null);
-  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [state, setState] = useState<"loading" | "ready" | "error" | "old_server">("loading");
   const requestSeq = useRef(0);
 
   const load = useCallback(async () => {
     const seq = ++requestSeq.current;
     setState("loading");
     try {
-      const res = await apiRequest<BattleRecap>("GET", recapPath(days));
+      const res = await apiRequest<BattleRecap>("GET", recapPath(days, mode));
       if (seq !== requestSeq.current) return;
       if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+      // Older servers ignore the mode and answer with random battles.
+      if (ranked && res.body.mode !== "ranked") {
+        setRecap(null);
+        setState("old_server");
+        return;
+      }
       setRecap(res.body);
       setState("ready");
     } catch (e) {
@@ -128,7 +137,13 @@ export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenM
       console.warn("Failed to load battle recap", e);
       setState("error");
     }
-  }, [days]);
+  }, [days, mode, ranked]);
+
+  const show = (next: Partial<RecapPlace>) => {
+    setRecap(null);
+    setState("loading");
+    onChangePlace({ days, mode, date: null, ...next });
+  };
 
   useEffect(() => {
     void load();
@@ -144,7 +159,14 @@ export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenM
     <div className="chrome-safe-t h-full overflow-y-auto p-5 space-y-3">
       <div className="flex items-center gap-2">
         <h2 className="text-[16px] font-semibold flex-1">{zh ? "每日复盘" : "Daily Recap"}</h2>
-        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => { setRecap(null); setState("loading"); onChangePlace({ days: Number(e.target.value), date: null }); }}
+        <div className="segmented" role="group" aria-label={zh ? "战斗类型" : "Battle type"}>
+          {(["random", "ranked"] as const).map((m) => (
+            <button key={m} type="button" aria-pressed={mode === m} onClick={() => mode !== m && show({ mode: m })}>
+              {modeLabel(m, lang)}
+            </button>
+          ))}
+        </div>
+        <select className="field !py-1 !px-2 text-[12px]" value={days} onChange={(e) => show({ days: Number(e.target.value) })}
           aria-label={zh ? "时间范围" : "Time range"}>
           {DAY_OPTIONS.map((d) => <option key={d} value={d}>{zh ? `近 ${d} 天` : `Last ${d} days`}</option>)}
         </select>
@@ -157,6 +179,9 @@ export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenM
       {state === "error" && (
         <div className="alert alert-danger" role="alert">{zh ? "加载失败，请重试。" : "Couldn't load the recap. Try again."}</div>
       )}
+      {state === "old_server" && (
+        <div className="alert" role="alert">{zh ? "服务器还不支持排位复盘，更新后即可使用。" : "This server doesn't support the ranked recap yet."}</div>
+      )}
       {state === "loading" && !day && (
         <div className="empty-state py-16" role="status" aria-label={zh ? "加载中" : "Loading"}>
           <Loader2 className="w-4 h-4 animate-spin" />
@@ -164,7 +189,9 @@ export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenM
       )}
       {recap && !day && state === "ready" && (
         <div className="empty-state py-16">
-          {zh ? "这段时间没有雷达记录到的随机战。" : "The radar recorded no random battles in this period."}
+          {ranked
+            ? zh ? "这段时间没有雷达记录到的排位战。" : "The radar recorded no ranked battles in this period."
+            : zh ? "这段时间没有雷达记录到的随机战。" : "The radar recorded no random battles in this period."}
         </div>
       )}
 
@@ -181,7 +208,7 @@ export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenM
               <span className="text-right">PR</span>
             </div>
               {recap.days.map((d) => (
-                <button key={d.date} type="button" onClick={() => onChangePlace({ days, date: d.date })} aria-pressed={d.date === day.date}
+                <button key={d.date} type="button" onClick={() => onChangePlace({ days, mode, date: d.date })} aria-pressed={d.date === day.date}
                   className={`${DAY_GRID} w-full px-3 py-2 text-left text-[12px] cursor-pointer ${
                     d.date === day.date ? "bg-[var(--bg-subtle)] font-semibold" : "hover:bg-[var(--bg-subtle)]"}`}>
                   <span className="num">{d.date}</span>
@@ -261,7 +288,7 @@ export const RecapView: React.FC<Props> = ({ lang, place, onChangePlace, onOpenM
             </div>
           </section>
 
-          {day.divisions.length > 0 && (
+          {!ranked && day.divisions.length > 0 && (
             <StatTable title={zh ? "单野与组队" : "Solo and division"} first={zh ? "模式" : "Mode"} zh={zh}>
               {day.divisions.map((d) => (
                 <tr key={d.size}><td className="px-3 py-1.5 font-medium">{divisionName(d.size)}</td><StatCells row={d} /></tr>
