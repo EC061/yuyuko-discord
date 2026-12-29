@@ -9,6 +9,7 @@ import {
   Medal,
   Users,
   Dices,
+  CalendarDays,
   Snowflake,
   Settings,
   Shield,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
+import { RecapView } from "./components/RecapView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
 import { FestiveView } from "./components/festive/FestiveView";
 import { PostGameView } from "./components/PostGameView";
@@ -82,7 +84,7 @@ import type {
   WowsPathStatus,
 } from "./types";
 
-type ActiveTab = "radar" | "postgame" | "festive" | ParityTab | "settings" | "admin";
+type ActiveTab = "radar" | "postgame" | "recap" | "festive" | ParityTab | "settings" | "admin";
 
 const CURRENCY_STORAGE_KEY = "wows_preferred_currency_v2";
 
@@ -993,6 +995,7 @@ export const App: React.FC = () => {
   const navItems: Array<{ id: ActiveTab; label: string; icon: React.ReactNode }> = [
     { id: "radar", label: zh ? "实时雷达" : "Live Radar", icon: <Radar className="w-4 h-4" /> },
     { id: "postgame", label: zh ? "战后总结" : "Post-Game", icon: <Trophy className="w-4 h-4" /> },
+    { id: "recap", label: zh ? "每日复盘" : "Daily Recap", icon: <CalendarDays className="w-4 h-4" /> },
     { id: "festive", label: zh ? "扫雪与船池" : "Festive & Santa", icon: <Snowflake className="w-4 h-4" /> },
     { id: "overview", label: zh ? "战绩总览" : "Overview", icon: <BarChart3 className="w-4 h-4" /> },
     { id: "ship", label: zh ? "单船查询" : "Ship Stats", icon: <Anchor className="w-4 h-4" /> },
@@ -1026,7 +1029,7 @@ export const App: React.FC = () => {
           <nav className="flex-1 px-2 pb-2 space-y-0.5 overflow-y-auto">
             {navItems.map((item, i) => {
               const active = tab === item.id;
-              const groupBreak = i === 3 || i === settingsIndex;
+              const groupBreak = item.id === "overview" || i === settingsIndex;
               return (
                 <React.Fragment key={item.id}>
                   {groupBreak && <div className="my-2 mx-2 border-t border-[var(--border-color)]" />}
@@ -1120,6 +1123,16 @@ export const App: React.FC = () => {
                 isTauriRuntime() ? (m) => void replayAttach.regenerateFromReplay(m) : undefined
               }
               replayRegenStates={replayAttach.regenStates}
+            />
+          )}
+          {tab === "recap" && (
+            <RecapView
+              key={account.id}
+              lang={lang}
+              onOpenMatch={(id) => {
+                setTab("postgame");
+                void handleSelectHistoryMatch(id);
+              }}
             />
           )}
           {tab === "festive" && (

@@ -33,6 +33,15 @@ async function mount() {
     );
     return;
   }
+  if (fixture === "recap") {
+    const { RecapFixture } = await import("./dev/RecapFixture");
+    root.render(
+      <React.StrictMode>
+        <RecapFixture />
+      </React.StrictMode>
+    );
+    return;
+  }
   if (fixture === "postgame") {
     const { PostGameFixture } = await import("./dev/PostGameFixture");
     root.render(

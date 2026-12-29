@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, ValidationError
 from wows_bot.api.app import ApiContainer, get_approved_account, get_container
 from wows_bot.config import normalize_realm
 from wows_bot.db.accounts_repo import AppAccount
+from wows_bot.services.battle_recap import build_recap, recap_entry
 from wows_bot.services.llm_prompts import PROMPT_VERSION
 from wows_bot.services.llm_summary import LLMSummaryService
 from wows_bot.services.postgame_analyzer import (
@@ -29,6 +30,7 @@ from wows_bot.services.radar import (
     MatchNotFoundError,
     match_roster_key,
     match_summary_for_client,
+    normalize_match_bucket,
     serialize_match_for_client,
 )
 from wows_bot.services.replay_results import ReplayConflictError, ReplayResultsError
@@ -186,6 +188,59 @@ async def list_matches(
             }
         )
     return {"matches": compact}
+
+
+def _load_recap(container: ApiContainer, owner_account_id: str, *, since: int, realm: str | None) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    cursor: tuple[int, str] | None = None
+    while True:
+        page = container.accounts.list_live_matches_for_owner(
+            owner_account_id,
+            limit=100,
+            since=since,
+            before_started=cursor[0] if cursor else None,
+            before_id=cursor[1] if cursor else None,
+        )
+        for m in page:
+            if normalize_match_bucket(m["match_group"])[0] != "pvp" or (realm and m["realm"] != realm):
+                continue
+            entry = recap_entry(m, _own_division_size(container, m))
+            if entry is not None:
+                entries.append(entry)
+        if len(page) < 100:
+            return entries
+        cursor = (int(page[-1]["started_at"]), str(page[-1]["id"]))
+
+
+def _own_division_size(container: ApiContainer, match: dict[str, Any]) -> int | None:
+    """Division size (1-3) from the stored replay results; None when the battle has no replay."""
+    arena_id = (match.get("coverage") or {}).get("replay_arena_unique_id")
+    me = next((p for p in match.get("players") or [] if p.get("is_self")), None)
+    if not arena_id or not me or not me.get("account_id"):
+        return None
+    results = container.accounts.get_replay_results(match_roster_key(match), int(arena_id))
+    rows = (results or {}).get("players") or []
+    mine = next((r for r in rows if r.get("account_db_id") == me["account_id"]), None)
+    if mine is None:
+        return None
+    prebattle = mine.get("prebattle_id")
+    if not prebattle:
+        return 1
+    return max(1, min(3, sum(1 for r in rows if r.get("prebattle_id") == prebattle)))
+
+
+@router.get("/recap")
+async def get_battle_recap(
+    days: int = Query(default=7, ge=1, le=90),
+    tz_offset_minutes: int = Query(default=0, ge=-840, le=840),
+    realm: str | None = Query(default=None, pattern="^(na|eu|asia)$"),
+    account: AppAccount = Depends(get_approved_account),
+    container: ApiContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Random battles recorded by the radar, per local day: matchmaking luck, results, divisions and ships."""
+    since = int(time.time()) - days * 86400
+    entries = await asyncio.to_thread(_load_recap, container, account.id, since=since, realm=realm)
+    return build_recap(entries, tz_offset_minutes=tz_offset_minutes)
 
 
 @router.get("/matches/{match_id}")

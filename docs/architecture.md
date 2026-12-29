@@ -77,7 +77,7 @@ The entrypoint is `src/wows_bot/main.py` (`wows-bot` CLI). Independent supervise
 - Factory `create_api_app` mounts three routers under `/api/v1`:
   - `routes_auth.py`: server metadata (`/meta`), email registration/login/verification/password reset, JWT refresh/logout, Discord OAuth2 PKCE flow, single-use WebSocket ticket issuance (`/ws/ticket`), and `/admin/*` management endpoints.
   - `routes_parity.py`: WoWS bindings, language preferences, personal player follows, cursor-paginated battle feed, and Discord-parity stats endpoints (JSON or on-demand rendered PNG).
-  - `routes_radar.py`: live match ingest (`/radar/ingest`), owner-scoped match history and detail (`/radar/matches`), manual post-game trigger (`/radar/matches/{match_id}/finalize`), and replay battle-results upload (`/radar/matches/{match_id}/replay-results`).
+  - `routes_radar.py`: live match ingest (`/radar/ingest`), owner-scoped match history and detail (`/radar/matches`), daily recap of recorded random battles (`/radar/recap`, `services/battle_recap.py`), manual post-game trigger (`/radar/matches/{match_id}/finalize`), and replay battle-results upload (`/radar/matches/{match_id}/replay-results`).
 - Exposes `/healthz` for reverse-proxy and container health checks.
 - Disables OpenAPI/Swagger docs (`docs_url=None, redoc_url=None`) in production.
 

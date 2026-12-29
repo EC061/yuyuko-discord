@@ -389,6 +389,13 @@ html[data-chrome="frameless"] .chrome-safe-t {
     font-weight: 600;
   }
 
+  .chip-good {
+    border-color: color-mix(in srgb, var(--friendly) 45%, var(--border-color));
+    background: color-mix(in srgb, var(--friendly) 12%, transparent);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
   .chip-warn {
     border-color: color-mix(in srgb, var(--warning) 40%, var(--border-color));
     background: transparent;
