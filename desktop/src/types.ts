@@ -487,6 +487,24 @@ export type MatchReplayScanState =
   | { phase: "path-not-configured"; reason: "no_path" | "invalid_path" | "browser_runtime" }
   | { phase: "error"; code: ReplayScanErrorCode; detail?: string };
 
+/** Pre-match forecast for random battles, from the friendly side. */
+export interface WinEstimate {
+  model_version: string;
+  /** Only some players' stats have loaded so far. */
+  preliminary: boolean;
+  /** 0..1, including the player's own strength. */
+  win_probability: number;
+  /** -100..100, matchmaking alone (own strength replaced by an average player). */
+  room_score: number;
+  /** Percentage points; null when the player's own stats are unknown. */
+  self_contribution: number | null;
+  damage_state: "needed" | "stretch" | "favoured" | "out_of_reach" | "unavailable";
+  damage_target: number | null;
+  damage_goal: number | null;
+  /** Hidden or unavailable players, counted as average. */
+  unknown_count: number;
+}
+
 export interface LiveMatch {
   id: string;
   realm: Realm;
@@ -507,6 +525,8 @@ export interface LiveMatch {
     edge: "strong_friendly" | "slight_friendly" | "even" | "slight_enemy" | "strong_enemy";
     briefing_zh: string;
     briefing_en: string;
+    /** Absent on older servers, null when the battle cannot be estimated. */
+    win_estimate?: WinEstimate | null;
   };
   players: RadarPlayer[];
 }

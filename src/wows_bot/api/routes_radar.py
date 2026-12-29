@@ -25,7 +25,12 @@ from wows_bot.services.postgame_analyzer import (
     compute_battle_key,
     validate_and_derive_timeline,
 )
-from wows_bot.services.radar import MatchNotFoundError, match_roster_key, serialize_match_for_client
+from wows_bot.services.radar import (
+    MatchNotFoundError,
+    match_roster_key,
+    match_summary_for_client,
+    serialize_match_for_client,
+)
 from wows_bot.services.replay_results import ReplayConflictError, ReplayResultsError
 
 router = APIRouter(prefix="/radar", tags=["radar"])
@@ -171,7 +176,7 @@ async def list_matches(
                 "status": m["status"],
                 "outcome": m["outcome"],
                 "coverage": m["coverage"],
-                "summary": m["summary"],
+                "summary": match_summary_for_client(m),
                 "player_count": len(m["players"]),
                 "self_ship_tier": int(self_p.get("ship_tier") or 0) if self_p else 0,
                 "self_ship_name_zh": str(self_p.get("ship_name_zh") or "") if self_p else "",

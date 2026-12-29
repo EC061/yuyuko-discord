@@ -23,7 +23,17 @@ const RevealWindowOnMount: React.FC<{ children: React.ReactNode }> = ({ children
 
 async function mount() {
   const root = ReactDOM.createRoot(document.getElementById("root")!);
-  if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("fixture") === "postgame") {
+  const fixture = import.meta.env.DEV ? new URLSearchParams(window.location.search).get("fixture") : null;
+  if (fixture === "radar") {
+    const { RadarFixture } = await import("./dev/RadarFixture");
+    root.render(
+      <React.StrictMode>
+        <RadarFixture />
+      </React.StrictMode>
+    );
+    return;
+  }
+  if (fixture === "postgame") {
     const { PostGameFixture } = await import("./dev/PostGameFixture");
     root.render(
       <React.StrictMode>

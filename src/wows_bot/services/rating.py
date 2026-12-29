@@ -25,6 +25,12 @@ from wows_bot.services.pr import (
 RATING_MODEL_VERSION = "v1"
 RATING_V2_MODEL_VERSION = "v2"
 
+# Measured on production replays (2026-12): first battles in a ship scored 0.73 +/- 0.16 below the
+# prediction (0.53 after controlling for it), and hidden profiles averaged 4.61 +/- 0.15.
+FIRST_BATTLE_IN_SHIP_ADJUSTMENT = -0.5
+HIDDEN_PROFILE_RATING_PRIOR = 4.7
+UNKNOWN_RATING_PRIOR = 5.0
+
 EXPECTED_SOURCE_EXACT = "wows_numbers_exact"
 EXPECTED_SOURCE_TIER_CLASS = "tier_class_median"
 EXPECTED_SOURCE_PRIOR = "prior_fallback"
@@ -349,8 +355,12 @@ def predict_player_rating(
     population_baselines: dict[int, dict[str, float]] | None = None,
     recent_pr_delta: float | None = None,
     recent_battles: int = 0,
+    first_battle_in_ship: bool = False,
 ) -> dict[str, Any]:
-    """Predict a player's 0.0-10.0 performance in this ship based on historic data."""
+    """Predict a player's 0.0-10.0 performance in this ship based on historic data.
+
+    `first_battle_in_ship` must only be set when the player's ship list loaded and shows no battles.
+    """
     if hidden_profile:
         return {
             "predicted_rating": None,
@@ -434,6 +444,10 @@ def predict_player_rating(
         recent_adj = max(-0.5, min(0.5, (recent_pr_delta / 400.0) * w_rec))
         blended += recent_adj
 
+    # 5. A player's first battle in a ship comes in below their usual level
+    first_battle_adj = FIRST_BATTLE_IN_SHIP_ADJUSTMENT if first_battle_in_ship and n_ship == 0 else 0.0
+    blended += first_battle_adj
+
     final = round(max(0.0, min(10.0, blended)), 2)
     tier_key, color = classify_rating(final)
 
@@ -457,6 +471,7 @@ def predict_player_rating(
             "ship_score": round(s_ship, 2),
             "ship_weight": round(w_ship, 2),
             "recent_adj": round(recent_adj, 2),
+            "first_battle_adj": first_battle_adj,
             "expected_fallback": used_fallback,
             **ship_breakdown,
             "model_version": RATING_V2_MODEL_VERSION,
@@ -1135,8 +1150,12 @@ def summarize_teams_and_briefing(
         obs_battles = [int(p["account_battles"]) for p in observed if p.get("account_battles") is not None]
         obs_pred = [float(p["predicted_rating"]) for p in observed]
 
-        # Imputed mean includes hidden/unobserved players at 5.0 prior (explicitly disclosed!)
-        imputed_pred = [*obs_pred, *([5.0] * unobserved_cnt)]
+        # Imputed mean fills in hidden and unavailable players with their priors (explicitly disclosed!)
+        imputed_pred = [
+            *obs_pred,
+            *([HIDDEN_PROFILE_RATING_PRIOR] * hidden_cnt),
+            *([UNKNOWN_RATING_PRIOR] * (unobserved_cnt - hidden_cnt)),
+        ]
 
         actual_exact = [
             float(p["actual_rating"])
