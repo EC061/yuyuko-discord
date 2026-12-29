@@ -1,5 +1,6 @@
 import React, { useEffect } from "react";
 import { LiveRadarView } from "../components/LiveRadarView";
+import { PlayerNotesProvider } from "../lib/playerNotes";
 import { applyTheme, type ThemeId } from "../lib/themes";
 import type { Lang, LiveMatch, RadarPlayer, WinEstimate } from "../types";
 
@@ -27,7 +28,7 @@ function player(team: "friendly" | "enemy", i: number): RadarPlayer {
   const strength = team === "friendly" ? 0 : 3;
   return {
     team, relation: team === "enemy" ? 2 : i === 1 ? 0 : 1, is_self: team === "friendly" && i === 1, is_bot: false,
-    is_guildmate: false, account_id: i, nickname: `${team === "friendly" ? "Ally" : "Enemy"}_${i + 1}`, clan_tag: "TEST",
+    is_guildmate: false, account_id: team === "friendly" ? 100 + i : 200 + i, nickname: `${team === "friendly" ? "Ally" : "Enemy"}_${i + 1}`, clan_tag: "TEST",
     ship_id: i, ship_name_zh: zh, ship_name_en: en, ship_tier: 10, ship_type, ship_icon: "", hidden_profile: false,
     last_battle_time: 0, last_battle_days: 0, account_battles: 4200 + i * 310, account_wr: 46 + strength + i * 0.6,
     account_pr: 800 + strength * 120 + i * 60, weighted_wr: 46 + strength + i * 0.6, stats_status: "ok",
@@ -74,6 +75,7 @@ export const RadarFixture: React.FC = () => {
     <div className="h-screen flex overflow-hidden bg-[var(--bg-app)]">
       <aside className="w-48 shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-card)]" />
       <main className="flex-1 min-w-0 h-full overflow-hidden">
+        <PlayerNotesProvider>
         <LiveRadarView
           lang={lang}
           match={buildMatch(ESTIMATES[params.get("room") || "bad"] ?? null)}
@@ -86,6 +88,7 @@ export const RadarFixture: React.FC = () => {
           onDismissPathNotice={noop} realm="asia" logs={[]} busy={false} onChangeRealm={noop} onRefresh={noop}
           onOpenReplay={noop}
         />
+        </PlayerNotesProvider>
       </main>
     </div>
   );

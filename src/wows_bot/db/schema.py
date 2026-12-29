@@ -12,7 +12,7 @@ from loguru import logger
 
 # Policy: migrations must be additive/backward-compatible because prod and staging
 # share one DB; older code must keep running on a newer schema.
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 MIGRATION_V1_SQL: tuple[str, ...] = (
     """
@@ -916,6 +916,24 @@ MIGRATION_V17_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_vortex_sampled_at ON vortex_sampled_accounts(sampled_at)",
 )
 
+# Private per-account notebook on players met in battle. No foreign key on purpose: an older build sharing
+# the database would cascade-delete notes it does not know about when it links and removes an account.
+MIGRATION_V18_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS player_notes (
+        app_account_id TEXT NOT NULL,
+        realm TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        nickname TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        entries_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (app_account_id, realm, account_id)
+    )
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_V1_SQL,
     2: MIGRATION_V2_SQL,
@@ -934,6 +952,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     15: MIGRATION_V15_SQL,
     16: MIGRATION_V16_SQL,
     17: MIGRATION_V17_SQL,
+    18: MIGRATION_V18_SQL,
 }
 
 

@@ -10,6 +10,7 @@ import {
   Users,
   Dices,
   CalendarDays,
+  NotebookPen,
   Snowflake,
   Settings,
   Shield,
@@ -19,6 +20,8 @@ import {
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
+import { PlayerNotesProvider } from "./lib/playerNotes";
+import { NotebookView } from "./components/NotebookView";
 import { RecapView } from "./components/RecapView";
 import { ParityViews, type ParityTab } from "./components/ParityViews";
 import { FestiveView } from "./components/festive/FestiveView";
@@ -84,7 +87,7 @@ import type {
   WowsPathStatus,
 } from "./types";
 
-type ActiveTab = "radar" | "postgame" | "recap" | "festive" | ParityTab | "settings" | "admin";
+type ActiveTab = "radar" | "postgame" | "recap" | "notebook" | "festive" | ParityTab | "settings" | "admin";
 
 const CURRENCY_STORAGE_KEY = "wows_preferred_currency_v2";
 
@@ -996,6 +999,7 @@ export const App: React.FC = () => {
     { id: "radar", label: zh ? "实时雷达" : "Live Radar", icon: <Radar className="w-4 h-4" /> },
     { id: "postgame", label: zh ? "战后总结" : "Post-Game", icon: <Trophy className="w-4 h-4" /> },
     { id: "recap", label: zh ? "每日复盘" : "Daily Recap", icon: <CalendarDays className="w-4 h-4" /> },
+    { id: "notebook", label: zh ? "小本本" : "Notebook", icon: <NotebookPen className="w-4 h-4" /> },
     { id: "festive", label: zh ? "扫雪与船池" : "Festive & Santa", icon: <Snowflake className="w-4 h-4" /> },
     { id: "overview", label: zh ? "战绩总览" : "Overview", icon: <BarChart3 className="w-4 h-4" /> },
     { id: "ship", label: zh ? "单船查询" : "Ship Stats", icon: <Anchor className="w-4 h-4" /> },
@@ -1013,6 +1017,7 @@ export const App: React.FC = () => {
 
   return (
     <ThemeContext.Provider value={themeCtx}>
+    <PlayerNotesProvider key={account.id}>
     <div className="h-screen flex flex-col overflow-hidden bg-[var(--bg-app)]">
       <TopDragStrip />
       <WindowControls lang={lang} />
@@ -1135,6 +1140,7 @@ export const App: React.FC = () => {
               }}
             />
           )}
+          {tab === "notebook" && <NotebookView lang={lang} />}
           {tab === "festive" && (
             <div className="chrome-safe-t h-full overflow-y-auto p-5">
               <FestiveView
@@ -1193,6 +1199,7 @@ export const App: React.FC = () => {
         </main>
       </div>
     </div>
+    </PlayerNotesProvider>
     </ThemeContext.Provider>
   );
 };

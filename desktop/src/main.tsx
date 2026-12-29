@@ -42,6 +42,15 @@ async function mount() {
     );
     return;
   }
+  if (fixture === "notebook") {
+    const { NotebookFixture } = await import("./dev/NotebookFixture");
+    root.render(
+      <React.StrictMode>
+        <NotebookFixture />
+      </React.StrictMode>
+    );
+    return;
+  }
   if (fixture === "postgame") {
     const { PostGameFixture } = await import("./dev/PostGameFixture");
     root.render(

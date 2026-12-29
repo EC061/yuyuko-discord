@@ -17,13 +17,16 @@ import {
   resolvePlayerSignalTier,
   usePrFocus,
 } from "./SignalQualityBadge";
-import type { ActualBreakdownV2, Lang, RadarPlayer, ScoreFactorItem } from "../types";
+import { PlayerNoteEditor } from "./PlayerNoteEditor";
+import type { ActualBreakdownV2, Lang, RadarPlayer, ScoreFactorItem, Realm } from "../types";
 
 export interface PlayerBreakdownDrawerProps {
   player: RadarPlayer | null;
   mode: "pregame" | "postgame";
   lang: Lang;
   onClose: () => void;
+  /** Battle on screen: enables the notebook, and is saved with new remarks. */
+  noteContext?: { realm: Realm; mapName: string };
   /** Everyone in the match; lets older ratings show a capture-less lobby as neutral rather than 0×. */
   lobbyPlayers?: RadarPlayer[];
 }
@@ -235,6 +238,7 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
   lang,
   onClose,
   lobbyPlayers,
+  noteContext,
 }) => {
   const zh = lang === "zh";
   const [prFocus] = usePrFocus();
@@ -242,7 +246,8 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
   useEffect(() => {
     if (!player) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      // Escape also cancels Chinese input composition, which must not close the drawer.
+      if (e.key === "Escape" && !e.isComposing) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -333,6 +338,19 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
               <X className="w-4 h-4" />
             </button>
           </div>
+
+          {noteContext && player.account_id && !player.is_self && !player.is_bot && (
+            <PlayerNoteEditor
+              key={player.account_id}
+              target={{ realm: noteContext.realm, account_id: player.account_id, nickname: player.nickname }}
+              lang={lang}
+              battle={{
+                map_name: noteContext.mapName,
+                ship_name_zh: player.ship_name_zh,
+                ship_name_en: player.ship_name_en,
+              }}
+            />
+          )}
 
           {mode === "postgame" ? (
             <>

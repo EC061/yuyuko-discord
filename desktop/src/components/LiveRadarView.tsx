@@ -12,6 +12,7 @@ import {
   TrendingDown,
 } from "lucide-react";
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
+import { noteTooltip, tagLabel, usePlayerNotes } from "../lib/playerNotes";
 import { WinEstimateCard } from "./WinEstimateCard";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { describeExpectedSource, isExpectedFallback, usePrFocus } from "./SignalQualityBadge";
@@ -221,6 +222,7 @@ export const LiveRadarView: React.FC<Props> = ({
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const { tokens } = useTheme();
   const [prFocus] = usePrFocus();
+  const notebook = usePlayerNotes();
 
   const [displayStyle, setDisplayStyle] = useState<"mirror" | "standard">("mirror");
   const [sortMode, setSortMode] = useState<RadarSortMode>("class_tier_wr");
@@ -359,6 +361,7 @@ export const LiveRadarView: React.FC<Props> = ({
       >
         {rows.map((p, idx) => {
           const displayName = hideNames && !p.is_self ? `Player #${idx + 1}` : p.nickname;
+          const note = match ? notebook?.find(match.realm, p.account_id) ?? null : null;
           const align = mirrored ? "justify-end text-right" : "justify-start text-left";
           const playerBlock = (
             <div className={`min-w-0 flex-1 overflow-hidden ${mirrored ? "text-right" : "text-left"}`}>
@@ -378,6 +381,13 @@ export const LiveRadarView: React.FC<Props> = ({
                 >
                   {displayName}
                 </span>
+                {!hideNames && note && (
+                  <span className="chip chip-neutral min-w-[2.6em] max-w-[4.6em] shrink-[2] overflow-hidden" title={noteTooltip(note, lang)}
+                    style={{ fontSize: `${m.chipFs}px`, height: `${m.chipH}px`, padding: "0 0.35em" }} data-testid="note-badge">
+                    <span className="truncate" aria-hidden="true">{note.tags[0] ? tagLabel(note.tags[0], lang) : zh ? "有记录" : "Note"}</span>
+                    <span className="sr-only">{noteTooltip(note, lang)}</span>
+                  </span>
+                )}
                 {!p.hidden_profile && p.last_battle_days != null && (
                   <sup
                     className="text-[var(--text-muted)] num shrink-0"
@@ -1101,6 +1111,7 @@ export const LiveRadarView: React.FC<Props> = ({
 
       <PlayerBreakdownDrawer
         player={selectedPlayer}
+        noteContext={match ? { realm: match.realm, mapName: match.map_display_name || match.map_name } : undefined}
         mode="pregame"
         lang={lang}
         onClose={() => setSelectedPlayerKey(null)}

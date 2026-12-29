@@ -1272,6 +1272,7 @@ export const PostGameView: React.FC<Props> = ({
 
       <PlayerBreakdownDrawer
         player={breakdownPlayer}
+        noteContext={match ? { realm: match.realm, mapName: match.map_display_name || match.map_name } : undefined}
         mode="postgame"
         lang={lang}
         lobbyPlayers={match?.players}
