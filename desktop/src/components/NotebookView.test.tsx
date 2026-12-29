@@ -30,7 +30,7 @@ describe("notebook", () => {
     api.mockResolvedValueOnce(reply({ note: note({ tags: ["大佬", "坑"] }) }));
     fireEvent.click(screen.getByLabelText("贴上标签 坑"));
     await screen.findByLabelText("取下标签 坑");
-    expect(api).toHaveBeenLastCalledWith("PUT", "/api/v1/notes/asia/7/tags", { nickname: "Foe", tags: ["大佬", "坑"] });
+    expect(api).toHaveBeenLastCalledWith("PUT", "/api/v1/notes/asia/7/tags", { nickname: "Foe", add: ["坑"] });
 
     api.mockResolvedValueOnce(reply({ note: note({ entries: [
       { id: "e1", at: 1798303947, text: "抢点快", map_name: "冲绳", ship_name_zh: "大和", ship_name_en: "Yamato" },
@@ -46,10 +46,38 @@ describe("notebook", () => {
     api.mockResolvedValueOnce(reply({ notes: [] }));
     render(<PlayerNotesProvider><PlayerNoteEditor target={target} lang="en" /></PlayerNotesProvider>);
     api.mockResolvedValueOnce(reply({ detail: "x" }, 500));
-    fireEvent.change(screen.getByLabelText("Remark"), { target: { value: "hello" } });
+    fireEvent.change(await screen.findByLabelText("Remark"), { target: { value: "hello" } });
     fireEvent.click(screen.getByText("Save"));
     expect((await screen.findByRole("alert")).textContent).toContain("Couldn't save");
     expect((screen.getByLabelText("Remark") as HTMLInputElement).value).toBe("hello");
+  });
+
+  it("does not allow changes until the notes are loaded", async () => {
+    api.mockResolvedValueOnce(reply({}, 500));
+    render(<PlayerNotesProvider><PlayerNoteEditor target={target} lang="zh" /></PlayerNotesProvider>);
+    expect(screen.getByRole("status")).toBeTruthy();
+    await screen.findByRole("alert");
+    expect(screen.queryByLabelText("贴上标签 坑")).toBeNull();
+    api.mockResolvedValueOnce(reply({ notes: [note()] }));
+    fireEvent.click(screen.getByText("重试"));
+    expect(await screen.findByLabelText("取下标签 大佬")).toBeTruthy();
+  });
+
+  it("sends changes to one player one after another", async () => {
+    api.mockResolvedValueOnce(reply({ notes: [note({ tags: ["a", "b"] })] }));
+    const editor = (key: string) => <PlayerNoteEditor key={key} target={target} lang="en" />;
+    const { rerender } = render(<PlayerNotesProvider>{editor("1")}</PlayerNotesProvider>);
+    await screen.findByLabelText("Remove tag a");
+    let finishFirst: (v: never) => void = () => undefined;
+    api.mockImplementationOnce(() => new Promise((r) => { finishFirst = r as typeof finishFirst; }));
+    fireEvent.click(screen.getByLabelText("Remove tag a"));
+    rerender(<PlayerNotesProvider>{editor("2")}</PlayerNotesProvider>); // drawer closed and reopened
+    api.mockResolvedValueOnce(reply({ note: note({ tags: ["c"] }) }));
+    fireEvent.click(screen.getByLabelText("Remove tag b"));
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(2)); // the second waits for the first
+    finishFirst(reply({ note: note({ tags: ["b"] }) }));
+    expect(await screen.findByLabelText("Remove tag c")).toBeTruthy();
+    expect(api).toHaveBeenCalledTimes(3);
   });
 
   it("lists, searches and deletes after confirmation", async () => {

@@ -17,6 +17,9 @@ from wows_bot.db.accounts_repo import AppAccount
 
 router = APIRouter(prefix="/notes", tags=["notes"])
 
+# Linking two accounts can leave a note above these limits. Nothing is dropped then: removing always
+# works, and adding works again once the note is below the limit.
+MAX_TAGS_PER_PLAYER = 8
 MAX_ENTRIES_PER_PLAYER = 50
 
 Tag = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16)]
@@ -25,8 +28,11 @@ PlayerId = Annotated[int, Path(gt=0, le=2**53)]
 
 
 class TagsRequest(BaseModel):
+    """Changes rather than the whole list, so two clients never overwrite each other's tags."""
+
     nickname: str = Field(default="", max_length=64)
-    tags: list[Tag] = Field(max_length=8)
+    add: list[Tag] = Field(default_factory=list, max_length=MAX_TAGS_PER_PLAYER)
+    remove: list[str] = Field(default_factory=list, max_length=64)
 
 
 class EntryRequest(BaseModel):
@@ -64,7 +70,7 @@ async def list_notes(
 
 
 @router.put("/{realm}/{account_id}/tags")
-async def set_tags(
+async def change_tags(
     realm: str,
     account_id: PlayerId,
     body: TagsRequest,
@@ -72,7 +78,11 @@ async def set_tags(
     container: ApiContainer = Depends(get_container),
 ) -> dict[str, Any]:
     def change(note: dict[str, Any]) -> None:
-        note["tags"] = list(dict.fromkeys(body.tags))
+        kept = [t for t in note["tags"] if t not in body.remove]
+        tags = list(dict.fromkeys([*kept, *body.add]))
+        if len(tags) > MAX_TAGS_PER_PLAYER and len(tags) > len(kept):
+            raise ValueError("tag_limit_reached")
+        note["tags"] = tags
         note["nickname"] = body.nickname or note["nickname"]
 
     return await _change(container, account, realm, account_id, change)

@@ -916,7 +916,8 @@ MIGRATION_V17_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_vortex_sampled_at ON vortex_sampled_accounts(sampled_at)",
 )
 
-# Private per-account notebook on players met in battle.
+# Private per-account notebook on players met in battle. No foreign key on purpose: an older build sharing
+# the database would cascade-delete notes it does not know about when it links and removes an account.
 MIGRATION_V18_SQL: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS player_notes (
@@ -928,8 +929,7 @@ MIGRATION_V18_SQL: tuple[str, ...] = (
         entries_json TEXT NOT NULL DEFAULT '[]',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        PRIMARY KEY (app_account_id, realm, account_id),
-        FOREIGN KEY (app_account_id) REFERENCES app_accounts(id) ON DELETE CASCADE
+        PRIMARY KEY (app_account_id, realm, account_id)
     )
     """,
 )

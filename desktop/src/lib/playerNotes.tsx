@@ -46,7 +46,8 @@ interface NotesApi {
   find: (realm: string, accountId: number | null | undefined) => PlayerNote | null;
   reload: () => Promise<void>;
   /** Each change resolves to false when the server refused or could not be reached. */
-  setTags: (target: NoteTarget, tags: string[]) => Promise<boolean>;
+  addTag: (target: NoteTarget, tag: string) => Promise<boolean>;
+  removeTag: (target: NoteTarget, tag: string) => Promise<boolean>;
   addEntry: (target: NoteTarget, draft: EntryDraft) => Promise<boolean>;
   removeEntry: (target: NoteTarget, entryId: string) => Promise<boolean>;
   removeNote: (target: NoteTarget) => Promise<boolean>;
@@ -90,7 +91,7 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
     };
   }, [reload]);
 
-  const change = useCallback(
+  const send = useCallback(
     async (target: NoteTarget, method: "PUT" | "POST" | "DELETE", suffix: string, body?: unknown): Promise<boolean> => {
       try {
         const res = await apiRequest<{ note?: PlayerNote | null }>(
@@ -116,13 +117,29 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
     [reload]
   );
 
+  /** One change per player at a time, so an older answer can never replace a newer one. */
+  const queues = useRef(new Map<string, Promise<boolean>>());
+  const change = useCallback(
+    (...args: Parameters<typeof send>): Promise<boolean> => {
+      const key = noteKey(args[0].realm, args[0].account_id);
+      const next = (queues.current.get(key) ?? Promise.resolve(true)).then(() => send(...args));
+      queues.current.set(key, next);
+      void next.finally(() => {
+        if (queues.current.get(key) === next) queues.current.delete(key);
+      });
+      return next;
+    },
+    [send]
+  );
+
   const api = useMemo<NotesApi>(
     () => ({
       notes: [...byKey.values()].sort((a, b) => b.updated_at - a.updated_at),
       status,
       find: (realm, accountId) => (accountId == null ? null : byKey.get(noteKey(realm, accountId)) ?? null),
       reload,
-      setTags: (t, tags) => change(t, "PUT", "/tags", { nickname: t.nickname, tags }),
+      addTag: (t, tag) => change(t, "PUT", "/tags", { nickname: t.nickname, add: [tag] }),
+      removeTag: (t, tag) => change(t, "PUT", "/tags", { nickname: t.nickname, remove: [tag] }),
       addEntry: (t, draft) => change(t, "POST", "/entries", { nickname: t.nickname, ...draft }),
       removeEntry: (t, id) => change(t, "DELETE", `/entries/${encodeURIComponent(id)}`),
       removeNote: (t) => change(t, "DELETE", ""),

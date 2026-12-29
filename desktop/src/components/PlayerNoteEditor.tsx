@@ -37,8 +37,24 @@ export function PlayerNoteEditor({ target, lang, battle }: Props) {
   const addTag = (tag: string, done?: () => void) => {
     const clean = tag.trim().slice(0, MAX_TAG_LENGTH);
     if (!clean || tags.includes(clean) || tags.length >= MAX_TAGS) return;
-    void run(() => api.setTags(target, [...tags, clean]), done);
+    void run(() => api.addTag(target, clean), done);
   };
+
+  if (api.status !== "ready") {
+    return (
+      <section className="card p-3 flex items-center gap-2 text-[12px]" data-testid="player-note-editor">
+        <h3 className="text-[13px] font-semibold flex-1">{zh ? "小本本" : "Notebook"}</h3>
+        {api.status === "loading" ? (
+          <span role="status" className="text-[var(--text-secondary)]">{zh ? "加载中…" : "Loading…"}</span>
+        ) : (
+          <>
+            <span role="alert">{zh ? "加载失败。" : "Couldn't load."}</span>
+            <button type="button" className="btn !px-2 !py-1" onClick={() => void api.reload()}>{zh ? "重试" : "Try again"}</button>
+          </>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="card p-3 space-y-2" data-testid="player-note-editor">
@@ -47,7 +63,7 @@ export function PlayerNoteEditor({ target, lang, battle }: Props) {
         {tags.map((t) => (
           <button key={t} type="button" disabled={busy} className="chip chip-good cursor-pointer"
             aria-label={zh ? `取下标签 ${t}` : `Remove tag ${t}`}
-            onClick={() => void run(() => api.setTags(target, tags.filter((x) => x !== t)))}>
+            onClick={() => void run(() => api.removeTag(target, t))}>
             {t}<X className="w-3 h-3" />
           </button>
         ))}
