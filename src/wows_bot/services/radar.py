@@ -239,7 +239,8 @@ _RANKED_FIELDS: tuple[str, ...] = (
     "ranked_battles", "ranked_wr", "ranked_ship_battles", "ranked_ship_wr", "ranked_ship_avg_damage",
 )
 _RANKED_COUNTERS: tuple[str, ...] = (
-    "wins", "damage_dealt", "frags", "damage_scouting", "art_agro", "torpedo_agro",
+    "battles", "wins", "survived_battles", "damage_dealt", "frags", "xp", "damage_scouting", "art_agro",
+    "torpedo_agro", "planes_killed",
 )
 
 
@@ -249,12 +250,14 @@ def _ranked_loaded(ships: list[dict[str, Any]]) -> bool:
 
 
 def _ranked_bucket(ship_entry: dict[str, Any]) -> dict[str, int] | None:
-    """Ranked counters of one ship; None when some are missing, which must not read as zero wins or damage."""
+    """Ranked counters of one ship; None when some are missing, which must not read as zero wins or damage.
+
+    No bucket at all, or an explicit zero, means the ship was never taken into ranked.
+    """
     raw = ship_entry.get("rank_solo") or {}
-    bucket = extract_mode_bucket(ship_entry, "rank_solo")
-    if bucket["battles"] > 0 and any(raw.get(k) is None for k in _RANKED_COUNTERS):
+    if raw and raw.get("battles") != 0 and any(raw.get(k) is None for k in _RANKED_COUNTERS):
         return None
-    return bucket
+    return extract_mode_bucket(ship_entry, "rank_solo")
 
 
 def _ranked_record(ships: list[dict[str, Any]], ship_id: int) -> dict[str, Any]:
@@ -375,7 +378,11 @@ def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
         and not ((is_enemy or not is_self) and k in _SELF_ONLY_EARNING_KEYS)
         and not (p.get("hidden_profile") and k in _RANKED_FIELDS)
     }
-    if "strength" not in out:  # saved before strengths were kept
+    if p.get("hidden_profile"):
+        # Found out after the stats had loaded: what was worked out from them stays on the server.
+        out["strength"] = None
+        out["predicted_breakdown"] = {}
+    elif "strength" not in out:  # saved before strengths were kept
         out["strength"] = _rounded_strength(p)
     bd = out.get("earned_breakdown")
     if isinstance(bd, dict):
@@ -1618,7 +1625,11 @@ class RadarService:
 
                     # Capture mode-specific pre-match snapshot for post-game diff (never touches legacy ship_snapshots!)
                     if can_capture_baseline:
-                        p["pre_ship_snapshot"] = extract_mode_bucket(active_ship_entry, stats_bucket)
+                        p["pre_ship_snapshot"] = (
+                            _ranked_bucket(active_ship_entry)
+                            if ranked
+                            else extract_mode_bucket(active_ship_entry, stats_bucket)
+                        )
                     elif stats_bucket is not None:
                         p["pre_ship_snapshot"] = None
                 else:
@@ -1678,7 +1689,11 @@ class RadarService:
                     expected_map=expected_map,
                     ships_meta=ships_meta,
                     population_baselines=pop_baselines,
-                    first_battle_in_ship=bool(pr_rows) and _confirmed_unplayed(active_ship_entry),
+                    first_battle_in_ship=(
+                        bool(pr_rows)
+                        and _confirmed_unplayed(active_ship_entry)
+                        and (not ranked or p.get("ranked_ship_battles") == 0)
+                    ),
                 )
                 p["predicted_rating"] = pred["predicted_rating"]
                 p["predicted_tier"] = pred["tier_key"]
@@ -3270,7 +3285,13 @@ class RadarService:
 
                 if not entries:
                     continue
-                cur_bucket = extract_mode_bucket(entries[0], stats_bucket)
+                if is_ranked(match_doc["match_group"]):
+                    complete = _ranked_bucket(entries[0])
+                    if complete is None:
+                        continue  # some counters are missing: keep pending and ask again
+                    cur_bucket = complete
+                else:
+                    cur_bucket = extract_mode_bucket(entries[0], stats_bucket)
                 pre_bucket = p["pre_ship_snapshot"]
                 b_delta = int(cur_bucket["battles"]) - int(pre_bucket.get("battles") or 0)
                 if b_delta <= 0:

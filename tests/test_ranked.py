@@ -166,11 +166,14 @@ def test_ranked_battles_in_a_ship_are_not_a_first_battle() -> None:
 def test_a_player_found_to_be_hidden_later_keeps_no_ranked_record() -> None:
     late = _player("enemy", **_ranked_record([{"ship_id": SHIP, "rank_solo": _bucket(50, 30, 40_000)}], SHIP))
     assert serialize_player_for_client(late)["ranked_battles"] == 50
+    late.update(strength=0.05, predicted_breakdown={"damage_ratio": 1.2})
     polled = {**late, "hidden_profile": True}  # the post-game poll only sets the flag
     _apply_account_info(late, {"hidden_profile": True}, now=NOW, unsupported_mode=False)
     for p in (late, polled):
         sent = serialize_player_for_client(p)
         assert not [k for k in sent if k.startswith("ranked_")] and sent["strength"] is None
+        assert sent["predicted_breakdown"] == {}
+    assert polled["strength"] == 0.05  # the stored forecast keeps its numbers
 
 
 def test_missing_ranked_statistics_are_unknown_not_zero() -> None:
@@ -195,18 +198,19 @@ def _bucket(battles: int, wins: int, damage: int) -> dict[str, int]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ranked_loaded", [True, False])
-async def test_ranked_battle_from_start_to_result(tmp_path: Path, ranked_loaded: bool) -> None:
+@pytest.mark.parametrize("before", ["complete", "absent", "partial"])
+async def test_ranked_battle_from_start_to_result(tmp_path: Path, before: str) -> None:
     """7v7 where the player only ever took this ship into ranked: roster, forecast, then the result.
 
-    When the ranked statistics are missing at the start, the first later answer must not count as one battle.
+    When ranked statistics are missing at the start, the first later answer must not count as one battle. When they
+    are missing at the end, the result waits for the next answer.
     """
     dbm = DatabaseManager(tmp_path / "ranked.db").open()
     repo, accounts = Repository(dbm), AccountsRepository(dbm)
     wg = WGApiClient("test_key", rate_per_sec=500.0)
     radar = RadarService(repo, accounts, wg, EventBus())
     started = int(time.time()) - 120
-    over = False
+    over = cut_short = False
     names = {1000 + i: f"Player{i}" for i in range(14)}
     hidden = 1013
 
@@ -221,8 +225,10 @@ async def test_ranked_battle_from_start_to_result(tmp_path: Path, ranked_loaded:
             {"ship_id": SHIP, "pvp": _bucket(0, 0, 0), "rank_solo": ranked},
             {"ship_id": OTHER, "pvp": _bucket(3000, 1530, 95_000), "rank_solo": _bucket(100, 50, 90_000)},
         ]
-        if not over and not ranked_loaded:
+        if not over and before == "absent":
             data = [{k: v for k, v in e.items() if k != "rank_solo"} for e in data]
+        if (not over and before == "partial") or cut_short:
+            data = [{**e, "rank_solo": {"battles": e["rank_solo"]["battles"]}} for e in data]
         return httpx.Response(200, json={"status": "ok", "data": {str(aid): data}})
 
     def info(req: httpx.Request) -> httpx.Response:
@@ -261,7 +267,8 @@ async def test_ranked_battle_from_start_to_result(tmp_path: Path, ranked_loaded:
 
             loaded = serialize_match_for_client(accounts.get_live_match_for_owner(match["id"], owner.id))
             me = next(p for p in loaded["players"] if p["is_self"])
-            if not ranked_loaded:
+            if before != "complete":
+                assert me["predicted_breakdown"]["first_battle_adj"] == 0.0  # unknown is not a first battle
                 assert me["ranked_battles"] is None
                 assert loaded["summary"]["win_estimate"]["win_probability"] == pytest.approx(0.5, abs=0.01)
                 over = True
@@ -281,8 +288,13 @@ async def test_ranked_battle_from_start_to_result(tmp_path: Path, ranked_loaded:
             assert forecast["model_version"] == "wr1" and forecast["unknown_count"] == 1
             assert forecast["win_probability"] > 0.55 and forecast["damage_state"] != "unavailable"
 
-            over = True
-            assert await radar.process_postgame_poll(match["id"], attempt=0, lang="zh") is True
+            over = cut_short = True
+            assert await radar.process_postgame_poll(match["id"], attempt=0, lang="zh") is False
+            waiting = accounts.get_live_match_for_owner(match["id"], owner.id)
+            assert {p["post_status"] for p in waiting["players"]} == {"pending", "hidden"}
+
+            cut_short = False
+            assert await radar.process_postgame_poll(match["id"], attempt=1, lang="zh") is True
             final = serialize_match_for_client(accounts.get_live_match_for_owner(match["id"], owner.id))
             assert (final["status"], final["outcome"]) == ("completed", "win")
             assert final["coverage"]["exact_count"] == 13
