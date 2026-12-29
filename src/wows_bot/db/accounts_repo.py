@@ -506,6 +506,7 @@ class AccountsRepository:
                     [app_account_id, other.id],
                 )
                 tx.execute("DELETE FROM app_follows WHERE app_account_id = ?", [other.id])
+                self._merge_player_notes_tx(tx, source_id=other.id, target_id=app_account_id)
 
                 # Re-parent live_matches, avoiding idempotency key collisions
                 tx.execute(
@@ -908,6 +909,7 @@ class AccountsRepository:
             tx.execute("DELETE FROM app_sessions WHERE account_id = ?", [app_account_id])
             tx.execute("DELETE FROM email_action_tokens WHERE account_id = ?", [app_account_id])
             tx.execute("DELETE FROM app_follows WHERE app_account_id = ?", [app_account_id])
+            tx.execute("DELETE FROM player_notes WHERE app_account_id = ?", [app_account_id])
             tx.execute("DELETE FROM live_matches WHERE owner_account_id = ?", [app_account_id])
             # Delete ONLY synthetic desktop-only bindings/prefs/WG auths; strictly preserve real Discord user rows!
             tx.execute("DELETE FROM user_bindings WHERE discord_user_id = ?", [synthetic_owner])
@@ -1360,6 +1362,103 @@ class AccountsRepository:
     # ------------------------------------------------------------------
     # Personal Desktop Follows & Resumable Cursor Battle Feed
     # ------------------------------------------------------------------
+    # Notebook: private tags and dated remarks about players
+    @staticmethod
+    def _decode_player_note(row: Any) -> dict[str, Any]:
+        return {
+            "realm": str(row["realm"]),
+            "account_id": int(row["account_id"]),
+            "nickname": str(row["nickname"]),
+            "tags": json.loads(row["tags_json"]),
+            "entries": json.loads(row["entries_json"]),
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def list_player_notes(self, app_account_id: str) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM player_notes WHERE app_account_id = ? ORDER BY updated_at DESC, account_id",
+            [app_account_id],
+        )
+        return [self._decode_player_note(r) for r in rows]
+
+    def update_player_note(
+        self,
+        app_account_id: str,
+        realm: Realm,
+        account_id: int,
+        *,
+        change: Callable[[dict[str, Any]], None],
+        max_players: int = 2000,
+    ) -> dict[str, Any] | None:
+        """Apply `change` to one note inside a write transaction. An empty note is removed (returns None)."""
+        now = int(time.time())
+        key = [app_account_id, realm, account_id]
+        where = "app_account_id = ? AND realm = ? AND account_id = ?"
+        with self.db.transaction() as tx:
+            rows = tx.query(f"SELECT * FROM player_notes WHERE {where}", key)
+            if rows:
+                note = self._decode_player_note(rows[0])
+            else:
+                count = tx.query("SELECT COUNT(*) AS c FROM player_notes WHERE app_account_id = ?", [app_account_id])
+                if int(count[0]["c"]) >= max_players:
+                    raise ValueError("note_limit_reached")
+                note = {"realm": realm, "account_id": account_id, "nickname": "", "tags": [], "entries": [],
+                        "created_at": now}
+            change(note)
+            note["updated_at"] = now
+            if not note["tags"] and not note["entries"]:
+                tx.execute(f"DELETE FROM player_notes WHERE {where}", key)
+                return None
+            self._save_player_note_tx(tx, app_account_id, note)
+            return note
+
+    def delete_player_note(self, app_account_id: str, realm: Realm, account_id: int) -> None:
+        with self.db.transaction() as tx:
+            tx.execute(
+                "DELETE FROM player_notes WHERE app_account_id = ? AND realm = ? AND account_id = ?",
+                [app_account_id, realm, account_id],
+            )
+
+    @staticmethod
+    def _save_player_note_tx(tx: Any, app_account_id: str, note: dict[str, Any]) -> None:
+        tx.execute(
+            """
+            INSERT INTO player_notes (
+                app_account_id, realm, account_id, nickname, tags_json, entries_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(app_account_id, realm, account_id) DO UPDATE SET
+                nickname = excluded.nickname, tags_json = excluded.tags_json,
+                entries_json = excluded.entries_json, updated_at = excluded.updated_at
+            """,
+            [
+                app_account_id, note["realm"], note["account_id"], note["nickname"],
+                json.dumps(note["tags"], ensure_ascii=False), json.dumps(note["entries"], ensure_ascii=False),
+                note["created_at"], note["updated_at"],
+            ],
+        )
+
+    def _merge_player_notes_tx(self, tx: Any, *, source_id: str, target_id: str) -> None:
+        """Move notes to another account; notes on the same player keep both sides' tags and remarks."""
+        mine = {
+            (n["realm"], n["account_id"]): n
+            for n in map(
+                self._decode_player_note,
+                tx.query("SELECT * FROM player_notes WHERE app_account_id = ?", [target_id]),
+            )
+        }
+        for row in tx.query("SELECT * FROM player_notes WHERE app_account_id = ?", [source_id]):
+            note = self._decode_player_note(row)
+            kept = mine.get((note["realm"], note["account_id"]))
+            if kept is not None:
+                note["tags"] = list(dict.fromkeys([*kept["tags"], *note["tags"]]))
+                note["entries"] = sorted([*kept["entries"], *note["entries"]], key=lambda e: e["at"], reverse=True)
+                note["nickname"] = kept["nickname"] or note["nickname"]
+                note["created_at"] = min(kept["created_at"], note["created_at"])
+                note["updated_at"] = max(kept["updated_at"], note["updated_at"])
+            self._save_player_note_tx(tx, target_id, note)
+        tx.execute("DELETE FROM player_notes WHERE app_account_id = ?", [source_id])
+
     def add_follow(
         self, app_account_id: str, realm: Realm, account_id: int, nickname: str, *, max_follows: int = 50
     ) -> None:
