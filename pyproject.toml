@@ -18,6 +18,7 @@ dependencies = [
     "pydantic>=2.8.0",
     "pydantic-settings>=2.4.0",
     "pyjwt>=2.9.0",
+    "tzdata>=2026.6",
     "uvicorn[standard]>=0.32.0",
     "yarl>=1.9.0",
 ]
