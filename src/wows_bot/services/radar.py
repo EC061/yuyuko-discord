@@ -245,13 +245,19 @@ def _has_any_result(match_doc: dict[str, Any], players: list[dict[str, Any]]) ->
     )
 
 
+def _rounded_strength(player: dict[str, Any]) -> float | None:
+    strength = player_strength(player)
+    return None if strength is None else round(strength, 4)
+
+
 def _build_match_summary(
     match_doc: dict[str, Any], players: list[dict[str, Any]], *, lang: str, finished: bool = False
 ) -> dict[str, Any]:
     """Team summary plus the pre-match win estimate.
 
     Once a battle has any result, the stored estimate is kept as it was, even if it is preliminary
-    or None: results and later profile changes must not rewrite the forecast.
+    or None: results and later profile changes must not rewrite the forecast. Player strengths are
+    stored and frozen with it.
     """
     summary = summarize_teams_and_briefing(players, lang=lang)
     previous = match_doc.get("summary") or {}
@@ -259,6 +265,9 @@ def _build_match_summary(
     if finished and "win_estimate" in previous:
         summary["win_estimate"] = previous["win_estimate"]
     else:
+        # Kept with the forecast it belongs to: the live view and the curve must start from the same numbers.
+        for p in players:
+            p["strength"] = _rounded_strength(p)
         summary["win_estimate"] = estimate_match(players, match_group=str(match_doc.get("match_group") or ""))
     return summary
 
@@ -303,8 +312,8 @@ def serialize_player_for_client(p: dict[str, Any]) -> dict[str, Any]:
         and not (is_enemy and k in ("earned_xp", "earned_credits"))
         and not ((is_enemy or not is_self) and k in _SELF_ONLY_EARNING_KEYS)
     }
-    strength = player_strength(p)
-    out["strength"] = None if strength is None else round(strength, 4)
+    if "strength" not in out:  # saved before strengths were kept
+        out["strength"] = _rounded_strength(p)
     bd = out.get("earned_breakdown")
     if isinstance(bd, dict):
         sources = [

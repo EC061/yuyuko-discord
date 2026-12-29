@@ -9,10 +9,11 @@ import { shipDisplayName } from "./radarMath";
  *
  * Fitted on 74 production battles with kill timelines. In cross-validation it picks the winner in 82%
  * of snapshots, against 70% for the pre-match forecast alone. STRENGTH_WEIGHT equals the pre-match slope
- * (`TEAM_SLOPE` in win_estimate.py), so the number does not jump when the battle starts.
+ * and STRENGTH_LIMIT its limit (`TEAM_SLOPE`, `MAX_LOGIT` in win_estimate.py), so a battle starts at its forecast.
  */
 export const STRENGTH_WEIGHT = 1.3;
 export const SHIP_WEIGHT = 1.0;
+const STRENGTH_LIMIT = 3;
 const MAX_LOGIT = 4.5;
 /** Share of a ship's worth that does not depend on its health. A judgement call: the training data has no health. */
 const HEALTHLESS_SHARE = 0.6;
@@ -29,7 +30,6 @@ export interface RatedShip extends LiveShip {
 }
 
 const sigmoid = (z: number) => 1 / (1 + Math.exp(-z));
-const logit = (p: number) => Math.log(p / (1 - p));
 const isFriendly = (s: LiveShip) => s.relation !== 2;
 
 /** Same player in the live stream and on the radar roster. */
@@ -55,42 +55,66 @@ function worth(s: LiveShip): number {
 /** What a ship adds to its side. */
 const shipLogit = (s: RatedShip) => (s.alive ? STRENGTH_WEIGHT * s.strength + SHIP_WEIGHT * worth(s) : 0);
 
-const battleLogit = (ships: RatedShip[], sunkIndex = -1) =>
-  ships.reduce((z, s, i) => (i === sunkIndex ? z : z + (isFriendly(s) ? 1 : -1) * shipLogit(s)), 0);
-
-const clampLogit = (z: number) => Math.max(-MAX_LOGIT, Math.min(MAX_LOGIT, z));
+function battleLogit(ships: RatedShip[], sunkIndex = -1): number {
+  let strength = 0;
+  let afloat = 0;
+  ships.forEach((s, i) => {
+    if (!s.alive || i === sunkIndex) return;
+    const sign = isFriendly(s) ? 1 : -1;
+    strength += sign * s.strength;
+    afloat += sign * worth(s);
+  });
+  const skill = Math.max(-STRENGTH_LIMIT, Math.min(STRENGTH_LIMIT, STRENGTH_WEIGHT * strength));
+  return Math.max(-MAX_LOGIT, Math.min(MAX_LOGIT, skill + SHIP_WEIGHT * afloat));
+}
 
 /** Win chance; certain once one side has nobody left. */
 export function winChance(ships: RatedShip[], sunkIndex = -1): number {
   const afloat = (friendly: boolean) => ships.some((s, i) => s.alive && i !== sunkIndex && isFriendly(s) === friendly);
   const [ours, theirs] = [afloat(true), afloat(false)];
   if (ours !== theirs) return ours ? 1 : 0;
-  return sigmoid(clampLogit(battleLogit(ships, sunkIndex)));
+  return sigmoid(battleLogit(ships, sunkIndex));
 }
 
 /**
- * Least own damage that brings the win chance to 50%, or to 75% once ahead. It follows the model: sinking
- * a ship removes all its worth, wounding one only the part that depends on health. So the cheapest way is
- * to finish ships, best value for their remaining health first.
+ * Least own damage that brings the win chance to 50%, or to 75% once ahead, found by trying it on the
+ * model: finish enemy ships, best value for their remaining health first, and stop when the target is met.
  */
 export function damageGoal(ships: RatedShip[], dealt: number, chance: number): DamageGoal {
   if (chance >= 0.75) return { target: 0.75, state: "secure", dealt, total: null };
   const target = chance < 0.5 ? 0.5 : 0.75;
-  const enemies = ships
-    .filter((s) => s.alive && !isFriendly(s) && s.max_hp)
-    .map((s) => ({ hp: s.hp ?? s.max_hp ?? 0, max: s.max_hp ?? 1, value: shipLogit(s) }));
-  const limit = (SOLO_LIMIT_SHIPS * enemies.reduce((sum, e) => sum + e.max, 0)) / Math.max(1, enemies.length);
-  let missing = logit(target) - battleLogit(ships);
+  const hpOf = (s: RatedShip) => Math.max(1, s.hp ?? s.max_hp ?? 0);
+  const order = ships
+    .map((s, i) => ({ s, i }))
+    .filter(({ s }) => s.alive && !isFriendly(s) && s.max_hp)
+    .sort((a, b) => shipLogit(b.s) / hpOf(b.s) - shipLogit(a.s) / hpOf(a.s));
+  const limit = (SOLO_LIMIT_SHIPS * order.reduce((sum, { s }) => sum + (s.max_hp ?? 0), 0)) / Math.max(1, order.length);
+  const state = [...ships];
   let more = 0;
-  // Ships worth less than nothing (very weak players) are no help to sink.
-  for (const e of enemies.filter((e) => e.value > 0).sort((a, b) => b.value / Math.max(1, b.hp) - a.value / Math.max(1, a.hp))) {
-    if (missing <= 0) break;
-    const woundOnly = (missing / (SHIP_WEIGHT * (1 - HEALTHLESS_SHARE))) * e.max;
-    more += Math.min(e.hp, woundOnly);
-    missing -= e.value;
+  for (const { s, i } of order) {
+    const hp = hpOf(s);
+    const reaches = (damage: number) => {
+      const next = [...state];
+      next[i] = { ...s, hp: hp - damage, alive: damage < hp };
+      return winChance(next) >= target;
+    };
+    if (reaches(hp)) {
+      // Wounding it may be enough; if not even that helps until it sinks, it has to sink.
+      let [low, high] = [0, hp];
+      while (high - low > 100) {
+        const middle = (low + high) / 2;
+        if (reaches(middle)) high = middle;
+        else low = middle;
+      }
+      more += high;
+      return more > limit
+        ? { target, state: "out_of_reach", dealt, total: null }
+        : { target, state: "needed", dealt, total: Math.ceil((dealt + more) / 1000) * 1000 };
+    }
+    more += hp;
+    state[i] = { ...s, hp: 0, alive: false };
   }
-  if (missing > 0 || more > limit) return { target, state: "out_of_reach", dealt, total: null };
-  return { target, state: "needed", dealt, total: Math.ceil((dealt + more) / 1000) * 1000 };
+  return { target, state: "out_of_reach", dealt, total: null };
 }
 
 export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang): LiveView {

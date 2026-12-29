@@ -78,9 +78,10 @@ struct SinkingMethod {
 }
 
 impl SinkingMethod {
-    /// A stray call must not erase confirmed sinkings, but a method that mostly misfits is another one.
+    /// One stray or repeated call must not erase confirmed sinkings, but a method that keeps
+    /// misfitting reports something else.
     fn plausible(&self) -> bool {
-        self.misfits * 2 <= self.seen.len()
+        self.misfits <= (self.seen.len() / 2).max(1)
     }
 }
 
@@ -330,7 +331,7 @@ impl BattleState {
             .sinkings
             .iter()
             .filter(|(_, method)| method.plausible())
-            .max_by_key(|(number, method)| (method.seen.len(), std::cmp::Reverse(**number)))
+            .max_by_key(|(number, method)| (method.seen.len(), std::cmp::Reverse((method.misfits, **number))))
             .map(|(_, method)| method.seen.iter().map(|(t, victim, killer)| (*victim, (*t, *killer))).collect())
             .unwrap_or_default();
         let mut players: Vec<LivePlayer> = self
@@ -542,6 +543,16 @@ mod tests {
         assert_eq!((find(&battle, "P5").alive, find(&battle, "P5").died_at), (false, Some(100.0)));
         assert_eq!((find(&battle, "P1").alive, find(&battle, "P1").killed_by.clone()), (false, None));
         assert!(find(&battle, "P7").alive);
+    }
+
+    #[test]
+    fn a_repeated_first_sinking_still_counts() {
+        let mut stream = started();
+        stream.extend(sinking(100.0, 83, entity(5), entity(0)));
+        stream.extend(sinking(100.0, 83, entity(5), entity(0)));
+        let mut state = BattleState::new(arena());
+        state.feed(&stream).unwrap();
+        assert!(!find(&state.snapshot().unwrap(), "P5").alive);
     }
 
     #[test]

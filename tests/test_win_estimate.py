@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any
 
 import pytest
@@ -192,3 +193,26 @@ def test_clients_get_each_players_strength_but_not_a_hidden_one() -> None:
     known = _player("enemy", wr=56.0, pr=1800)
     assert serialize_player_for_client(known)["strength"] == pytest.approx(player_strength(known), abs=1e-4)
     assert serialize_player_for_client({**known, "hidden_profile": True})["strength"] is None
+
+
+def test_strengths_are_frozen_with_the_forecast() -> None:
+    players = _roster(53.0, 50.0)
+    doc: dict[str, Any] = {"match_group": "pvp", "players": players}
+    doc["summary"] = _build_match_summary(doc, players, lang="zh")
+    before = [serialize_player_for_client(p)["strength"] for p in players]
+    doc["outcome"] = "win"
+    for p in players:  # late enrichment after the result
+        p.update(account_wr=60.0, account_pr=2200)
+    doc["summary"] = _build_match_summary(doc, players, lang="zh")
+    assert [serialize_player_for_client(p)["strength"] for p in players] == before
+
+
+def test_forecast_is_the_logit_of_the_strengths_clients_get() -> None:
+    """The live view recomputes the forecast from the strengths; both must agree before anyone sinks."""
+    players = _roster(53.0, 50.0)
+    for pr in (1500, None):  # with PR, and at stage 1 without it
+        for p in players:
+            p["account_pr"] = pr
+        est = _build_match_summary({"match_group": "pvp"}, players, lang="zh")["win_estimate"]
+        gap = sum(p["strength"] * (1 if p["team"] == "friendly" else -1) for p in players)
+        assert est["win_probability"] == pytest.approx(1 / (1 + math.exp(-1.3 * gap)), abs=1e-3)

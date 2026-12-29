@@ -16,6 +16,8 @@ CLEAR_ROOM_SCORE = 40
 MIN_BATTLES_FOR_SIGMA = 10
 # Copies of one battle can start minutes apart when recorded by different clients.
 DUPLICATE_WINDOW_SECONDS = 1200
+# Player stats fetched later than this may already include the battle itself and others after it.
+MAX_FORECAST_DELAY_SECONDS = 1800
 
 
 def _number(value: Any) -> float | None:
@@ -126,6 +128,14 @@ def _aggregate(entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def pre_match_forecast(match: dict[str, Any]) -> dict[str, Any] | None:
+    """The win estimate, if it was made from stats of that time (not for old replays opened later)."""
+    created = match.get("created_at")
+    if created is not None and int(created) - int(match["started_at"]) > MAX_FORECAST_DELAY_SECONDS:
+        return None
+    return match_summary_for_client(match).get("win_estimate")
+
+
 def recap_start(now: datetime, days: int) -> datetime:
     """Start of the oldest of `days` local days, so no day is cut off. `now` carries the time zone."""
     today = (now - timedelta(hours=DAY_START_HOUR)).date()
@@ -138,12 +148,9 @@ def drop_duplicate_battles(matches: list[dict[str, Any]]) -> list[dict[str, Any]
     The most complete record is kept, and takes over a copy's forecast if it has none itself.
     """
 
-    def forecast(m: dict[str, Any]) -> dict[str, Any] | None:
-        return match_summary_for_client(m).get("win_estimate")
-
     def completeness(m: dict[str, Any]) -> tuple[bool, int, bool]:
         exact = sum(1 for p in m.get("players") or [] if p.get("post_status") == "exact")
-        return (m.get("coverage") or {}).get("result_source") == "replay", exact, forecast(m) is not None
+        return (m.get("coverage") or {}).get("result_source") == "replay", exact, pre_match_forecast(m) is not None
 
     kept: list[dict[str, Any]] = []
     by_arena: dict[tuple[Any, str], int] = {}
@@ -165,9 +172,13 @@ def drop_duplicate_battles(matches: list[dict[str, Any]]) -> list[dict[str, Any]
             if arena_key:
                 by_arena[arena_key] = len(kept)
             kept.append(m)
-        elif forecast(kept[copy_of]) is None and (found := forecast(m)) is not None:
+        elif pre_match_forecast(kept[copy_of]) is None and (found := pre_match_forecast(m)) is not None:
             best = kept[copy_of]
-            kept[copy_of] = {**best, "summary": {**(best.get("summary") or {}), "win_estimate": found}}
+            kept[copy_of] = {
+                **best,
+                "created_at": m.get("created_at"),
+                "summary": {**(best.get("summary") or {}), "win_estimate": found},
+            }
     return kept
 
 
@@ -178,7 +189,7 @@ def recap_entry(match: dict[str, Any], division_size: int | None) -> dict[str, A
     outcome = match.get("outcome")
     if me is None or outcome not in ("win", "loss", "draw"):
         return None
-    estimate = match_summary_for_client(match).get("win_estimate") or {}
+    estimate = pre_match_forecast(match) or {}
     room = estimate.get("room_score")
     single = me.get("post_status") == "exact"  # diluted rows average several battles
     rank = team_rank(players, me) if single else None

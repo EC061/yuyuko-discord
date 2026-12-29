@@ -253,7 +253,8 @@ export function mergeMatchPreferReplay(cur: LiveMatch | null, next: LiveMatch): 
   }
   const mergedCov = mergeConcludedCoverage(cur.coverage, next.coverage);
   // Only the match detail carries sinkings; a live update without them must not drop the curve.
-  const sinkings = next.sinkings === undefined ? cur.sinkings : next.sinkings;
+  // "None" from before the replay arrived says nothing about the replay: leave it open to be asked again.
+  const sinkings = next.sinkings !== undefined ? next.sinkings : nextHasReplay && !curHasReplay ? undefined : cur.sinkings;
   if (mergedCov === next.coverage && sinkings === next.sinkings) return next;
   return { ...next, coverage: mergedCov, sinkings };
 }

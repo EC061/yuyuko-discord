@@ -26,6 +26,10 @@ describe("live win chance", () => {
     expect(chance(battle(), [player("e1", 0.3)])).toBeCloseTo(1 - 1 / (1 + Math.exp(-0.39)), 6);
   });
 
+  it("has the same limit as the forecast before anyone sinks", () => {
+    expect(chance(battle(), [player("a1", 5)])).toBeCloseTo(1 / (1 + Math.exp(-3)), 6);
+  });
+
   it("moves with sinkings and damage, and is certain when a side is gone", () => {
     const hurt = chance(battle(200, { e1: { hp: 5_000 } }));
     const gone = chance(battle(200, { e1: sunk(190) }));
@@ -85,6 +89,9 @@ describe("live win chance", () => {
       }
       expect(winChance(ships)).toBeGreaterThanOrEqual(0.4999);
     }
+    // One against one: sinking the last enemy wins, whatever the ship alone is worth.
+    const duel = rateShips({ ...battle(), players: [ship("me", 0), ship("e1", 2)] }, [], "zh");
+    expect(damageGoal(duel, 0, winChance(duel))).toEqual({ target: 0.75, state: "needed", dealt: 0, total: 50_000 });
     expect(liveView(battle(300, { me: sunk(5) }), [], "zh").goal).toBeNull();
   });
 

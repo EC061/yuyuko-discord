@@ -198,3 +198,17 @@ def test_copies_match_across_name_spelling_and_keep_the_forecast() -> None:
     kept = drop_duplicate_battles([poorer, better])
     assert [(m["id"], m["summary"]["win_estimate"]) for m in kept] == [("c", forecast)]
     assert better["summary"]["win_estimate"] is None  # inputs stay untouched
+
+
+def test_forecasts_from_later_stats_do_not_count() -> None:
+    estimate = {"win_probability": 0.6, "room_score": 10}
+    doc = {"id": "a", "realm": "na", "started_at": 1000, "outcome": "win", "match_group": "pvp",
+           "summary": {"win_estimate": estimate}, "coverage": {"result_source": "replay"},
+           "players": [{"nickname": "me", "ship_id": 1, "team": "friendly", "is_self": True, "post_status": "exact"}]}
+    live, late = {**doc, "id": "live", "created_at": 1005}, {**doc, "id": "late", "created_at": 1000 + 5 * 3600}
+    assert recap_entry(live, None)["win_probability"] == 0.6  # type: ignore[index]
+    assert recap_entry(late, None)["win_probability"] is None  # type: ignore[index]
+    # A live copy lends its forecast to a more complete one made later.
+    poorer = {**live, "coverage": {}}
+    kept = drop_duplicate_battles([late, poorer])
+    assert [(m["id"], recap_entry(m, None)["win_probability"]) for m in kept] == [("late", 0.6)]  # type: ignore[index]
