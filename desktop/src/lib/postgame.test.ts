@@ -70,6 +70,21 @@ const roster = (): RadarPlayer[] => [
 ];
 
 describe("computeMatchTags", () => {
+  it("asks for a top-two place in ranked teams of seven, top three in teams of twelve", () => {
+    const team = (size: number) =>
+      Array.from({ length: size }, (_, i) =>
+        exact({ account_id: i + 1, nickname: `P${i}`, actual_rating: 6, actual_damage: 100_000 - i * 5_000, actual_spotting: 60_000 - i * 3_000, actual_frags: 1 }));
+    const allRounders = (players: RadarPlayer[]) => {
+      const tags = computeMatchTags(players, "win");
+      return players.filter((p) => tagsFor(tags, p).some((t) => t.id === "all_rounder")).map((p) => p.nickname);
+    };
+    expect(allRounders(team(7))).toEqual(["P0", "P1"]);
+    expect(allRounders(team(12))).toEqual(["P0", "P1", "P2"]);
+    // Twelve players of whom only seven have results yet is still a random battle.
+    const waiting = team(12).map((p, i) => (i < 7 ? p : { ...p, post_status: "pending" as const }));
+    expect(allRounders(waiting)).toEqual(["P0", "P1", "P2"]);
+  });
+
   it("assigns MVP to the winning side and SVP to the losing side", () => {
     const players = roster();
     const tags = computeMatchTags(players, "win");
