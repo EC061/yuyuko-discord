@@ -64,6 +64,11 @@ function battleLogit(ships: RatedShip[], sunkIndex = -1): number {
     strength += sign * s.strength;
     afloat += sign * worth(s);
   });
+  return combine(strength, afloat);
+}
+
+/** The model itself: gaps in strength and in ships afloat to a match logit. */
+function combine(strength: number, afloat: number): number {
   const skill = Math.max(-STRENGTH_LIMIT, Math.min(STRENGTH_LIMIT, STRENGTH_WEIGHT * strength));
   return Math.max(-MAX_LOGIT, Math.min(MAX_LOGIT, skill + SHIP_WEIGHT * afloat));
 }
@@ -96,46 +101,60 @@ export function usualDamageLeft(ships: RatedShip[], players: RadarPlayer[]): num
   return usual * (left / total);
 }
 
+/** Least extra damage that lifts the win chance to `target`: ships to sink, plus at most one to wound. */
+function leastDamage(ships: RatedShip[], target: number): number {
+  const enemies = ships.filter((s) => s.alive && !isFriendly(s) && s.max_hp);
+  const others = ships.filter((s) => s.alive && !enemies.includes(s));
+  const sum = (list: RatedShip[], of: (s: RatedShip) => number) =>
+    list.reduce((t, s) => t + (isFriendly(s) ? 1 : -1) * of(s), 0);
+  const [strength, afloat] = [sum(others, (s) => s.strength), sum(others, worth)];
+  const enemyLeftOver = others.some((s) => !isFriendly(s));
+  const wanted = Math.log(target / (1 - target));
+  const hp = enemies.map((s) => Math.max(1, s.hp ?? s.max_hp ?? 0));
+  let best = Infinity;
+  // At most 12 enemies, so trying every set of ships to sink is quick and exact.
+  for (let set = 0; set < 1 << enemies.length; set++) {
+    let [cost, skill, ballast] = [0, strength, afloat];
+    enemies.forEach((s, i) => {
+      if (set & (1 << i)) cost += hp[i];
+      else {
+        skill -= s.strength;
+        ballast -= worth(s);
+      }
+    });
+    if (cost >= best) continue;
+    if (set === (1 << enemies.length) - 1 && !enemyLeftOver) {
+      best = cost; // nobody left to fight
+      continue;
+    }
+    const missing = wanted - combine(skill, ballast);
+    if (missing <= 0) {
+      best = cost;
+      continue;
+    }
+    enemies.forEach((s, i) => {
+      if (set & (1 << i)) return;
+      const wound = (missing / (SHIP_WEIGHT * (1 - HEALTHLESS_SHARE))) * (s.max_hp ?? 0);
+      if (wound < hp[i]) best = Math.min(best, cost + wound);
+    });
+  }
+  return best;
+}
+
 /**
  * Own damage that brings the win chance to 50%, or to 75% once ahead. The win chance already counts on the
- * player's usual damage (`usualLeft`), so the goal is that plus the least extra damage, found by trying it on
- * the model: finish enemy ships, best value for their remaining health first, until the target is met.
+ * player's usual damage (`usualLeft`), so the goal is that plus the least extra damage, but never more than
+ * the enemy team has left: sinking everyone wins.
  */
 export function damageGoal(ships: RatedShip[], dealt: number, chance: number, usualLeft = 0): DamageGoal {
   if (chance >= 0.75) return { target: 0.75, state: "secure", dealt, total: null };
   const target = chance < 0.5 ? 0.5 : 0.75;
-  const hpOf = (s: RatedShip) => Math.max(1, s.hp ?? s.max_hp ?? 0);
-  const order = ships
-    .map((s, i) => ({ s, i }))
-    .filter(({ s }) => s.alive && !isFriendly(s) && s.max_hp)
-    .sort((a, b) => shipLogit(b.s) / hpOf(b.s) - shipLogit(a.s) / hpOf(a.s));
-  const limit = (SOLO_LIMIT_SHIPS * order.reduce((sum, { s }) => sum + (s.max_hp ?? 0), 0)) / Math.max(1, order.length);
-  const state = [...ships];
-  let more = 0;
-  for (const { s, i } of order) {
-    const hp = hpOf(s);
-    const reaches = (damage: number) => {
-      const next = [...state];
-      next[i] = { ...s, hp: hp - damage, alive: damage < hp };
-      return winChance(next) >= target;
-    };
-    if (reaches(hp)) {
-      // Wounding it may be enough; if not even that helps until it sinks, it has to sink.
-      let [low, high] = [0, hp];
-      while (high - low > 100) {
-        const middle = (low + high) / 2;
-        if (reaches(middle)) high = middle;
-        else low = middle;
-      }
-      more += high;
-      return more > limit
-        ? { target, state: "out_of_reach", dealt, total: null }
-        : { target, state: "needed", dealt, total: Math.ceil((dealt + usualLeft + more) / 1000) * 1000 };
-    }
-    more += hp;
-    state[i] = { ...s, hp: 0, alive: false };
-  }
-  return { target, state: "out_of_reach", dealt, total: null };
+  const enemies = ships.filter((s) => s.alive && !isFriendly(s) && s.max_hp);
+  const left = enemies.reduce((t, s) => t + (s.hp ?? s.max_hp ?? 0), 0);
+  const limit = (SOLO_LIMIT_SHIPS * enemies.reduce((t, s) => t + (s.max_hp ?? 0), 0)) / Math.max(1, enemies.length);
+  const more = leastDamage(ships, target);
+  if (more > limit) return { target, state: "out_of_reach", dealt, total: null };
+  return { target, state: "needed", dealt, total: Math.ceil((dealt + Math.min(left, usualLeft + more)) / 1000) * 1000 };
 }
 
 export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang): LiveView {

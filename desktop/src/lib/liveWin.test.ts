@@ -76,22 +76,43 @@ describe("live win chance", () => {
       { a1: sunk(1) }, { a1: { hp: 10_000 } }, { a1: sunk(1), a2: sunk(2), e1: { hp: 20_000 } },
     ];
     for (const change of changes) {
-      const b = battle(300, change);
-      const ships = rateShips(b, [player("e2", 0.3)], "zh");
-      const g = damageGoal(ships, 0, winChance(ships));
-      let left = g.total ?? 0;
-      const value = (s: (typeof ships)[number]) => (1.3 * s.strength + 0.6 + (0.4 * (s.hp ?? 0)) / 50_000) / (s.hp ?? 1);
-      for (const s of ships.filter((s) => s.relation === 2).sort((x, y) => value(y) - value(x))) {
-        const hit = Math.min(left, s.hp ?? 0);
-        left -= hit;
-        s.hp = (s.hp ?? 0) - hit;
-        s.alive = s.hp > 0;
-      }
-      expect(winChance(ships)).toBeGreaterThanOrEqual(0.4999);
+      const ships = rateShips(battle(300, change), [player("e2", 0.3)], "zh");
+      const total = damageGoal(ships, 0, winChance(ships)).total ?? 0;
+      // Some way of spending that damage on whole ships and one wounded ship reaches 50%...
+      const enemies = ships.map((s, i) => ({ s, i })).filter(({ s }) => s.relation === 2);
+      const best = (budget: number) =>
+        Math.max(
+          ...enemies.flatMap(({ i: last }) =>
+            Array.from({ length: 16 }, (_, set) => {
+              const next = ships.map((s) => ({ ...s }));
+              let left = budget;
+              enemies.forEach(({ i }, bit) => {
+                if (i !== last && set & (1 << bit) && left >= (next[i].hp ?? 0)) {
+                  left -= next[i].hp ?? 0;
+                  next[i] = { ...next[i], hp: 0, alive: false };
+                }
+              });
+              const hp = Math.max(0, (next[last].hp ?? 0) - left);
+              next[last] = { ...next[last], hp, alive: next[last].alive && hp > 0 };
+              return winChance(next);
+            })
+          )
+        );
+      expect(best(total)).toBeGreaterThanOrEqual(0.4999);
+      expect(best(total - 1500)).toBeLessThan(0.5); // ...and noticeably less does not
     }
+    // The cheapest target per point of health is not always the way: one strong ship beats a bit of two.
+    const pair = rateShips(
+      { ...battle(), players: [ship("me", 0), ship("a1", 1), ship("e1", 2, { hp: 40_000, max_hp: 40_000 }), ship("e2", 2)] },
+      [player("me", -0.35), player("a1", -0.35), player("e2", 0.15)], "zh"
+    );
+    expect(damageGoal(pair, 0, winChance(pair)).total).toBe(50_000);
     // One against one: sinking the last enemy wins, whatever the ship alone is worth.
     const duel = rateShips({ ...battle(), players: [ship("me", 0), ship("e1", 2)] }, [], "zh");
     expect(damageGoal(duel, 0, winChance(duel))).toEqual({ target: 0.75, state: "needed", dealt: 0, total: 50_000 });
+    // ...and usual damage never asks for more than the enemy has left.
+    const last = { ...battle(300, {}, 7_000), players: [ship("me", 0), ship("e1", 2)] };
+    expect(liveView(last, [], "zh").goal?.total).toBe(57_000);
     expect(liveView(battle(300, { me: sunk(5) }), [], "zh").goal).toBeNull();
   });
 

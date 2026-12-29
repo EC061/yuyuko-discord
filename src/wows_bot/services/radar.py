@@ -766,8 +766,7 @@ class RadarService:
         if existing is not None:
             is_protected = (
                 not force_refresh
-                or existing.get("status") in ("completed", "partial")
-                or (existing.get("coverage") or {}).get("result_source") == "replay"
+                or _has_any_result(existing, existing.get("players") or [])
             )
             if is_protected:
                 if (existing.get("coverage") or {}).get("local_replay_unavailable") and (
@@ -1088,8 +1087,7 @@ class RadarService:
                 if latest is not None:
                     is_protected = (
                         not force_refresh
-                        or latest.get("status") in ("completed", "partial")
-                        or (latest.get("coverage") or {}).get("result_source") == "replay"
+                        or _has_any_result(latest, latest.get("players") or [])
                     )
                     if is_protected:
                         return latest, False

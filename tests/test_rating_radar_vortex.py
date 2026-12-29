@@ -416,6 +416,36 @@ async def test_radar_ingest_and_postgame_diff_end_to_end(
                 await asyncio.gather(*list(radar._bg_tasks))
             assert refreshed["id"] == match["id"]
 
+            # One player's result while others are still pending already freezes the battle: a forced refresh
+            # would replace the forecast with stats that include this very battle.
+            partial = accounts.get_live_match_internal(match["id"])
+            partial.update(status="post_pending", outcome="unknown", coverage={})
+            forecast = {"model_version": "we1", "win_probability": 0.41, "preliminary": False}
+            partial["summary"]["win_estimate"] = forecast
+            for p in partial["players"]:
+                p.pop("post_source", None)
+            partial["players"][0].update(post_source="wg_api", post_status="exact", strength=0.1234)
+            accounts.save_live_match(partial)
+            kept = await radar.ingest_live_match(
+                owner_account_id=owner.id,
+                realm="na",
+                map_name="spaces/15_NE_north",
+                map_display_name="North",
+                match_group="pvp",
+                game_logic="Domination",
+                started_at=started,
+                vehicles=[
+                    {"name": "HeroPlayer", "ship_id": 4178523856, "relation": 0},
+                    {"name": "HiddenEnemy", "ship_id": 4178524144, "relation": 2},
+                    {"name": ":BotShip:", "ship_id": 4178524144, "relation": 2},
+                ],
+                lang="zh",
+                force_refresh=True,
+                skip_postgame=True,
+            )
+            assert kept["summary"]["win_estimate"] == forecast
+            assert kept["players"][0]["strength"] == 0.1234
+
             # Cross-owner isolation: second user ingesting identical arena gets an independent match row
             owner2 = accounts.create_email_account(
                 email="u2@example.com", password_hash="h", display_name="U2", is_approved=True, email_verified=True
