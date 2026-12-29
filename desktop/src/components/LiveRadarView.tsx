@@ -12,7 +12,7 @@ import {
   TrendingDown,
 } from "lucide-react";
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
-import { noteTooltip, usePlayerNotes } from "../lib/playerNotes";
+import { noteTooltip, tagLabel, usePlayerNotes } from "../lib/playerNotes";
 import { WinEstimateCard } from "./WinEstimateCard";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { describeExpectedSource, isExpectedFallback, usePrFocus } from "./SignalQualityBadge";
@@ -382,9 +382,10 @@ export const LiveRadarView: React.FC<Props> = ({
                   {displayName}
                 </span>
                 {!hideNames && note && (
-                  <span className="chip chip-warn shrink-0 !max-w-[6em]" title={noteTooltip(note, lang)}
+                  <span className="chip chip-neutral min-w-[2.6em] max-w-[4.6em] shrink-[2] overflow-hidden" title={noteTooltip(note, lang)}
                     style={{ fontSize: `${m.chipFs}px`, height: `${m.chipH}px`, padding: "0 0.35em" }} data-testid="note-badge">
-                    <span className="truncate">{note.tags[0] ?? (zh ? "有记录" : "Note")}</span>
+                    <span className="truncate">{note.tags[0] ? tagLabel(note.tags[0], lang) : zh ? "有记录" : "Note"}</span>
+                    <span className="sr-only">{noteTooltip(note, lang)}</span>
                   </span>
                 )}
                 {!p.hidden_profile && p.last_battle_days != null && (

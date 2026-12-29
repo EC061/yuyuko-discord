@@ -29,11 +29,25 @@ export interface NoteTarget {
 
 export type EntryDraft = Pick<NoteEntry, "text" | "map_name" | "ship_name_zh" | "ship_name_en">;
 
-/** Suggested tags. Stored as text, so custom tags work the same way. */
+/** Suggested tags. Notes store the Chinese text; `tagLabel` shows it in the current language. */
 export const QUICK_TAGS: ReadonlyArray<{ zh: string; en: string }> = [
   { zh: "大佬", en: "Unicum" }, { zh: "好队友", en: "Good mate" }, { zh: "坑", en: "Liability" },
   { zh: "挂机", en: "AFK" }, { zh: "脏车", en: "Dirty div" }, { zh: "白字", en: "Toxic chat" },
 ];
+
+/** Stored form of a typed tag: a preset written in either language is the same tag. */
+export function canonicalTag(text: string): string {
+  const clean = text.trim();
+  const preset = QUICK_TAGS.find((t) => t.zh === clean || t.en.toLowerCase() === clean.toLowerCase());
+  return preset ? preset.zh : clean;
+}
+
+export function tagLabel(tag: string, lang: Lang): string {
+  return lang === "zh" ? tag : QUICK_TAGS.find((t) => t.zh === tag)?.en ?? tag;
+}
+
+/** Unsaved text per player, so closing a drawer never loses it. Cleared when it is saved. */
+export const noteDrafts = new Map<string, { text: string; tag: string }>();
 
 export const MAX_TAGS = 8;
 export const MAX_TAG_LENGTH = 16;
@@ -68,6 +82,7 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
   const reload = useCallback(async () => {
     const seq = ++loadSeq.current;
     pendingLoads.current += 1;
+    setStatus((s) => (s === "error" ? "loading" : s));
     try {
       const res = await apiRequest<{ notes: PlayerNote[] }>("GET", "/api/v1/notes");
       if (!alive.current || seq !== loadSeq.current) return;
@@ -88,6 +103,7 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
     void reload();
     return () => {
       alive.current = false;
+      noteDrafts.clear(); // drafts belong to the signed-in account
     };
   }, [reload]);
 
@@ -151,6 +167,6 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
 
 export function noteTooltip(note: PlayerNote, lang: Lang): string {
   const latest = note.entries[0]?.text;
-  const head = note.tags.join(lang === "zh" ? "、" : ", ");
+  const head = note.tags.map((t) => tagLabel(t, lang)).join(lang === "zh" ? "、" : ", ");
   return [head, latest].filter(Boolean).join(" · ");
 }

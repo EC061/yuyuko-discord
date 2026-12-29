@@ -3,7 +3,7 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRequest } from "../lib/bridge";
-import { PlayerNotesProvider, type PlayerNote } from "../lib/playerNotes";
+import { PlayerNotesProvider, canonicalTag, noteDrafts, tagLabel, type PlayerNote } from "../lib/playerNotes";
 import { NotebookView } from "./NotebookView";
 import { PlayerNoteEditor } from "./PlayerNoteEditor";
 
@@ -15,7 +15,10 @@ const note = (over: Partial<PlayerNote> = {}): PlayerNote => ({
 });
 const target = { realm: "asia" as const, account_id: 7, nickname: "Foe" };
 
-beforeEach(() => api.mockReset());
+beforeEach(() => {
+  api.mockReset();
+  noteDrafts.clear();
+});
 afterEach(cleanup);
 
 describe("notebook", () => {
@@ -78,6 +81,61 @@ describe("notebook", () => {
     finishFirst(reply({ note: note({ tags: ["b"] }) }));
     expect(await screen.findByLabelText("Remove tag c")).toBeTruthy();
     expect(api).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows preset tags in the current language and stores them once", async () => {
+    expect([canonicalTag(" unicum "), canonicalTag("大佬"), canonicalTag("Custom")]).toEqual(["大佬", "大佬", "Custom"]);
+    expect([tagLabel("大佬", "en"), tagLabel("大佬", "zh"), tagLabel("Custom", "en")]).toEqual(["Unicum", "大佬", "Custom"]);
+    api.mockResolvedValueOnce(reply({ notes: [note()] }));
+    render(<PlayerNotesProvider><PlayerNoteEditor target={target} lang="en" /></PlayerNotesProvider>);
+    expect(await screen.findByLabelText("Remove tag Unicum")).toBeTruthy();
+    expect(screen.queryByLabelText("Add tag Unicum")).toBeNull();
+    api.mockResolvedValueOnce(reply({ note: note({ tags: ["大佬", "坑"] }) }));
+    fireEvent.click(screen.getByLabelText("Add tag Liability"));
+    await screen.findByLabelText("Remove tag Liability");
+    expect(api.mock.calls.at(-1)?.[2]).toMatchObject({ add: ["坑"] });
+  });
+
+  it("keeps unsaved text when the editor closes, and text typed while saving", async () => {
+    api.mockResolvedValueOnce(reply({ notes: [] }));
+    const editor = (key: string) => <PlayerNotesProvider><PlayerNoteEditor key={key} target={target} lang="en" /></PlayerNotesProvider>;
+    const { rerender } = render(editor("1"));
+    fireEvent.change(await screen.findByLabelText("Remark"), { target: { value: "first" } });
+    rerender(editor("2"));
+    const input = () => screen.getByLabelText("Remark") as HTMLInputElement;
+    expect(input().value).toBe("first");
+    let finish: (v: never) => void = () => undefined;
+    api.mockImplementationOnce(() => new Promise((r) => { finish = r as typeof finish; }));
+    fireEvent.click(screen.getByText("Save"));
+    fireEvent.change(input(), { target: { value: "second" } });
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(2));
+    finish(reply({ note: note({ entries: [] }) }));
+    await waitFor(() => expect((screen.getByText("Save") as HTMLButtonElement).disabled).toBe(false));
+    expect(input().value).toBe("second");
+  });
+
+  it("keeps the open row when its last tag is removed", async () => {
+    api.mockResolvedValueOnce(reply({ notes: [note()] }));
+    render(<PlayerNotesProvider><NotebookView lang="zh" /></PlayerNotesProvider>);
+    fireEvent.click(await screen.findByText("Foe"));
+    fireEvent.change(screen.getByLabelText("记一笔"), { target: { value: "还没写完" } });
+    api.mockResolvedValueOnce(reply({ note: null }));
+    fireEvent.click(screen.getByLabelText("取下标签 大佬"));
+    await waitFor(() => expect(screen.queryByLabelText("取下标签 大佬")).toBeNull());
+    expect((screen.getByLabelText("记一笔") as HTMLInputElement).value).toBe("还没写完");
+  });
+
+  it("says so when deleting fails, and Escape cancels", async () => {
+    api.mockResolvedValueOnce(reply({ notes: [note()] }));
+    render(<PlayerNotesProvider><NotebookView lang="zh" /></PlayerNotesProvider>);
+    fireEvent.click(await screen.findByLabelText("删除 Foe"));
+    fireEvent.keyDown(screen.getByText("确认删除"), { key: "Escape" });
+    expect(screen.queryByText("确认删除")).toBeNull();
+    fireEvent.click(screen.getByLabelText("删除 Foe"));
+    api.mockResolvedValueOnce(reply({}, 500));
+    fireEvent.click(screen.getByText("确认删除"));
+    expect((await screen.findByRole("alert")).textContent).toContain("删除失败");
+    expect(screen.getByText("Foe")).toBeTruthy();
   });
 
   it("lists, searches and deletes after confirmation", async () => {

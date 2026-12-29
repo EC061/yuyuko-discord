@@ -246,7 +246,8 @@ export const PlayerBreakdownDrawer: React.FC<PlayerBreakdownDrawerProps> = ({
   useEffect(() => {
     if (!player) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      // Escape also cancels Chinese input composition, which must not close the drawer.
+      if (e.key === "Escape" && !e.isComposing) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
