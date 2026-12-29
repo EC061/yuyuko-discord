@@ -177,3 +177,24 @@ def test_recap_pages_through_long_histories_and_skips_other_modes(tmp_path: Path
         assert client.get("/api/v1/radar/recap?days=30", headers=headers).json()["totals"]["battles"] == 106
     finally:
         dbm.close()
+
+
+def test_copies_match_across_name_spelling_and_keep_the_forecast() -> None:
+    def record(mid: str, name: str, estimate: Any) -> dict[str, Any]:
+        return {
+            "id": mid, "realm": "na", "started_at": 1000, "match_group": "pvp",
+            "players": [{"nickname": name, "ship_id": 1, "post_status": "exact"}],
+            "coverage": {"result_source": "replay", "replay_arena_unique_id": 5},
+            "summary": {"win_estimate": estimate},
+        }
+
+    forecast = {"win_probability": 0.6, "room_score": 10}
+    for pair in ([record("a", "Foe", None), record("b", "FOE", forecast)], [record("b", "FOE", forecast), record("a", "Foe", None)]):
+        kept = drop_duplicate_battles(pair)
+        assert [m["summary"]["win_estimate"] for m in kept] == [forecast]
+    # The better record wins and takes over the forecast of the poorer one.
+    better = record("c", "Foe", None)
+    poorer = {**record("d", "foe ", forecast), "coverage": {}, "started_at": 1290}
+    kept = drop_duplicate_battles([poorer, better])
+    assert [(m["id"], m["summary"]["win_estimate"]) for m in kept] == [("c", forecast)]
+    assert better["summary"]["win_estimate"] is None  # inputs stay untouched

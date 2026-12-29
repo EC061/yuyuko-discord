@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, time, timedelta, tzinfo
 from typing import Any
 
-from wows_bot.services.radar import match_summary_for_client
+from wows_bot.services.radar import match_roster_key, match_summary_for_client
 
 # A day runs 06:00 to 06:00 local time, so a late session is not split at midnight.
 DAY_START_HOUR = 6
@@ -133,29 +133,42 @@ def recap_start(now: datetime, days: int) -> datetime:
 
 
 def drop_duplicate_battles(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep one record per real battle: same arena, or same roster at nearly the same time."""
+    """Keep one record per real battle: same arena, or same roster at nearly the same time.
 
-    def completeness(m: dict[str, Any]) -> tuple[bool, int]:
-        players = m.get("players") or []
-        return (m.get("coverage") or {}).get("result_source") == "replay", sum(
-            1 for p in players if p.get("post_status") == "exact"
-        )
+    The most complete record is kept, and takes over a copy's forecast if it has none itself.
+    """
 
-    kept: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    def forecast(m: dict[str, Any]) -> dict[str, Any] | None:
+        return match_summary_for_client(m).get("win_estimate")
+
+    def completeness(m: dict[str, Any]) -> tuple[bool, int, bool]:
+        exact = sum(1 for p in m.get("players") or [] if p.get("post_status") == "exact")
+        return (m.get("coverage") or {}).get("result_source") == "replay", exact, forecast(m) is not None
+
+    kept: list[dict[str, Any]] = []
+    by_arena: dict[tuple[Any, str], int] = {}
+    by_roster: dict[str, list[int]] = {}
     for m in sorted(matches, key=completeness, reverse=True):
-        roster = tuple(sorted((str(p.get("nickname")), int(p.get("ship_id") or 0)) for p in m.get("players") or []))
-        same_roster = kept.setdefault((m.get("realm"), roster), [])
         arena = (m.get("coverage") or {}).get("replay_arena_unique_id")
-
-        def is_copy(other: dict[str, Any], started: int = int(m["started_at"]), arena: Any = arena) -> bool:
-            other_arena = (other.get("coverage") or {}).get("replay_arena_unique_id")
-            if arena and other_arena:
-                return str(arena) == str(other_arena)
-            return abs(int(other["started_at"]) - started) <= DUPLICATE_WINDOW_SECONDS
-
-        if not any(is_copy(other) for other in same_roster):
-            same_roster.append(m)
-    return [m for group in kept.values() for m in group]
+        arena_key = (m.get("realm"), str(arena)) if arena else None
+        roster = match_roster_key(m)
+        copy_of = by_arena.get(arena_key) if arena_key else None
+        if copy_of is None:
+            for i in by_roster.get(roster, []):
+                other_arena = (kept[i].get("coverage") or {}).get("replay_arena_unique_id")
+                near = abs(int(kept[i]["started_at"]) - int(m["started_at"])) <= DUPLICATE_WINDOW_SECONDS
+                if near and not (arena and other_arena):  # two known arenas are two battles
+                    copy_of = i
+                    break
+        if copy_of is None:
+            by_roster.setdefault(roster, []).append(len(kept))
+            if arena_key:
+                by_arena[arena_key] = len(kept)
+            kept.append(m)
+        elif forecast(kept[copy_of]) is None and (found := forecast(m)) is not None:
+            best = kept[copy_of]
+            kept[copy_of] = {**best, "summary": {**(best.get("summary") or {}), "win_estimate": found}}
+    return kept
 
 
 def recap_entry(match: dict[str, Any], division_size: int | None) -> dict[str, Any] | None:

@@ -32,7 +32,7 @@ export function luckSentence(luck: RecapLuck, lang: Lang, played = luck.battles)
   const zh = lang === "zh";
   const parts: string[] = [];
   if (played > luck.battles) {
-    parts.push(zh ? `${played} 局中 ${luck.battles} 局有赛前预判` : `${luck.battles} of ${played} battles had a forecast`);
+    parts.push(zh ? `${played} 局中 ${luck.battles} 局计入预判` : `${luck.battles} of ${played} battles compared with the forecast`);
   }
   if (luck.uphill) parts.push(zh ? `逆风 ${luck.uphill} 局赢 ${luck.uphill_wins ?? 0} 局` : `${luck.uphill} uphill, won ${luck.uphill_wins ?? 0}`);
   if (luck.favoured) {

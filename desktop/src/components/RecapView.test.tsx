@@ -109,7 +109,7 @@ describe("RecapView", () => {
 describe("recap helpers", () => {
   it("builds text, tint and path", () => {
     expect(luckSentence(luck, "en")).toBe("1 uphill, won 1; 1 favoured, lost 1; the forecast said 0.9 wins, you got 1.");
-    expect(luckSentence(luck, "zh", 5)).toContain("5 局中 2 局有赛前预判");
+    expect(luckSentence(luck, "zh", 5)).toContain("5 局中 2 局计入预判");
     expect(luckSentence({ ...luck, battles: 0, expected_wins: null }, "zh")).toBe("");
     expect([sigmaText(null), sigmaText(2.6), sigmaText(-0.3)]).toEqual(["-", "+2.6σ", "−0.3σ"]);
     expect(roomTint(2)).toBe("var(--bg-subtle)");
