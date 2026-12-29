@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_accounts_and_api import _build_test_app
 
 
@@ -53,11 +54,8 @@ def test_note_validation_and_limits(tmp_path: Path) -> None:
             assert client.post(f"{url}/entries", headers=h, json={"text": str(i)}).status_code == 200
         full = client.post(f"{url}/entries", headers=h, json={"text": "one more"})
         assert (full.status_code, full.json()["detail"]) == (409, "entry_limit_reached")
-        try:
+        with pytest.raises(ValueError, match="note_limit_reached"):
             container.accounts.update_player_note(user.id, "na", 8, change=lambda n: n["tags"].append("a"), max_players=1)
-            raise AssertionError("limit not enforced")
-        except ValueError as exc:
-            assert str(exc) == "note_limit_reached"
     finally:
         dbm.close()
 
@@ -81,6 +79,11 @@ def test_notes_follow_account_merge_and_deletion(tmp_path: Path) -> None:
         assert acc.list_player_notes(shell.id) == []
         acc.delete_account_admin(me.id, admin_actor="t")
         assert acc.list_player_notes(me.id) == []
+        # Late writes for accounts that are gone leave nothing behind.
+        for gone in (me.id, shell.id):
+            with pytest.raises(ValueError, match="account_not_found"):
+                tag(gone, 3, "late")
+            assert acc.list_player_notes(gone) == []
     finally:
         dbm.close()
 

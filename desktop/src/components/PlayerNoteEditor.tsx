@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import {
-  MAX_TAGS, MAX_TAG_LENGTH, QUICK_TAGS, canonicalTag, noteDrafts, noteKey, tagLabel, usePlayerNotes, type EntryDraft,
+  MAX_TAGS, MAX_TAG_LENGTH, QUICK_TAGS, canonicalTag, tagLabel, usePlayerNotes, type EntryDraft,
   type NoteTarget,
 } from "../lib/playerNotes";
 import type { Lang } from "../types";
@@ -19,38 +19,22 @@ interface Props {
 export function PlayerNoteEditor({ target, lang, battle, heading = true }: Props) {
   const zh = lang === "zh";
   const api = usePlayerNotes();
-  const draftKey = noteKey(target.realm, target.account_id);
-  const [draft, setDraftState] = useState(() => noteDrafts.get(draftKey) ?? { text: "", tag: "" });
-  const setDraft = (change: Partial<typeof draft>) => {
-    const next = { ...(noteDrafts.get(draftKey) ?? { text: "", tag: "" }), ...change };
-    if (next.text || next.tag) noteDrafts.set(draftKey, next);
-    else noteDrafts.delete(draftKey);
-    setDraftState(next);
-  };
-  /** Clear a field after saving, unless something else was typed meanwhile. */
-  const clearDraft = (field: "text" | "tag", saved: string) => {
-    if ((noteDrafts.get(draftKey)?.[field] ?? "") === saved) setDraft({ [field]: "" });
-  };
-  const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   if (!api) return null;
 
+  const draft = api.draft(target);
+  const busy = api.pending(target);
   const note = api.find(target.realm, target.account_id);
   const tags = note?.tags ?? [];
   const suggestions = QUICK_TAGS.map((t) => t.zh).filter((t) => !tags.includes(t));
 
-  const run = async (action: () => Promise<boolean>, done?: () => void) => {
-    if (busy) return;
-    setBusy(true);
-    const ok = await action();
-    setBusy(false);
-    setFailed(!ok);
-    if (ok) done?.();
+  const run = async (action: () => Promise<boolean>) => {
+    if (!busy) setFailed(!(await action()));
   };
-  const addTag = (tag: string, done?: () => void) => {
-    const clean = canonicalTag(tag.slice(0, MAX_TAG_LENGTH));
-    if (!clean || tags.includes(clean) || tags.length >= MAX_TAGS) return;
-    void run(() => api.addTag(target, clean), done);
+  const addTag = (typed: string) => {
+    const tag = canonicalTag(typed);
+    if (!tag || tags.includes(tag) || tags.length >= MAX_TAGS) return;
+    void run(() => api.addTag(target, typed));
   };
 
   if (api.status !== "ready") {
@@ -88,9 +72,9 @@ export function PlayerNoteEditor({ target, lang, battle, heading = true }: Props
         ))}
       </div>
       {tags.length < MAX_TAGS && (
-        <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); addTag(draft.tag, () => clearDraft("tag", draft.tag)); }}>
+        <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); addTag(draft.tag); }}>
           <input className="field flex-1 !py-1 !px-2 text-[12px]" value={draft.tag} maxLength={MAX_TAG_LENGTH}
-            onChange={(e) => setDraft({ tag: e.target.value })} placeholder={zh ? "自定义标签" : "Custom tag"}
+            onChange={(e) => api.setDraft(target, { tag: e.target.value })} placeholder={zh ? "自定义标签" : "Custom tag"}
             aria-label={zh ? "自定义标签" : "Custom tag"} />
           <button type="submit" className="btn !px-2 !py-1" disabled={busy || !draft.tag.trim()}>{zh ? "贴上" : "Add"}</button>
         </form>
@@ -99,13 +83,12 @@ export function PlayerNoteEditor({ target, lang, battle, heading = true }: Props
         e.preventDefault();
         const clean = draft.text.trim();
         if (!clean) return;
-        void run(
-          () => api.addEntry(target, { text: clean, map_name: "", ship_name_zh: "", ship_name_en: "", ...battle }),
-          () => clearDraft("text", draft.text)
+        void run(() =>
+          api.addEntry(target, { text: clean, map_name: "", ship_name_zh: "", ship_name_en: "", ...battle })
         );
       }}>
         <input className="field flex-1 !py-1 !px-2 text-[12px]" value={draft.text} maxLength={500}
-          onChange={(e) => setDraft({ text: e.target.value })} placeholder={zh ? "记一笔…" : "Write a remark…"}
+          onChange={(e) => api.setDraft(target, { text: e.target.value })} placeholder={zh ? "记一笔…" : "Write a remark…"}
           aria-label={zh ? "记一笔" : "Remark"} />
         <button type="submit" className="btn !px-2 !py-1" disabled={busy || !draft.text.trim()}>{zh ? "记下" : "Save"}</button>
       </form>

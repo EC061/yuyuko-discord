@@ -46,8 +46,11 @@ export function tagLabel(tag: string, lang: Lang): string {
   return lang === "zh" ? tag : QUICK_TAGS.find((t) => t.zh === tag)?.en ?? tag;
 }
 
-/** Unsaved text per player, so closing a drawer never loses it. Cleared when it is saved. */
-export const noteDrafts = new Map<string, { text: string; tag: string }>();
+export interface NoteDraft {
+  text: string;
+  tag: string;
+}
+const EMPTY_DRAFT: NoteDraft = { text: "", tag: "" };
 
 export const MAX_TAGS = 8;
 export const MAX_TAG_LENGTH = 16;
@@ -65,6 +68,11 @@ interface NotesApi {
   addEntry: (target: NoteTarget, draft: EntryDraft) => Promise<boolean>;
   removeEntry: (target: NoteTarget, entryId: string) => Promise<boolean>;
   removeNote: (target: NoteTarget) => Promise<boolean>;
+  /** Unsaved text, shared by every editor of a player so closing a drawer never loses or repeats it. */
+  draft: (target: NoteTarget) => NoteDraft;
+  setDraft: (target: NoteTarget, change: Partial<NoteDraft>) => void;
+  /** A change to this player is still being saved. */
+  pending: (target: NoteTarget) => boolean;
 }
 
 const NotesContext = createContext<NotesApi | null>(null);
@@ -75,6 +83,8 @@ export const usePlayerNotes = () => useContext(NotesContext);
 export function PlayerNotesProvider({ children }: { children: React.ReactNode }) {
   const [byKey, setByKey] = useState<Map<string, PlayerNote>>(() => new Map());
   const [status, setStatus] = useState<NotesApi["status"]>("loading");
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, NoteDraft>>(() => new Map());
+  const [saving, setSaving] = useState<ReadonlyMap<string, number>>(() => new Map());
   const alive = useRef(true);
   const loadSeq = useRef(0);
   const pendingLoads = useRef(0);
@@ -103,12 +113,13 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
     void reload();
     return () => {
       alive.current = false;
-      noteDrafts.clear(); // drafts belong to the signed-in account
     };
   }, [reload]);
 
   const send = useCallback(
     async (target: NoteTarget, method: "PUT" | "POST" | "DELETE", suffix: string, body?: unknown): Promise<boolean> => {
+      // Queued behind a slow request, this could otherwise run after another account has signed in.
+      if (!alive.current) return false;
       try {
         const res = await apiRequest<{ note?: PlayerNote | null }>(
           method, `/api/v1/notes/${target.realm}/${target.account_id}${suffix}`, body
@@ -140,13 +151,47 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
       const key = noteKey(args[0].realm, args[0].account_id);
       const next = (queues.current.get(key) ?? Promise.resolve(true)).then(() => send(...args));
       queues.current.set(key, next);
+      const count = (by: number) =>
+        setSaving((cur) => {
+          const map = new Map(cur);
+          const left = (map.get(key) ?? 0) + by;
+          if (left > 0) map.set(key, left);
+          else map.delete(key);
+          return map;
+        });
+      count(1);
       void next.finally(() => {
         if (queues.current.get(key) === next) queues.current.delete(key);
+        if (alive.current) count(-1);
       });
       return next;
     },
     [send]
   );
+
+  const setDraft = useCallback((t: NoteTarget, patch: Partial<NoteDraft>) => {
+    const key = noteKey(t.realm, t.account_id);
+    setDrafts((cur) => {
+      const next = { ...EMPTY_DRAFT, ...cur.get(key), ...patch };
+      const map = new Map(cur);
+      if (next.text || next.tag) map.set(key, next);
+      else map.delete(key);
+      return map;
+    });
+  }, []);
+  /** Clear a saved field, unless something else was typed meanwhile. */
+  const clearSaved = useCallback((t: NoteTarget, field: keyof NoteDraft, saved: string) => {
+    const key = noteKey(t.realm, t.account_id);
+    setDrafts((cur) => {
+      const draft = cur.get(key);
+      if (!draft || draft[field].trim() !== saved) return cur;
+      const map = new Map(cur);
+      const next = { ...draft, [field]: "" };
+      if (next.text || next.tag) map.set(key, next);
+      else map.delete(key);
+      return map;
+    });
+  }, []);
 
   const api = useMemo<NotesApi>(
     () => ({
@@ -154,13 +199,24 @@ export function PlayerNotesProvider({ children }: { children: React.ReactNode })
       status,
       find: (realm, accountId) => (accountId == null ? null : byKey.get(noteKey(realm, accountId)) ?? null),
       reload,
-      addTag: (t, tag) => change(t, "PUT", "/tags", { nickname: t.nickname, add: [tag] }),
+      addTag: async (t, typed) => {
+        const ok = await change(t, "PUT", "/tags", { nickname: t.nickname, add: [canonicalTag(typed)] });
+        if (ok) clearSaved(t, "tag", typed.trim());
+        return ok;
+      },
       removeTag: (t, tag) => change(t, "PUT", "/tags", { nickname: t.nickname, remove: [tag] }),
-      addEntry: (t, draft) => change(t, "POST", "/entries", { nickname: t.nickname, ...draft }),
+      addEntry: async (t, draft) => {
+        const ok = await change(t, "POST", "/entries", { nickname: t.nickname, ...draft });
+        if (ok) clearSaved(t, "text", draft.text);
+        return ok;
+      },
       removeEntry: (t, id) => change(t, "DELETE", `/entries/${encodeURIComponent(id)}`),
       removeNote: (t) => change(t, "DELETE", ""),
+      draft: (t) => drafts.get(noteKey(t.realm, t.account_id)) ?? EMPTY_DRAFT,
+      setDraft,
+      pending: (t) => saving.has(noteKey(t.realm, t.account_id)),
     }),
-    [byKey, status, reload, change]
+    [byKey, status, reload, change, clearSaved, drafts, saving, setDraft]
   );
   return <NotesContext.Provider value={api}>{children}</NotesContext.Provider>;
 }

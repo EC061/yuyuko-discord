@@ -3,7 +3,7 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRequest } from "../lib/bridge";
-import { PlayerNotesProvider, canonicalTag, noteDrafts, tagLabel, type PlayerNote } from "../lib/playerNotes";
+import { PlayerNotesProvider, canonicalTag, tagLabel, usePlayerNotes, type PlayerNote } from "../lib/playerNotes";
 import { NotebookView } from "./NotebookView";
 import { PlayerNoteEditor } from "./PlayerNoteEditor";
 
@@ -15,10 +15,7 @@ const note = (over: Partial<PlayerNote> = {}): PlayerNote => ({
 });
 const target = { realm: "asia" as const, account_id: 7, nickname: "Foe" };
 
-beforeEach(() => {
-  api.mockReset();
-  noteDrafts.clear();
-});
+beforeEach(() => api.mockReset());
 afterEach(cleanup);
 
 describe("notebook", () => {
@@ -66,21 +63,32 @@ describe("notebook", () => {
     expect(await screen.findByLabelText("取下标签 大佬")).toBeTruthy();
   });
 
-  it("sends changes to one player one after another", async () => {
-    api.mockResolvedValueOnce(reply({ notes: [note({ tags: ["a", "b"] })] }));
-    const editor = (key: string) => <PlayerNoteEditor key={key} target={target} lang="en" />;
-    const { rerender } = render(<PlayerNotesProvider>{editor("1")}</PlayerNotesProvider>);
-    await screen.findByLabelText("Remove tag a");
-    let finishFirst: (v: never) => void = () => undefined;
-    api.mockImplementationOnce(() => new Promise((r) => { finishFirst = r as typeof finishFirst; }));
-    fireEvent.click(screen.getByLabelText("Remove tag a"));
-    rerender(<PlayerNotesProvider>{editor("2")}</PlayerNotesProvider>); // drawer closed and reopened
-    api.mockResolvedValueOnce(reply({ note: note({ tags: ["c"] }) }));
-    fireEvent.click(screen.getByLabelText("Remove tag b"));
-    await waitFor(() => expect(api).toHaveBeenCalledTimes(2)); // the second waits for the first
-    finishFirst(reply({ note: note({ tags: ["b"] }) }));
-    expect(await screen.findByLabelText("Remove tag c")).toBeTruthy();
-    expect(api).toHaveBeenCalledTimes(3);
+  /** Leaves the next request unanswered until the returned function is called. */
+  const holdNext = () => {
+    let finish: (v: never) => void = () => undefined;
+    api.mockImplementationOnce(() => new Promise((r) => { finish = r as typeof finish; }));
+    return (v: never) => finish(v);
+  };
+
+  it("sends changes to one player one after another, and none after signing out", async () => {
+    api.mockResolvedValueOnce(reply({ notes: [note({ tags: ["a", "b", "c"] })] }));
+    let notes: ReturnType<typeof usePlayerNotes> = null;
+    const Grab = () => { notes = usePlayerNotes(); return null; };
+    const { unmount } = render(<PlayerNotesProvider><Grab /></PlayerNotesProvider>);
+    await waitFor(() => expect(notes?.status).toBe("ready"));
+    const finishFirst = holdNext();
+    const results: boolean[] = [];
+    void notes!.removeTag(target, "a").then((ok) => results.push(ok));
+    void notes!.removeTag(target, "b").then((ok) => results.push(ok));
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(2));
+    const finishSecond = holdNext();
+    finishFirst(reply({ note: note({ tags: ["b", "c"] }) }));
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(3)); // only now is the second one sent
+    void notes!.addTag(target, "late").then((ok) => results.push(ok));
+    unmount();
+    finishSecond(reply({ note: note({ tags: ["c"] }) }));
+    await waitFor(() => expect(results).toEqual([true, true, false]));
+    expect(api).toHaveBeenCalledTimes(3); // "late" never reached the server
   });
 
   it("shows preset tags in the current language and stores them once", async () => {
@@ -96,22 +104,32 @@ describe("notebook", () => {
     expect(api.mock.calls.at(-1)?.[2]).toMatchObject({ add: ["坑"] });
   });
 
-  it("keeps unsaved text when the editor closes, and text typed while saving", async () => {
+  it("keeps unsaved text when the editor closes, and never offers saved text again", async () => {
     api.mockResolvedValueOnce(reply({ notes: [] }));
     const editor = (key: string) => <PlayerNotesProvider><PlayerNoteEditor key={key} target={target} lang="en" /></PlayerNotesProvider>;
     const { rerender } = render(editor("1"));
     fireEvent.change(await screen.findByLabelText("Remark"), { target: { value: "first" } });
     rerender(editor("2"));
     const input = () => screen.getByLabelText("Remark") as HTMLInputElement;
+    const save = () => screen.getByText("Save") as HTMLButtonElement;
     expect(input().value).toBe("first");
-    let finish: (v: never) => void = () => undefined;
-    api.mockImplementationOnce(() => new Promise((r) => { finish = r as typeof finish; }));
-    fireEvent.click(screen.getByText("Save"));
-    fireEvent.change(input(), { target: { value: "second" } });
+
+    let finish = holdNext();
+    fireEvent.click(save());
+    rerender(editor("3")); // reopened before the answer
+    expect(save().disabled).toBe(true);
     await waitFor(() => expect(api).toHaveBeenCalledTimes(2));
-    finish(reply({ note: note({ entries: [] }) }));
-    await waitFor(() => expect((screen.getByText("Save") as HTMLButtonElement).disabled).toBe(false));
-    expect(input().value).toBe("second");
+    finish(reply({ note: note() }));
+    await waitFor(() => expect(input().value).toBe(""));
+
+    fireEvent.change(input(), { target: { value: "second" } });
+    finish = holdNext();
+    fireEvent.click(save());
+    fireEvent.change(input(), { target: { value: "third" } }); // typed while saving
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(3));
+    finish(reply({ note: note() }));
+    await waitFor(() => expect(save().disabled).toBe(false));
+    expect(input().value).toBe("third");
   });
 
   it("keeps the open row when its last tag is removed", async () => {

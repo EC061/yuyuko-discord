@@ -1391,11 +1391,17 @@ class AccountsRepository:
         change: Callable[[dict[str, Any]], None],
         max_players: int = 2000,
     ) -> dict[str, Any] | None:
-        """Apply `change` to one note inside a write transaction. An empty note is removed (returns None)."""
+        """Apply `change` to one note inside a write transaction. An empty note is removed (returns None).
+
+        Raises ValueError when the owner is gone: a request can be authenticated just before its account
+        is linked into another one or deleted, and must not leave notes nobody can reach.
+        """
         now = int(time.time())
         key = [app_account_id, realm, account_id]
         where = "app_account_id = ? AND realm = ? AND account_id = ?"
         with self.db.transaction() as tx:
+            if not tx.query("SELECT 1 AS ok FROM app_accounts WHERE id = ?", [app_account_id]):
+                raise ValueError("account_not_found")
             rows = tx.query(f"SELECT * FROM player_notes WHERE {where}", key)
             if rows:
                 note = self._decode_player_note(rows[0])
