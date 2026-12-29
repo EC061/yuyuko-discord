@@ -128,6 +128,9 @@ describe("live win chance", () => {
     expect(usualDamageLeft(rateShips(battle(), [], "zh"), [])).toBe(50_000); // nothing known about the ship
     const behind = battle(300, { a1: sunk(250) }, 10_000);
     expect(liveView(behind, [me], "zh").goal?.total).toBeGreaterThan(10_000 + usual);
+    const strong = { ...me, strength: 0.4 } as RadarPlayer; // averages 1.51 times the expectation, but 1.36 in ranked
+    const goal = (ranked: boolean) => liveView(battle(60), [strong], "zh", ranked).goal?.total ?? 0;
+    expect(goal(true)).toBeLessThan(goal(false));
   });
 
   it("never asks for more damage than the enemy has left, in any battle state", () => {

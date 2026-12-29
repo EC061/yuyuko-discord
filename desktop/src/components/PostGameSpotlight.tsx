@@ -233,6 +233,7 @@ function SpotlightCard({
   summaryReadySignal,
   isAdmin = false,
   freshPostGame = false,
+  ranked = false,
 }: {
   p: RadarPlayer;
   tags: PlayerTag[];
@@ -246,13 +247,14 @@ function SpotlightCard({
   autoGenerateSelf?: boolean;
   summaryReadySignal?: SummaryReadySignal | null;
   isAdmin?: boolean;
+  ranked?: boolean;
   /** Fresh post-game (incl. while the local replay is still being attached): hold for the LLM review. */
   freshPostGame?: boolean;
 }) {
   const zh = lang === "zh";
   const exact = p.post_status === "exact" && p.actual_rating !== null;
   const resolved = (p.post_status === "exact" || p.post_status === "diluted") && p.actual_rating !== null;
-  const comment = composeComment(p, tags, outcome, matchId, lang);
+  const comment = composeComment(p, tags, outcome, matchId, lang, ranked);
 
   const [aiByLang, setAiByLang] = useState<Partial<Record<Lang, PostGameSummaryResponse>>>({});
   const [reviewView, setReviewView] = useState<"short" | "ai">("short");
@@ -1197,6 +1199,7 @@ export function SquadSpotlight({
   tagMap,
   outcome,
   matchId,
+  ranked = false,
   lang,
   title,
   onOpenBreakdown,
@@ -1210,6 +1213,7 @@ export function SquadSpotlight({
   tagMap: Map<string, PlayerTag[]>;
   outcome: string;
   matchId: string;
+  ranked?: boolean;
   lang: Lang;
   title: string;
   onOpenBreakdown?: (p: RadarPlayer) => void;
@@ -1246,6 +1250,7 @@ export function SquadSpotlight({
             tags={tagsFor(tagMap, p)}
             outcome={outcome}
             matchId={matchId}
+            ranked={ranked}
             lang={lang}
             prFocus={prFocus}
             bxpRank={bxpRanks.get(`${p.team}:${p.nickname}`)}

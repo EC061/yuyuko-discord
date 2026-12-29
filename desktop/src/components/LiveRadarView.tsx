@@ -205,8 +205,8 @@ function RatingBadgeCell({
 function rankedRecordTitle(p: RadarPlayer, lang: Lang): string {
   const zh = lang === "zh";
   const row = (label: string, battles: number | null | undefined, wr: number | null | undefined) =>
-    `${label} ${battles ?? 0}${typeof wr === "number" ? ` · ${wr.toFixed(1)}%` : ""}`;
-  const damage = p.ranked_ship_avg_damage ? ` · ${p.ranked_ship_avg_damage.toLocaleString()}` : "";
+    `${label}: ${battles ?? 0} ${zh ? "场" : "games"}${typeof wr === "number" ? ` · ${wr.toFixed(1)}%` : ""}`;
+  const damage = p.ranked_ship_avg_damage ? ` · ${zh ? "场均" : "avg damage"} ${p.ranked_ship_avg_damage.toLocaleString()}` : "";
   return `${row(zh ? "排位全部赛季" : "Ranked, all seasons", p.ranked_battles, p.ranked_wr)}\n${row(zh ? "本船排位" : "Ranked in this ship", p.ranked_ship_battles, p.ranked_ship_wr)}${damage}`;
 }
 

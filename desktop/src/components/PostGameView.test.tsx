@@ -997,3 +997,25 @@ describe("objective factor with no lobby captures", () => {
     expect(lobbyHadNoObjectives([])).toBe(false);
   });
 });
+
+describe("ranked battles", () => {
+  it("names the mode and shows a kept star only for a lost ranked battle", () => {
+    const base = makeMatch(true);
+    const players = base.players.map((p) => ({
+      ...p, post_status: "exact" as const, actual_base_xp: p.is_self ? 1800 : 900,
+    }));
+    const show = (match: LiveMatch) => (
+      <PostGameView lang="zh" match={match} history={makeHistory(match)} onSelectMatch={vi.fn()} onTriggerPoll={vi.fn()} polling={false} />
+    );
+    const lost: LiveMatch = { ...base, players, outcome: "loss", match_group: "ranked" };
+    const { rerender } = render(show(lost));
+    const header = () => screen.getByTestId("postgame-match-header").textContent;
+    expect(screen.getByTestId("star-kept").textContent).toBe("保星");
+    expect(header()).toContain("排位战");
+    rerender(show({ ...lost, outcome: "win" }));
+    expect(screen.queryByTestId("star-kept")).toBeNull();
+    rerender(show({ ...lost, match_group: "pvp" }));
+    expect(screen.queryByTestId("star-kept")).toBeNull();
+    expect(header()).toContain("随机战");
+  });
+});

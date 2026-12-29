@@ -118,7 +118,7 @@ function leader(rows: RadarPlayer[], metric: (p: RadarPlayer) => number | null, 
  * Derive fun, community-style badges for every player in a match, using only exact (single-battle)
  * post-game data. Diluted/hidden/pending players get no performance badges.
  */
-export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<string, PlayerTag[]> {
+export function computeMatchTags(players: RadarPlayer[], outcome: string, ranked = false): Map<string, PlayerTag[]> {
   const out = new Map<string, PlayerTag[]>();
   const add = (p: RadarPlayer | null, id: TagId, weight: number) => {
     if (!p) return;
@@ -201,9 +201,7 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
   for (const team of [friendlyRows, enemyRows]) {
     if (team.length === 0) continue;
     // Ranked teams have 5 to 7 players: third place there is only average, and there is less to spot.
-    const rosterSize = players.filter((p) => p.team === team[0].team).length;
-    const smallTeam = rosterSize >= 5 && rosterSize <= 7;
-    const topPlaces = smallTeam ? 2 : 3;
+    const topPlaces = ranked ? 2 : 3;
     const dmgMedian = median(team.map((p) => p.actual_damage ?? 0));
     const teamBxpValues = team.map(playerBaseXp).filter((v): v is number => v !== null);
     const teamBxpMedian = teamBxpValues.length > 0 ? median(teamBxpValues) : 0;
@@ -242,7 +240,7 @@ export function computeMatchTags(players: RadarPlayer[], outcome: string): Map<s
         ribbon(p, "base_capture", "base_capture_assist", "base_defense") > 0 ||
         (p.actual_capture_points ?? 0) > 0 ||
         (p.actual_dropped_capture_points ?? 0) > 0;
-      const lowUtility = spot < (smallTeam ? 17000 : 25000) && !hasCapOrDef && !isTopHalfTeamBxp;
+      const lowUtility = spot < (ranked ? 17000 : 25000) && !hasCapOrDef && !isTopHalfTeamBxp;
 
       if (topDmg.has(keyOf(p)) && topSpot.has(keyOf(p)) && frags >= 1 && spot > 0) add(p, "all_rounder", 70);
       if (pred !== null && pred <= 4.5 && ratingVal >= 7) add(p, "dark_horse", 72);

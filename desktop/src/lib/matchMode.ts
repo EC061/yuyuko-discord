@@ -7,9 +7,11 @@ const LABELS: Record<string, { zh: string; en: string }> = {
   random: { zh: "随机战", en: "Random" },
   ranked: { zh: "排位战", en: "Ranked" },
   cooperative: { zh: "人机", en: "Co-op" },
+  coop: { zh: "人机", en: "Co-op" },
   clan: { zh: "军团战", en: "Clan Battle" },
   brawl: { zh: "乱斗", en: "Brawl" },
   event: { zh: "活动", en: "Event" },
+  // The game's group for Operations; the server only files it with co-op to look up statistics.
   pve: { zh: "行动", en: "Operation" },
 };
 

@@ -787,7 +787,7 @@ export const PostGameView: React.FC<Props> = ({
     });
   }, [match]);
 
-  const tagMap = useMemo(() => computeMatchTags(match?.players || [], match?.outcome || "unknown"), [match]);
+  const tagMap = useMemo(() => computeMatchTags(match?.players || [], match?.outcome || "unknown", isRanked(match?.match_group)), [match]);
 
   const spotlightPlayers = useMemo(() => {
     const isSoloMode = match?.match_group === "pvp_solo" || isRanked(match?.match_group);
@@ -1210,6 +1210,7 @@ export const PostGameView: React.FC<Props> = ({
                 tagMap={tagMap}
                 outcome={match.outcome}
                 matchId={match.id}
+                ranked={isRanked(match.match_group)}
                 lang={lang}
                 onOpenBreakdown={handleOpenBreakdown}
                 justUpgraded={justUpgraded}
