@@ -21,6 +21,7 @@ import {
 import { AuthScreen } from "./components/AuthScreen";
 import { LiveRadarView } from "./components/LiveRadarView";
 import { loadLivePref, saveLivePref, useLiveBattle } from "./lib/useLiveBattle";
+import { useMiniWindow } from "./lib/useMiniWindow";
 import { PlayerNotesProvider } from "./lib/playerNotes";
 import { NotebookView } from "./components/NotebookView";
 import { RecapView } from "./components/RecapView";
@@ -67,11 +68,7 @@ import {
   parseReplayFile,
   pickDirectoryDialog,
   pickReplayFileDialog,
-  closeMiniWindow,
-  openMiniWindow,
   readCurrentArena,
-  sendToMini,
-  setMiniLocked,
   restoreSession,
   startWowsWatcher,
   stopWowsWatcher,
@@ -245,43 +242,14 @@ export const App: React.FC = () => {
   }, []);
 
   const [liveEnabled, setLiveEnabled] = useState<boolean>(() => loadLivePref());
-  const [miniOpen, setMiniOpen] = useState(false);
-  const [miniLocked, setMiniLockedState] = useState(false);
   const live = useLiveBattle(liveEnabled, pathStatus.valid ? pathStatus.path : null, liveMatch, lang);
 
-  useEffect(() => {
-    if (!miniOpen) return;
-    void sendToMini({ lang, view: live?.view ?? null, event: live?.events[0] ?? null, locked: miniLocked }).catch(() => undefined);
-  }, [miniOpen, miniLocked, live, lang]);
-
-  const toggleMini = useCallback(async () => {
-    try {
-      if (miniOpen) await closeMiniWindow();
-      else await openMiniWindow();
-      setMiniLockedState(false);
-      setMiniOpen(!miniOpen);
-    } catch (e) {
-      console.warn("Failed to toggle the overlay", e);
-    }
-  }, [miniOpen]);
-
-  const toggleMiniLock = useCallback(async () => {
-    try {
-      await setMiniLocked(!miniLocked);
-      setMiniLockedState(!miniLocked);
-    } catch (e) {
-      console.warn("Failed to lock the overlay", e);
-    }
-  }, [miniLocked]);
+  // Without an account there is no radar, so nothing could control the overlay.
+  const mini = useMiniWindow(liveEnabled && !!account, { lang, view: live?.view ?? null, event: live?.events[0] ?? null });
 
   const handleChangeLive = useCallback((enabled: boolean) => {
     setLiveEnabled(enabled);
     saveLivePref(enabled);
-    if (!enabled) {
-      setMiniOpen(false);
-      setMiniLockedState(false);
-      void closeMiniWindow().catch(() => undefined);
-    }
   }, []);
 
   const pushLog = useCallback((message: string) => {
@@ -945,6 +913,21 @@ export const App: React.FC = () => {
     }
   }, [tab]);
 
+  // Results that arrive by upload or push carry no sinkings; the match detail has them. Ask once per battle.
+  const sinkingsAskedRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!activeMatch || activeMatch.sinkings !== undefined || activeMatch.coverage?.result_source !== "replay") return;
+    if (sinkingsAskedRef.current.has(activeMatch.id)) return;
+    const id = activeMatch.id;
+    sinkingsAskedRef.current.add(id);
+    void apiRequest<{ match: LiveMatch }>("GET", `/api/v1/radar/matches/${id}`)
+      .then((res) => {
+        const sinkings = res.ok ? res.body?.match?.sinkings : undefined;
+        if (sinkings !== undefined) setActiveMatch((cur) => (cur?.id === id ? { ...cur, sinkings } : cur));
+      })
+      .catch(() => sinkingsAskedRef.current.delete(id));
+  }, [activeMatch]);
+
   async function handleTriggerPostPoll(matchId: string) {
     setPostPolling(true);
     try {
@@ -1151,11 +1134,7 @@ export const App: React.FC = () => {
               onRefresh={handleRefreshRadar}
               onOpenReplay={handleOpenReplay}
               live={live}
-              mini={
-                isTauriRuntime()
-                  ? { open: miniOpen, locked: miniLocked, onToggle: () => void toggleMini(), onToggleLock: () => void toggleMiniLock() }
-                  : undefined
-              }
+              mini={liveEnabled && isTauriRuntime() ? mini : undefined}
             />
           )}
           {tab === "postgame" && (

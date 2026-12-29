@@ -15,7 +15,7 @@ export function BattleCurveCard({ match, lang }: { match: LiveMatch; lang: Lang 
     <section className="card p-3 space-y-2" data-testid="battle-curve">
       <div className="flex items-baseline gap-2">
         <h3 className="text-[13px] font-semibold">{zh ? "胜率走势" : "Win chance"}</h3>
-        <span className="meta">
+        <span className="meta !text-[var(--text-secondary)]">
           {zh ? "按双方实力和存活舰船估算，不含血量和点数" : "Estimated from strengths and ships afloat, without health or points"}
         </span>
       </div>
@@ -28,8 +28,9 @@ export function BattleCurveCard({ match, lang }: { match: LiveMatch; lang: Lang 
           {curve.turningPoints.map((e, i) => (
             <li key={`${e.clock}-${i}`} className="flex gap-2">
               <span className="num text-[var(--text-secondary)]">{clockText(e.clock)}</span>
+              <span className="w-1.5 h-1.5 rounded-full shrink-0 self-center" style={{ background: eventColor(e) }} />
               <span className="truncate flex-1">{eventText(e, lang)}</span>
-              <span className="num font-semibold" style={{ color: eventColor(e) }}>{formatSigned(e.swing, 1)}%</span>
+              <span className="num font-semibold">{formatSigned(e.swing, 1)}%</span>
             </li>
           ))}
         </ol>

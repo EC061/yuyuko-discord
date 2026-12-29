@@ -64,6 +64,7 @@ describe("useLiveBattle", () => {
 
   it("ignores another battle's stream and starts over for a new match", async () => {
     expect(sameBattle(battle(1), match("x", ["me", "p1", "p2", "p3"]))).toBe(false);
+    expect(sameBattle({ ...battle(1), players: battle(1).players.slice(1) }, match())).toBe(false); // incomplete
     read.mockResolvedValue(battle(500, ["foe"]));
     const { result, rerender } = renderHook(({ m }) => useLiveBattle(true, "C:/g", m, "zh"), { initialProps: { m: match() } });
     await tick();

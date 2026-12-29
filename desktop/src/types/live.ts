@@ -43,7 +43,7 @@ export interface DamageGoal {
   target: 0.5 | 0.75;
   state: "needed" | "out_of_reach" | "secure";
   dealt: number;
-  /** Total own damage to reach; null unless needed. */
+  /** Own damage to reach at least; null unless needed. */
   total: number | null;
 }
 
@@ -55,7 +55,10 @@ export interface LiveView {
   targets: ShipSwing[];
   /** The ally whose loss would cost the most. */
   protect: ShipSwing | null;
-  goal: DamageGoal;
+  /** Null once the player's own ship has sunk. */
+  goal: DamageGoal | null;
+  /** Roster state by `shipKey`; `division` numbers the divisions of the battle from 1. */
+  ships: Record<string, { alive: boolean; division: number | null }>;
 }
 
 export interface CurvePoint {

@@ -43,6 +43,10 @@ describe("live win chance", () => {
     expect(view.protect?.name).toBe("a2");
     expect(view.protect?.swing).toBeLessThan(0);
     expect(view.alive).toEqual({ friendly: 4, enemy: 4 });
+    const roster = liveView(battle(9, { a1: { division: 77 }, a2: { division: 77 }, e1: { division: 99, ...sunk(5) } }), [], "zh").ships;
+    expect([roster["a1:1"], roster["a2:1"], roster["e1:1"], roster["me:1"]]).toEqual([
+      { alive: true, division: 1 }, { alive: true, division: 1 }, { alive: false, division: 2 }, { alive: true, division: null },
+    ]);
   });
 
   it("sets a goal that shrinks with progress, then becomes secure or impossible", () => {
@@ -51,11 +55,43 @@ describe("live win chance", () => {
       return damageGoal(ships, b.own.dealt, winChance(ships));
     };
     const behind = goal(battle(300, { a1: sunk(250) }, 20_000));
-    expect(behind).toEqual({ target: 0.5, state: "needed", dealt: 20_000, total: 70_000 }); // one ship of 50k behind
+    expect(behind).toEqual({ target: 0.5, state: "needed", dealt: 20_000, total: 70_000 }); // sink one ship of 50k
     expect(goal(battle(300, {}, 0)).target).toBe(0.75);
     expect(goal(battle(300, { e1: sunk(1), e2: sunk(2) })).state).toBe("secure");
-    const lost = goal(battle(300, { a1: sunk(1), a2: sunk(2), a3: sunk(3), e1: { hp: 100 }, e2: { hp: 100 }, e3: { hp: 100 } }));
-    expect([lost.state, lost.total]).toEqual(["out_of_reach", null]);
+    // Six ships behind against healthy enemies is more than one player can do.
+    const many = (n: string, k: number, over: Partial<LiveShip> = {}) =>
+      Array.from({ length: k }, (_, i) => ship(`${n}${i}`, n === "e" ? 2 : i === 0 ? 0 : 1, over));
+    const lost = rateShips({ ...battle(), players: [...many("a", 2), ...many("e", 8)] }, [], "zh");
+    expect(damageGoal(lost, 0, winChance(lost))).toMatchObject({ state: "out_of_reach", total: null });
+    // Finishing a nearly sunk ship is the cheap way back.
+    expect(goal(battle(300, { a1: sunk(1), e3: { hp: 900 } })).total).toBeLessThan(25_000);
+  });
+
+  it("gives a goal that really reaches its target in the model", () => {
+    const changes: Array<Record<string, Partial<LiveShip>>> = [
+      { a1: sunk(1) }, { a1: { hp: 10_000 } }, { a1: sunk(1), a2: sunk(2), e1: { hp: 20_000 } },
+    ];
+    for (const change of changes) {
+      const b = battle(300, change);
+      const ships = rateShips(b, [player("e2", 0.3)], "zh");
+      const g = damageGoal(ships, 0, winChance(ships));
+      let left = g.total ?? 0;
+      const value = (s: (typeof ships)[number]) => (1.3 * s.strength + 0.6 + (0.4 * (s.hp ?? 0)) / 50_000) / (s.hp ?? 1);
+      for (const s of ships.filter((s) => s.relation === 2).sort((x, y) => value(y) - value(x))) {
+        const hit = Math.min(left, s.hp ?? 0);
+        left -= hit;
+        s.hp = (s.hp ?? 0) - hit;
+        s.alive = s.hp > 0;
+      }
+      expect(winChance(ships)).toBeGreaterThanOrEqual(0.4999);
+    }
+    expect(liveView(battle(300, { me: sunk(5) }), [], "zh").goal).toBeNull();
+  });
+
+  it("still ranks targets when the win chance is at its limit", () => {
+    const hopeless = battle(600, { a1: sunk(1), a2: sunk(2), a3: sunk(3) });
+    const players = [player("me", -3), player("e2", 0.2), player("e4", 0.5)];
+    expect(liveView(hopeless, players, "zh").targets.map((t) => t.name)).toEqual(["e4", "e2"]);
   });
 
   it("reports sinkings, big hits and streaks once", () => {
@@ -63,7 +99,7 @@ describe("live win chance", () => {
     const after = battle(205, { a3: sunk(150, "e1"), a1: sunk(204, "e1"), e2: { hp: 30_000 }, e3: { hp: 45_000 } });
     const events = liveEvents(before, after, [player("e1", 0)], "zh");
     expect(events.map((e) => [e.kind, e.side])).toEqual([["streak", "enemy"], ["sunk", "friendly"], ["big_hit", "enemy"]]);
-    expect(eventText(events[0], "zh")).toBe("敌方 船e1 连沉 2 艘");
+    expect(eventText(events[0], "zh")).toBe("敌方 船e1 连续击沉 2 艘");
     expect(events[1].swing).toBeLessThan(0);
     expect(events[2].swing).toBeGreaterThan(0);
     expect(liveEvents(after, after, [], "zh")).toEqual([]);
@@ -86,6 +122,10 @@ describe("live win chance", () => {
       [0, 50], [100, 50], [100, 73], [400, 73], [400, 50], [600, 50],
     ]);
     expect(curve?.turningPoints.map((e) => [e.clock, e.side, Math.round(e.swing)])).toEqual([[100, "enemy", 23], [400, "friendly", -23]]);
+    // An even trade in one second is no turning point.
+    const trade = battleCurve({ ...match, sinkings: match.sinkings!.slice(0, 2).map((k) => ({ ...k, t: 100 })) }, "en");
+    expect(trade?.points.map((p) => Math.round(p.winProbability * 100))).toEqual([50, 50, 50, 50]);
+    expect(trade?.turningPoints).toEqual([]);
     expect(battleCurve({ ...match, sinkings: null }, "en")).toBeNull();
     expect(battleCurve({ ...match, summary: { win_estimate: null } } as unknown as LiveMatch, "en")).toBeNull();
     expect(clockText(605.9)).toBe("10:05");

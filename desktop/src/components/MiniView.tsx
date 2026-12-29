@@ -20,7 +20,7 @@ export function MiniPanel({ payload }: { payload: MiniPayload | null }) {
   }
   const outlook = outlookBand(view.winProbability, payload.lang);
   const color = outlook.side === "even" ? "var(--text-secondary)" : `var(--${outlook.side})`;
-  const goal = goalText(view.goal, payload.lang);
+  const goal = view.goal && goalText(view.goal, payload.lang);
   return (
     <div data-tauri-drag-region className="h-screen p-1.5 flex flex-col gap-1 overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)] select-none" data-testid="mini-panel">
       <div data-tauri-drag-region className="flex items-baseline gap-2 rounded px-2 py-0.5" style={{ background: `color-mix(in srgb, ${color} 26%, var(--bg-app))` }}>
@@ -36,12 +36,14 @@ export function MiniPanel({ payload }: { payload: MiniPayload | null }) {
           <span className="num">{formatSigned(t.swing, 1)}%</span>
         </div>
       ))}
-      <div className="px-2 text-[12px] pointer-events-none">
-        <div className="flex justify-between gap-2"><span className="truncate">{goal.label}</span><span className="num font-semibold whitespace-nowrap">{goal.value}</span></div>
-        <div className="mt-0.5 h-1 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-          <div className="h-full bg-[var(--accent)]" style={{ width: `${goal.progress * 100}%` }} />
+      {goal && (
+        <div className="px-2 text-[12px] pointer-events-none">
+          <div className="flex justify-between gap-2"><span className="truncate">{goal.label}</span><span className="num font-semibold whitespace-nowrap">{goal.value}</span></div>
+          <div className="mt-0.5 h-1 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+            <div className="h-full bg-[var(--accent)]" style={{ width: `${goal.progress * 100}%` }} />
+          </div>
         </div>
-      </div>
+      )}
       {payload.event && (
         <div className="px-2 text-[12px] font-semibold flex justify-between gap-2 pointer-events-none" style={{ color: eventColor(payload.event) }}>
           <span className="truncate">{eventText(payload.event, payload.lang)}</span>

@@ -117,7 +117,13 @@ pub fn read(buf: &[u8]) -> Option<(Value, usize)> {
             }
             b'.' => {
                 let top = stack.pop()?;
-                return Some((finish(&top, &lists, &dicts, 0)?, r.pos));
+                let mut finisher = Finisher {
+                    lists: &lists,
+                    dicts: &dicts,
+                    done_lists: vec![Progress::Todo; lists.len()],
+                    done_dicts: vec![Progress::Todo; dicts.len()],
+                };
+                return Some((finisher.value(&top, 0)?, r.pos));
             }
             b'(' => stack.push(Slot::Mark),
             b'0' => {
@@ -255,18 +261,59 @@ pub fn read(buf: &[u8]) -> Option<(Value, usize)> {
     }
 }
 
-fn finish(slot: &Slot, lists: &[Vec<Slot>], dicts: &[Vec<(Slot, Slot)>], depth: usize) -> Option<Value> {
-    if depth > 16 {
-        return None;
-    }
-    let get = |s: &Slot| finish(s, lists, dicts, depth + 1);
-    match slot {
-        Slot::Mark => None,
-        Slot::Done(v) => Some(v.clone()),
-        Slot::List(at) => Some(Value::Seq(Rc::new(lists[*at].iter().map(get).collect::<Option<_>>()?))),
-        Slot::Dict(at) => Some(Value::Dict(Rc::new(
-            dicts[*at].iter().map(|(k, v)| Some((get(k)?, get(v)?))).collect::<Option<_>>()?,
-        ))),
+#[derive(Clone)]
+enum Progress {
+    Todo,
+    /// Being built: meeting it again means the container holds itself.
+    Building,
+    Done(Value),
+}
+
+/// Turns slots into values. Each container is built once and shared by everything that refers to it,
+/// so the result is never larger than the input that described it.
+struct Finisher<'a> {
+    lists: &'a [Vec<Slot>],
+    dicts: &'a [Vec<(Slot, Slot)>],
+    done_lists: Vec<Progress>,
+    done_dicts: Vec<Progress>,
+}
+
+impl Finisher<'_> {
+    fn value(&mut self, slot: &Slot, depth: usize) -> Option<Value> {
+        if depth > 16 {
+            return None;
+        }
+        match slot {
+            Slot::Mark => None,
+            Slot::Done(v) => Some(v.clone()),
+            Slot::List(at) => {
+                match &self.done_lists[*at] {
+                    Progress::Done(v) => return Some(v.clone()),
+                    Progress::Building => return None,
+                    Progress::Todo => self.done_lists[*at] = Progress::Building,
+                }
+                let lists = self.lists;
+                let items = lists[*at].iter().map(|s| self.value(s, depth + 1)).collect::<Option<_>>()?;
+                let value = Value::Seq(Rc::new(items));
+                self.done_lists[*at] = Progress::Done(value.clone());
+                Some(value)
+            }
+            Slot::Dict(at) => {
+                match &self.done_dicts[*at] {
+                    Progress::Done(v) => return Some(v.clone()),
+                    Progress::Building => return None,
+                    Progress::Todo => self.done_dicts[*at] = Progress::Building,
+                }
+                let dicts = self.dicts;
+                let items = dicts[*at]
+                    .iter()
+                    .map(|(k, v)| Some((self.value(k, depth + 1)?, self.value(v, depth + 1)?)))
+                    .collect::<Option<_>>()?;
+                let value = Value::Dict(Rc::new(items));
+                self.done_dicts[*at] = Progress::Done(value.clone());
+                Some(value)
+            }
+        }
     }
 }
 
@@ -298,6 +345,24 @@ mod tests {
         // GLOBAL os.system, ('x',) REDUCE
         let raw = b"\x80\x02cos\nsystem\nX\x01\x00\x00\x00x\x85R.";
         assert_eq!(read(raw).unwrap().0, Value::Opaque);
+    }
+
+    #[test]
+    fn shared_containers_are_built_once() {
+        // Each level is a list holding the level below 200 times: 200^8 values if expanded.
+        let mut raw = b"\x80\x02]q\x00".to_vec();
+        for level in 1..=8u8 {
+            raw.extend([b']', b'q', level, b'(']);
+            for _ in 0..200 {
+                raw.extend([b'h', level - 1]);
+            }
+            raw.push(b'e');
+        }
+        raw.push(b'.');
+        let (value, _) = read(&raw).expect("parses at once");
+        let Value::Seq(top) = &value else { panic!("list") };
+        let (Value::Seq(a), Value::Seq(b)) = (&top[0], &top[199]) else { panic!("lists") };
+        assert!(Rc::ptr_eq(a, b));
     }
 
     #[test]

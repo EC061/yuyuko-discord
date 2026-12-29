@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use wows::{
     auto_detect_wows_dir, inspect_wows_dir, read_arena_file_with_retry, read_replay_header_file,
@@ -149,23 +149,55 @@ async fn read_live_battle(
 
 const MINI_LABEL: &str = "mini";
 
+/// Sent to the main window when the overlay is gone, however it was closed.
+const MINI_CLOSED_EVENT: &str = "mini:closed";
+
 /// Small always-on-top overlay. It only draws what the main window sends it.
 #[tauri::command]
 async fn open_mini_window(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MINI_LABEL) {
-        return window.show().map_err(|e| format!("Failed to show the overlay: {e}"));
+        // The main window starts from "unlocked" whenever it opens the overlay.
+        return window
+            .set_ignore_cursor_events(false)
+            .and_then(|()| window.show())
+            .map_err(|e| format!("Failed to show the overlay: {e}"));
     }
-    tauri::WebviewWindowBuilder::new(&app, MINI_LABEL, tauri::WebviewUrl::App("index.html?view=mini".into()))
-        .title("水表警察 · Mini")
+    let window = tauri::WebviewWindowBuilder::new(&app, MINI_LABEL, tauri::WebviewUrl::App("index.html?view=mini".into()))
+        .title("WoWS Stats Police · Mini")
         .inner_size(280.0, 196.0)
-        .min_inner_size(220.0, 120.0)
+        .min_inner_size(240.0, 180.0)
         .decorations(false)
+        .maximizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(false)
         .build()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open the overlay: {e}"))
+        .map_err(|e| format!("Failed to open the overlay: {e}"))?;
+    // It is not in the taskbar, so a position saved on a monitor that is gone would lose it for good.
+    if !center_is_on_a_monitor(&window) {
+        let _ = window.center();
+    }
+    let generation = Arc::new(AtomicU64::new(0));
+    window.on_window_event(move |event| match event {
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => schedule_geometry_flush(&app, &generation),
+        WindowEvent::Destroyed => {
+            let _ = app.emit_to("main", MINI_CLOSED_EVENT, ());
+        }
+        _ => {}
+    });
+    Ok(())
+}
+
+fn center_is_on_a_monitor(window: &tauri::WebviewWindow) -> bool {
+    let (Ok(at), Ok(size), Ok(monitors)) = (window.outer_position(), window.outer_size(), window.available_monitors()) else {
+        return true;
+    };
+    let center = (at.x as i64 + size.width as i64 / 2, at.y as i64 + size.height as i64 / 2);
+    monitors.iter().any(|m| {
+        let (from, area) = (m.position(), m.size());
+        (from.x as i64..from.x as i64 + area.width as i64).contains(&center.0)
+            && (from.y as i64..from.y as i64 + area.height as i64).contains(&center.1)
+    })
 }
 
 #[tauri::command]

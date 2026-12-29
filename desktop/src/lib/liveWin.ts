@@ -16,6 +16,8 @@ export const SHIP_WEIGHT = 1.0;
 const MAX_LOGIT = 4.5;
 /** Share of a ship's worth that does not depend on its health. A judgement call: the training data has no health. */
 const HEALTHLESS_SHARE = 0.6;
+/** More damage than this many average enemy ships is not a goal for one player: 1% of battles reach it. */
+const SOLO_LIMIT_SHIPS = 4;
 const BIG_HIT_SHARE = 0.25;
 const STREAK_WINDOW_SECONDS = 120;
 /** Smallest swing, in percentage points, worth calling a turning point. */
@@ -30,12 +32,14 @@ const sigmoid = (z: number) => 1 / (1 + Math.exp(-z));
 const logit = (p: number) => Math.log(p / (1 - p));
 const isFriendly = (s: LiveShip) => s.relation !== 2;
 
+/** Same player in the live stream and on the radar roster. */
+export const shipKey = (name: string, shipId: number) => `${name.trim().toLowerCase()}:${shipId}`;
+
 /** Attach pre-match strengths and display names. Unknown players count as average. */
 export function rateShips(battle: LiveBattle, players: RadarPlayer[], lang: Lang): RatedShip[] {
-  const key = (name: string, ship: number) => `${name.trim().toLowerCase()}:${ship}`;
-  const known = new Map(players.map((p) => [key(p.nickname, p.ship_id), p]));
+  const known = new Map(players.map((p) => [shipKey(p.nickname, p.ship_id), p]));
   return battle.players.map((s) => {
-    const p = known.get(key(s.name, s.ship_id));
+    const p = known.get(shipKey(s.name, s.ship_id));
     const strength = typeof p?.strength === "number" && Number.isFinite(p.strength) ? p.strength : 0;
     return { ...s, strength, label: p ? shipDisplayName(p, lang) : s.name };
   });
@@ -48,14 +52,11 @@ function worth(s: LiveShip): number {
   return HEALTHLESS_SHARE + (1 - HEALTHLESS_SHARE) * share;
 }
 
-function battleLogit(ships: RatedShip[], sunkIndex = -1): number {
-  let z = 0;
-  ships.forEach((s, i) => {
-    if (!s.alive || i === sunkIndex) return;
-    z += (isFriendly(s) ? 1 : -1) * (STRENGTH_WEIGHT * s.strength + SHIP_WEIGHT * worth(s));
-  });
-  return z;
-}
+/** What a ship adds to its side. */
+const shipLogit = (s: RatedShip) => (s.alive ? STRENGTH_WEIGHT * s.strength + SHIP_WEIGHT * worth(s) : 0);
+
+const battleLogit = (ships: RatedShip[], sunkIndex = -1) =>
+  ships.reduce((z, s, i) => (i === sunkIndex ? z : z + (isFriendly(s) ? 1 : -1) * shipLogit(s)), 0);
 
 const clampLogit = (z: number) => Math.max(-MAX_LOGIT, Math.min(MAX_LOGIT, z));
 
@@ -68,18 +69,28 @@ export function winChance(ships: RatedShip[], sunkIndex = -1): number {
 }
 
 /**
- * Own damage that would bring the win chance to 50%, or to 75% once ahead. Damage counts by the share
- * of an average enemy ship it removes, so it is capped by the health the enemy team has left.
+ * Least own damage that brings the win chance to 50%, or to 75% once ahead. It follows the model: sinking
+ * a ship removes all its worth, wounding one only the part that depends on health. So the cheapest way is
+ * to finish ships, best value for their remaining health first.
  */
 export function damageGoal(ships: RatedShip[], dealt: number, chance: number): DamageGoal {
-  const target = chance < 0.5 ? 0.5 : 0.75;
   if (chance >= 0.75) return { target: 0.75, state: "secure", dealt, total: null };
-  const enemies = ships.filter((s) => s.alive && !isFriendly(s) && s.max_hp);
-  const left = enemies.reduce((sum, s) => sum + (s.hp ?? s.max_hp ?? 0), 0);
-  const average = enemies.reduce((sum, s) => sum + (s.max_hp ?? 0), 0) / Math.max(1, enemies.length);
-  const more = ((logit(target) - battleLogit(ships)) / SHIP_WEIGHT) * average;
-  if (!enemies.length || more > left) return { target, state: "out_of_reach", dealt, total: null };
-  return { target, state: "needed", dealt, total: Math.round((dealt + Math.max(0, more)) / 1000) * 1000 };
+  const target = chance < 0.5 ? 0.5 : 0.75;
+  const enemies = ships
+    .filter((s) => s.alive && !isFriendly(s) && s.max_hp)
+    .map((s) => ({ hp: s.hp ?? s.max_hp ?? 0, max: s.max_hp ?? 1, value: shipLogit(s) }));
+  const limit = (SOLO_LIMIT_SHIPS * enemies.reduce((sum, e) => sum + e.max, 0)) / Math.max(1, enemies.length);
+  let missing = logit(target) - battleLogit(ships);
+  let more = 0;
+  // Ships worth less than nothing (very weak players) are no help to sink.
+  for (const e of enemies.filter((e) => e.value > 0).sort((a, b) => b.value / Math.max(1, b.hp) - a.value / Math.max(1, a.hp))) {
+    if (missing <= 0) break;
+    const woundOnly = (missing / (SHIP_WEIGHT * (1 - HEALTHLESS_SHARE))) * e.max;
+    more += Math.min(e.hp, woundOnly);
+    missing -= e.value;
+  }
+  if (missing > 0 || more > limit) return { target, state: "out_of_reach", dealt, total: null };
+  return { target, state: "needed", dealt, total: Math.ceil((dealt + more) / 1000) * 1000 };
 }
 
 export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang): LiveView {
@@ -89,8 +100,12 @@ export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang)
     .map((s, i) => ({ s, swing: (winChance(ships, i) - chance) * 100 }))
     .filter(({ s }) => s.alive);
   const toSwing = ({ s, swing }: { s: RatedShip; swing: number }): ShipSwing => ({ name: s.name, ship: s.label, swing });
-  const enemies = swings.filter(({ s }) => !isFriendly(s)).sort((a, b) => b.swing - a.swing);
-  const allies = swings.filter(({ s }) => s.relation === 1).sort((a, b) => a.swing - b.swing);
+  // Rank by worth, not by the shown swing: close to 0% or 100% every swing looks the same.
+  const byWorth = (a: { s: RatedShip }, b: { s: RatedShip }) => shipLogit(b.s) - shipLogit(a.s);
+  const enemies = swings.filter(({ s }) => !isFriendly(s)).sort(byWorth);
+  const allies = swings.filter(({ s }) => s.relation === 1).sort(byWorth);
+  const self = ships.find((s) => s.relation === 0);
+  const divisions = [...new Set(ships.map((s) => s.division).filter((d) => d !== null))];
   return {
     clock: battle.clock,
     winProbability: chance,
@@ -100,7 +115,13 @@ export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang)
     },
     targets: enemies.slice(0, 2).map(toSwing),
     protect: allies.length ? toSwing(allies[0]) : null,
-    goal: damageGoal(ships, battle.own.dealt, chance),
+    goal: self?.alive === false ? null : damageGoal(ships, battle.own.dealt, chance),
+    ships: Object.fromEntries(
+      ships.map((s) => [
+        shipKey(s.name, s.ship_id),
+        { alive: s.alive, division: s.division === null ? null : divisions.indexOf(s.division) + 1 },
+      ])
+    ),
   };
 }
 
@@ -158,21 +179,30 @@ export function battleCurve(match: LiveMatch, lang: Lang): { points: CurvePoint[
   const points: CurvePoint[] = [{ clock: 0, winProbability: chance(state) }];
   const events: LiveEvent[] = [];
   let before = state;
-  for (const k of sinkings) {
-    const victim = byAccount.get(k.victim_account_id);
-    if (!victim) continue;
-    const killer = byAccount.get(k.killer_account_id)?.nickname ?? null;
+  // Ships that sink in the same second go together, or an even trade would look like two swings.
+  for (const t of [...new Set(sinkings.map((k) => k.t))]) {
+    const killers = new Map(
+      sinkings
+        .filter((k) => k.t === t && byAccount.has(k.victim_account_id))
+        .map((k) => [byAccount.get(k.victim_account_id), byAccount.get(k.killer_account_id)?.nickname ?? null])
+    );
+    if (!killers.size) continue;
     const after: LiveBattle = {
       ...before,
-      clock: k.t,
-      players: before.players.map((s) =>
-        s.name === victim.nickname && s.ship_id === victim.ship_id && s.alive
-          ? { ...s, alive: false, died_at: k.t, killed_by: killer }
-          : s
-      ),
+      clock: t,
+      players: before.players.map((s, i) => {
+        const player = match.players[i];
+        return s.alive && killers.has(player) ? { ...s, alive: false, died_at: t, killed_by: killers.get(player) ?? null } : s;
+      }),
     };
-    points.push({ clock: k.t, winProbability: chance(before) }, { clock: k.t, winProbability: chance(after) });
-    events.push(...liveEvents(before, after, match.players, lang).filter((e) => e.kind === "sunk"));
+    const net = (chance(after) - chance(before)) * 100;
+    points.push({ clock: t, winProbability: chance(before) }, { clock: t, winProbability: chance(after) });
+    // Turning points explain the net change: only the losses that point the same way.
+    events.push(
+      ...liveEvents(before, after, match.players, lang).filter(
+        (e) => e.kind === "sunk" && Math.abs(net) >= TURNING_POINT && Math.sign(e.swing) === Math.sign(net)
+      )
+    );
     before = after;
   }
   const end = Math.max(match.coverage.battle_duration_sec ?? 0, before.clock);
@@ -190,7 +220,7 @@ export function eventText(e: LiveEvent, lang: Lang): string {
   const side = e.side === "friendly" ? (zh ? "我方" : "Ally") : zh ? "敌方" : "Enemy";
   if (e.kind === "sunk") return zh ? `${side} ${e.ship} 沉没` : `${side} ${e.ship} sunk`;
   if (e.kind === "big_hit") return zh ? `${side} ${e.ship} 大掉血` : `${side} ${e.ship} took a big hit`;
-  return zh ? `${side} ${e.ship} 连沉 ${e.count} 艘` : `${side} ${e.ship} sank ${e.count} ships`;
+  return zh ? `${side} ${e.ship} 连续击沉 ${e.count} 艘` : `${side} ${e.ship} sank ${e.count} ships`;
 }
 
 export const clockText = (seconds: number) =>

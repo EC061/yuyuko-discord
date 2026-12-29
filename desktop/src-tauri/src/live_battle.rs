@@ -69,22 +69,38 @@ struct Ship {
     division: Option<i64>,
 }
 
+/// A method that may report sinkings, and how often a call did not fit that idea.
+#[derive(Default)]
+struct SinkingMethod {
+    /// (clock, victim, killer), one per victim.
+    seen: Vec<(f32, i64, i64)>,
+    misfits: usize,
+}
+
+impl SinkingMethod {
+    /// A stray call must not erase confirmed sinkings, but a method that mostly misfits is another one.
+    fn plausible(&self) -> bool {
+        self.misfits * 2 <= self.seen.len()
+    }
+}
+
 /// Everything learned from the packets of one battle.
 #[derive(Default)]
 pub struct BattleState {
     arena: Vec<ArenaVehicle>,
     clock: f32,
     ships: HashMap<i64, Ship>,
-    /// Roster rows until the entity id column is known: (vehicle, integer columns).
-    pending_roster: Vec<(ArenaVehicle, HashMap<i64, i64>)>,
+    /// Roster entries whose name is not in `tempArenaInfo.json`. Not shown, but real participants.
+    strangers: HashSet<i64>,
+    /// Roster rows until the entity id column is known: (vehicle if named, integer columns).
+    pending_roster: Vec<(Option<ArenaVehicle>, HashMap<i64, i64>)>,
     /// Entities that sent a 4-byte property, to find the entity id column.
     property_entities: HashSet<i64>,
     /// (property, entity) -> (first, latest) value.
     health: HashMap<(u32, i64), (f64, f64)>,
     not_health: HashSet<u32>,
-    /// 12-byte methods that look like a sinking, and those that broke the pattern.
-    sinkings: HashMap<u32, Vec<(f32, i64, i64)>>,
-    not_sinking: HashSet<u32>,
+    /// 12-byte methods that look like a sinking.
+    sinkings: HashMap<u32, SinkingMethod>,
     damage: HashMap<(i64, i64), f64>,
 }
 
@@ -179,13 +195,15 @@ impl BattleState {
                     // The ship must match too, so a clan tag equal to someone's name cannot confuse rows.
                     columns.iter().any(|(_, v)| v.as_int() == Some(found.ship_id)).then_some(*found)
                 });
-                if let Some(vehicle) = vehicle {
-                    let ints = columns.iter().filter_map(|(k, v)| Some((*k, v.as_int()?))).collect();
-                    rows.push((vehicle.clone(), ints));
+                let ints: HashMap<i64, i64> = columns.iter().filter_map(|(k, v)| Some((*k, v.as_int()?))).collect();
+                // Rows of other lists in this packet are short; a player has many columns.
+                if vehicle.is_some() || ints.len() >= 5 {
+                    rows.push((vehicle.cloned(), ints));
                 }
             }
         }
-        if rows.len() >= 2 && rows.len() * 4 >= self.arena.len() * 3 {
+        let named = rows.iter().filter(|(v, _)| v.is_some()).count();
+        if named >= 2 && named * 4 >= self.arena.len() * 3 {
             self.pending_roster = rows;
             self.resolve_roster();
         }
@@ -215,18 +233,21 @@ impl BattleState {
         let is_division = |values: &[i64]| {
             let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
             for ((vehicle, _), v) in rows.iter().zip(values).filter(|(_, v)| **v != 0) {
-                groups.entry(*v).or_default().push(vehicle.relation.max(1));
+                // A stranger's side is unknown, so it cannot contradict the others (0 = any).
+                groups.entry(*v).or_default().push(vehicle.as_ref().map_or(0, |v| v.relation.max(1)));
             }
             !groups.is_empty()
-                && groups.iter().all(|(v, sides)| *v > 1000 && (2..=3).contains(&sides.len()) && sides.iter().all(|s| *s == sides[0]))
+                && groups.iter().all(|(v, sides)| *v > 1000 && (2..=3).contains(&sides.len()) && !(sides.contains(&1) && sides.contains(&2)))
         };
         let mut keys: Vec<i64> = first.keys().copied().filter(|k| *k != id_column).collect();
         keys.sort_unstable();
         let find = |test: &dyn Fn(&[i64]) -> bool| keys.iter().copied().find(|k| column(*k).is_some_and(|v| test(&v)));
         let (hp_column, division_column) = (find(&is_max_hp), find(&is_division));
 
+        self.strangers = rows.iter().filter(|(v, _)| v.is_none()).map(|(_, c)| c[&id_column]).collect();
         self.ships = rows
             .iter()
+            .filter_map(|(vehicle, c)| Some((vehicle.as_ref()?, c)))
             .map(|(vehicle, c)| {
                 let ship = Ship {
                     vehicle: vehicle.clone(),
@@ -241,23 +262,20 @@ impl BattleState {
     }
 
     fn maybe_sinking(&mut self, clock: f32, number: u32, data: &[u8]) {
-        if self.not_sinking.contains(&number) || self.ships.is_empty() {
+        if self.ships.is_empty() {
             return;
         }
         let (Some(victim), Some(killer), Some(cause)) = (u32_at(data, 0), u32_at(data, 4), u32_at(data, 8)) else {
             return;
         };
         let (victim, killer) = (victim as i64, killer as i64);
-        let seen = self.sinkings.entry(number).or_default();
-        let fits = self.ships.contains_key(&victim)
-            && (killer == 0 || self.ships.contains_key(&killer))
-            && cause < 256
-            && !seen.iter().any(|(_, v, _)| *v == victim);
-        if fits {
-            seen.push((clock, victim, killer));
+        let participant = |id: &i64| self.ships.contains_key(id) || self.strangers.contains(id);
+        let fits = participant(&victim) && (killer == 0 || participant(&killer)) && cause < 256;
+        let method = self.sinkings.entry(number).or_default();
+        if !fits || method.seen.iter().any(|(_, v, _)| *v == victim) {
+            method.misfits += 1;
         } else {
-            self.sinkings.remove(&number);
-            self.not_sinking.insert(number);
+            method.seen.push((clock, victim, killer));
         }
     }
 
@@ -311,8 +329,9 @@ impl BattleState {
         let sunk: HashMap<i64, (f32, i64)> = self
             .sinkings
             .iter()
-            .max_by_key(|(number, list)| (list.len(), std::cmp::Reverse(**number)))
-            .map(|(_, list)| list.iter().map(|(t, victim, killer)| (*victim, (*t, *killer))).collect())
+            .filter(|(_, method)| method.plausible())
+            .max_by_key(|(number, method)| (method.seen.len(), std::cmp::Reverse(**number)))
+            .map(|(_, method)| method.seen.iter().map(|(t, victim, killer)| (*victim, (*t, *killer))).collect())
             .unwrap_or_default();
         let mut players: Vec<LivePlayer> = self
             .ships
@@ -505,6 +524,24 @@ mod tests {
         assert_eq!(find(&battle, "P1").division, Some(77_001));
         assert_eq!(find(&battle, "P2").division, Some(77_001));
         assert_eq!(find(&battle, "P3").division, None);
+    }
+
+    #[test]
+    fn a_player_with_another_name_does_not_erase_sinkings() {
+        let mut arena = arena();
+        arena[6].name = "renamed".to_string(); // P6 is in the stream roster only
+        let mut stream = started();
+        stream.extend(sinking(100.0, 83, entity(5), entity(0)));
+        stream.extend(sinking(110.0, 83, entity(6), entity(0))); // victim we cannot name
+        stream.extend(sinking(120.0, 83, entity(1), entity(6))); // killer we cannot name
+        stream.extend(sinking(130.0, 83, entity(5), entity(0))); // repeated
+        let mut state = BattleState::new(arena);
+        state.feed(&stream).unwrap();
+        let battle = state.snapshot().unwrap();
+        assert_eq!(battle.players.len(), SHIPS as usize - 1);
+        assert_eq!((find(&battle, "P5").alive, find(&battle, "P5").died_at), (false, Some(100.0)));
+        assert_eq!((find(&battle, "P1").alive, find(&battle, "P1").killed_by.clone()), (false, None));
+        assert!(find(&battle, "P7").alive);
     }
 
     #[test]

@@ -274,6 +274,8 @@ export async function setMiniLocked(locked: boolean): Promise<void> {
 }
 
 const MINI_EVENT = "mini:update";
+const MINI_READY_EVENT = "mini:ready";
+const MINI_CLOSED_EVENT = "mini:closed";
 
 export async function sendToMini(payload: MiniPayload): Promise<void> {
   if (!isTauriRuntime()) return;
@@ -281,10 +283,21 @@ export async function sendToMini(payload: MiniPayload): Promise<void> {
   await emitTo("mini", MINI_EVENT, payload);
 }
 
+/** In the overlay: receive updates, then tell the main window that it can send the first one. */
 export async function listenMini(onUpdate: (payload: MiniPayload) => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => undefined;
+  const { emitTo, listen } = await import("@tauri-apps/api/event");
+  const stop = await listen<MiniPayload>(MINI_EVENT, (e) => onUpdate(e.payload));
+  await emitTo("main", MINI_READY_EVENT);
+  return stop;
+}
+
+/** In the main window: the overlay is ready for data, or was closed (by any means). */
+export async function listenMiniWindow(onReady: () => void, onClosed: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
-  return listen<MiniPayload>(MINI_EVENT, (e) => onUpdate(e.payload));
+  const stops = [await listen(MINI_READY_EVENT, onReady), await listen(MINI_CLOSED_EVENT, onClosed)];
+  return () => stops.forEach((stop) => stop());
 }
 
 export async function parseReplayFile(filePath: string): Promise<ParsedArenaInfo> {

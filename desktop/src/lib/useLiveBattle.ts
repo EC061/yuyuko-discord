@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Lang, LiveMatch } from "../types";
 import type { CurvePoint, LiveBattle, LiveEvent, LiveView } from "../types/live";
 import { readLiveBattle } from "./bridge";
-import { liveEvents, liveView } from "./liveWin";
+import { liveEvents, liveView, shipKey } from "./liveWin";
 
 export const LIVE_PREF_KEY = "wows_live_battle";
 const POLL_MS = 1000;
@@ -32,11 +32,14 @@ export interface LiveState {
   curve: CurvePoint[];
 }
 
-/** The battle on disk must be the match on the radar, not the one before it. */
+/**
+ * The battle on disk must be the match on the radar, not the one before it, and complete: the model counts
+ * ships, so a single missing player would shift the win chance by about 20 points.
+ */
 export function sameBattle(battle: LiveBattle, match: LiveMatch): boolean {
-  const roster = new Set(match.players.map((p) => `${p.nickname.trim().toLowerCase()}:${p.ship_id}`));
-  const shared = battle.players.filter((p) => roster.has(`${p.name.trim().toLowerCase()}:${p.ship_id}`)).length;
-  return shared >= battle.players.length * 0.75;
+  const roster = new Set(match.players.map((p) => shipKey(p.nickname, p.ship_id)));
+  const shared = battle.players.filter((p) => roster.has(shipKey(p.name, p.ship_id))).length;
+  return battle.players.length === match.players.length && shared >= battle.players.length * 0.75;
 }
 
 /** Follow the battle in progress once a second. Null while there is nothing trustworthy to show. */

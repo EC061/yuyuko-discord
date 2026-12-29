@@ -6,6 +6,9 @@ import {
   Copy,
   FolderOpen,
   Loader2,
+  Lock,
+  LockOpen,
+  PictureInPicture2,
   RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
@@ -14,7 +17,8 @@ import {
 import { WowsPathNotice, WowsSetupPrompt } from "./WowsPathNotice";
 import { noteTooltip, tagLabel, usePlayerNotes } from "../lib/playerNotes";
 import type { LiveState } from "../lib/useLiveBattle";
-import { LiveBattleCard, type LiveBattleCardProps } from "./LiveBattleCard";
+import type { MiniControls } from "../lib/useMiniWindow";
+import { LiveBattleCard } from "./LiveBattleCard";
 import { WinEstimateCard } from "./WinEstimateCard";
 import { PlayerBreakdownDrawer } from "./PlayerBreakdownDrawer";
 import { describeExpectedSource, isExpectedFallback, usePrFocus } from "./SignalQualityBadge";
@@ -47,6 +51,7 @@ import {
   type RadarSortMode,
   type RosterMetrics,
 } from "../lib/radarMath";
+import { shipKey } from "../lib/liveWin";
 import { outlookBand, usableEstimate } from "../lib/winEstimate";
 import { useTheme, type ThemeTokens } from "../lib/themes";
 import type { Lang, LiveMatch, LogEntry, RadarPlayer, Realm, WowsPathStatus } from "../types";
@@ -70,7 +75,8 @@ interface Props {
   onOpenReplay: () => void;
   /** Battle in progress; replaces the pre-match forecast while present. */
   live?: LiveState | null;
-  mini?: LiveBattleCardProps["mini"];
+  /** Overlay controls; missing when live battle is off or outside the desktop app. */
+  mini?: MiniControls;
 }
 
 const EDGE_LABELS: Record<string, { zh: string; en: string; color: string }> = {
@@ -368,6 +374,7 @@ export const LiveRadarView: React.FC<Props> = ({
       >
         {rows.map((p, idx) => {
           const displayName = hideNames && !p.is_self ? `Player #${idx + 1}` : p.nickname;
+          const ship = live?.view.ships[shipKey(p.nickname, p.ship_id)];
           const note = match ? notebook?.find(match.realm, p.account_id) ?? null : null;
           const align = mirrored ? "justify-end text-right" : "justify-start text-left";
           const playerBlock = (
@@ -388,6 +395,13 @@ export const LiveRadarView: React.FC<Props> = ({
                 >
                   {displayName}
                 </span>
+                {ship?.division && (
+                  <span className="chip chip-neutral shrink-0 num" title={zh ? `${ship.division} 号车队` : `Division ${ship.division}`}
+                    style={{ fontSize: `${m.chipFs}px`, height: `${m.chipH}px`, padding: "0 0.35em" }}>
+                    {zh ? `车${ship.division}` : `D${ship.division}`}
+                  </span>
+                )}
+                {ship?.alive === false && <span className="sr-only">{zh ? "已沉没" : "Sunk"}</span>}
                 {!hideNames && note && (
                   <span className="chip chip-neutral min-w-[2.6em] max-w-[4.6em] shrink-[2] overflow-hidden" title={noteTooltip(note, lang)}
                     style={{ fontSize: `${m.chipFs}px`, height: `${m.chipH}px`, padding: "0 0.35em" }} data-testid="note-badge">
@@ -618,8 +632,9 @@ export const LiveRadarView: React.FC<Props> = ({
               onClick={() => setSelectedPlayerKey({ team: p.team, nickname: p.nickname })}
               style={{ ...rowStyle(p), gap: `${m.gapPx}px` }}
               className={`row-hover min-h-0 h-full overflow-hidden flex items-center pl-2.5 pr-1.5 cursor-pointer ${
-                p.hidden_profile ? "opacity-75" : ""
+                ship?.alive === false ? "opacity-40" : p.hidden_profile ? "opacity-75" : ""
               }`}
+              data-sunk={ship?.alive === false || undefined}
             >
               {mirrored ? (
                 <>
@@ -784,6 +799,22 @@ export const LiveRadarView: React.FC<Props> = ({
           >
             <Camera className="w-3.5 h-3.5" />
           </button>
+
+          {mini && (
+            <button type="button" onClick={mini.onToggle} aria-pressed={mini.open} title={zh ? "小窗" : "Mini overlay"}
+              className={`btn !px-2 !py-1 ${mini.open ? "!text-[var(--accent)] !border-[var(--accent)]" : ""}`}
+              aria-label={mini.open ? (zh ? "关闭小窗" : "Close overlay") : zh ? "打开小窗" : "Open overlay"}>
+              <PictureInPicture2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {mini?.open && (
+            <button type="button" onClick={mini.onToggleLock} aria-pressed={mini.locked}
+              className={`btn !px-2 !py-1 ${mini.locked ? "!text-[var(--accent)] !border-[var(--accent)]" : ""}`}
+              title={zh ? "锁定后鼠标可穿透小窗点到游戏" : "Locked: clicks pass through the overlay to the game"}
+              aria-label={mini.locked ? (zh ? "解锁小窗" : "Unlock overlay") : zh ? "锁定小窗" : "Lock overlay"}>
+              {mini.locked ? <Lock className="w-3.5 h-3.5" /> : <LockOpen className="w-3.5 h-3.5" />}
+            </button>
+          )}
 
           {/* View options popover */}
           <div ref={viewMenuRef} className="relative">
@@ -978,7 +1009,7 @@ export const LiveRadarView: React.FC<Props> = ({
         {/* Right Analytics Sidebar */}
         <div className="flex flex-col gap-2 min-h-0 overflow-y-auto">
           {live ? (
-            <LiveBattleCard live={live} lang={lang} mini={mini} />
+            <LiveBattleCard live={live} lang={lang} />
           ) : (
             estimate && <WinEstimateCard estimate={estimate} lang={lang} />
           )}

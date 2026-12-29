@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import React from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Lang, LiveMatch, RadarPlayer, WinEstimate, WowsPathStatus } from "../types";
+import type { LiveState } from "../lib/useLiveBattle";
 import { LiveRadarView } from "./LiveRadarView";
 
 afterEach(() => {
@@ -219,6 +220,38 @@ describe("LiveRadarView win estimate", () => {
   it.each([null, undefined])("shows a dash when own contribution is %s", (self_contribution) => {
     render(view(withEstimate({ ...estimate, self_contribution } as WinEstimate)));
     expect(screen.getByTestId("win-estimate-card").textContent).toContain("我的胜率贡献-");
+  });
+
+  it("swaps the forecast for the live battle and marks sunk ships", () => {
+    const row = (nickname: string) =>
+      ({ team: "friendly", nickname, ship_id: 1, ship_type: "Cruiser", ship_tier: 10, predicted_rating: null, account_wr: null,
+        highlight_tags: [], predicted_tier: "pending", hidden_profile: false }) as unknown as RadarPlayer;
+    const live: LiveState = {
+      view: {
+        clock: 300, winProbability: 0.71, alive: { friendly: 1, enemy: 2 }, targets: [], protect: null, goal: null,
+        ships: { "gone:1": { alive: false, division: 1 }, "here:1": { alive: true, division: null } },
+      },
+      events: [], curve: [],
+    };
+    const props = { ...view({ ...withEstimate(estimate), players: [row("Gone"), row("Here")] }).props, live };
+    const { container } = render(<LiveRadarView {...props} />);
+    expect(screen.queryByTestId("win-estimate-card")).toBeNull();
+    expect(screen.getByTestId("live-battle-card").textContent).toContain("71%");
+    expect(screen.getByTestId("radar-summary-strip").textContent).toContain("71%");
+    expect([...container.querySelectorAll("[data-sunk]")].map((e) => e.textContent?.includes("Gone"))).toEqual([true]);
+    expect(screen.getByText("车1")).toBeTruthy();
+  });
+
+  it("keeps the overlay controls reachable when no battle is running", () => {
+    const [onToggle, onToggleLock] = [vi.fn(), vi.fn()];
+    const show = (open: boolean, locked: boolean) => <LiveRadarView {...view(null).props} mini={{ open, locked, onToggle, onToggleLock }} />;
+    const { rerender } = render(show(false, false));
+    expect(screen.queryByLabelText("锁定小窗")).toBeNull();
+    fireEvent.click(screen.getByLabelText("打开小窗"));
+    rerender(show(true, true));
+    fireEvent.click(screen.getByLabelText("解锁小窗"));
+    fireEvent.click(screen.getByLabelText("关闭小窗"));
+    expect([onToggle.mock.calls.length, onToggleLock.mock.calls.length]).toEqual([2, 1]);
   });
 
   it("renders without a match", () => {

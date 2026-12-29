@@ -307,7 +307,7 @@ export const SettingsView: React.FC<Props> = ({
               <div className="kv">
                 <div className="min-w-0">
                   <div className="kv-label">{zh ? "实时战局（实验）" : "Live Battle (experimental)"}</div>
-                  <div className="meta">{zh
+                  <div className="meta !text-[var(--text-secondary)]">{zh
                       ? "战斗中从游戏正在写的录像读取局势，显示实时胜率、集火目标和小窗。只用客户端已显示的信息，但战斗中使用第三方软件仍可能违反 WG 规则，请自行判断。"
                       : "Reads the replay the game is writing to show live win chance, targets and the overlay. It only uses what the client was already sent, but using outside software in battle may still break Wargaming's rules. Turn it on at your own discretion."}</div>
                 </div>
