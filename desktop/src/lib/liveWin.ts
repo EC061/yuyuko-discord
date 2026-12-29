@@ -77,10 +77,31 @@ export function winChance(ships: RatedShip[], sunkIndex = -1): number {
 }
 
 /**
- * Least own damage that brings the win chance to 50%, or to 75% once ahead, found by trying it on the
- * model: finish enemy ships, best value for their remaining health first, and stop when the target is met.
+ * Damage the player usually still deals from here on: their average in this ship (same formula as the
+ * pre-match goal in win_estimate.py), scaled by the share of enemy health that is left.
  */
-export function damageGoal(ships: RatedShip[], dealt: number, chance: number): DamageGoal {
+export function usualDamageLeft(ships: RatedShip[], players: RadarPlayer[]): number {
+  const enemies = ships.filter((s) => !isFriendly(s) && s.max_hp);
+  const total = enemies.reduce((sum, s) => sum + (s.max_hp ?? 0), 0);
+  if (!total) return 0;
+  const left = enemies.reduce((sum, s) => sum + (s.alive ? s.hp ?? s.max_hp ?? 0 : 0), 0);
+  const self = ships.find((s) => s.relation === 0);
+  const player = players.find((p) => self && shipKey(p.nickname, p.ship_id) === shipKey(self.name, self.ship_id));
+  const expected = player?.predicted_breakdown?.expected_damage;
+  // Without an expectation for the ship, one average enemy ship per battle is close to what players deal.
+  const usual =
+    typeof expected === "number" && expected > 0
+      ? expected * Math.max(0, 0.975 + 1.34 * (self?.strength ?? 0))
+      : total / enemies.length;
+  return usual * (left / total);
+}
+
+/**
+ * Own damage that brings the win chance to 50%, or to 75% once ahead. The win chance already counts on the
+ * player's usual damage (`usualLeft`), so the goal is that plus the least extra damage, found by trying it on
+ * the model: finish enemy ships, best value for their remaining health first, until the target is met.
+ */
+export function damageGoal(ships: RatedShip[], dealt: number, chance: number, usualLeft = 0): DamageGoal {
   if (chance >= 0.75) return { target: 0.75, state: "secure", dealt, total: null };
   const target = chance < 0.5 ? 0.5 : 0.75;
   const hpOf = (s: RatedShip) => Math.max(1, s.hp ?? s.max_hp ?? 0);
@@ -109,7 +130,7 @@ export function damageGoal(ships: RatedShip[], dealt: number, chance: number): D
       more += high;
       return more > limit
         ? { target, state: "out_of_reach", dealt, total: null }
-        : { target, state: "needed", dealt, total: Math.ceil((dealt + more) / 1000) * 1000 };
+        : { target, state: "needed", dealt, total: Math.ceil((dealt + usualLeft + more) / 1000) * 1000 };
     }
     more += hp;
     state[i] = { ...s, hp: 0, alive: false };
@@ -139,7 +160,7 @@ export function liveView(battle: LiveBattle, players: RadarPlayer[], lang: Lang)
     },
     targets: enemies.slice(0, 2).map(toSwing),
     protect: allies.length ? toSwing(allies[0]) : null,
-    goal: self?.alive === false ? null : damageGoal(ships, battle.own.dealt, chance),
+    goal: self?.alive === false ? null : damageGoal(ships, battle.own.dealt, chance, usualDamageLeft(ships, players)),
     ships: Object.fromEntries(
       ships.map((s) => [
         shipKey(s.name, s.ship_id),

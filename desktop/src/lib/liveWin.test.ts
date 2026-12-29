@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LiveMatch, RadarPlayer } from "../types";
 import type { LiveBattle, LiveShip } from "../types/live";
-import { battleCurve, clockText, damageGoal, eventText, liveEvents, liveView, rateShips, winChance } from "./liveWin";
+import { battleCurve, clockText, damageGoal, eventText, liveEvents, liveView, rateShips, usualDamageLeft, winChance } from "./liveWin";
 
 const ship = (name: string, relation: number, over: Partial<LiveShip> = {}): LiveShip => ({
   name, ship_id: 1, relation, alive: true, hp: 50_000, max_hp: 50_000, died_at: null, killed_by: null, division: null, ...over,
@@ -93,6 +93,18 @@ describe("live win chance", () => {
     const duel = rateShips({ ...battle(), players: [ship("me", 0), ship("e1", 2)] }, [], "zh");
     expect(damageGoal(duel, 0, winChance(duel))).toEqual({ target: 0.75, state: "needed", dealt: 0, total: 50_000 });
     expect(liveView(battle(300, { me: sunk(5) }), [], "zh").goal).toBeNull();
+  });
+
+  it("adds the extra damage to what the player usually still deals", () => {
+    const me = { ...player("me", 0.1), predicted_breakdown: { expected_damage: 60_000 } } as RadarPlayer;
+    const usual = 60_000 * (0.975 + 0.134);
+    expect(usualDamageLeft(rateShips(battle(), [me], "zh"), [me])).toBeCloseTo(usual);
+    // One enemy of four sunk and one at half health: 2.5 of 4 ships of health are left.
+    const later = battle(400, { e1: sunk(300), e2: { hp: 25_000 } });
+    expect(usualDamageLeft(rateShips(later, [me], "zh"), [me])).toBeCloseTo((usual * 2.5) / 4);
+    expect(usualDamageLeft(rateShips(battle(), [], "zh"), [])).toBe(50_000); // nothing known about the ship
+    const behind = battle(300, { a1: sunk(250) }, 10_000);
+    expect(liveView(behind, [me], "zh").goal?.total).toBeGreaterThan(10_000 + usual);
   });
 
   it("still ranks targets when the win chance is at its limit", () => {
